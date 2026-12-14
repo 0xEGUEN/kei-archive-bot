@@ -430,9 +430,8 @@ async fn run_node_session(
                                                     .to_string(),
                                             );
                                         }
-                                        if by_remote && !state.is_paused() && state.target().is_some() {
-                                            state.send_cmd(BotCommand::JoinOrReconnect);
-                                        }
+                                        // Do NOT call JoinOrReconnect here — Discord Gateway VOICE_STATE_UPDATE
+                                        // already handles actual kicks/disconnects without causing leave/rejoin loops.
                                     }
                                     _ => {}
                                 }
@@ -757,6 +756,11 @@ pub async fn update_player_voice(
         }
     };
 
+    state.set_lavalink_voice_connected(true);
+    state.set_status(VoiceStatus::Connected {
+        endpoint: format!("Lavalink: {}", session.name),
+        dave_version: 1,
+    });
     state.log(format!(
         "[Lavalink] Sent voice credentials to {} (guild={}, ch={}, ep={}).",
         session.name, guild_id, channel_id, final_ep

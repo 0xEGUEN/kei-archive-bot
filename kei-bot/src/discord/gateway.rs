@@ -373,18 +373,45 @@ pub async fn run_gateway_session(
                                 if let Some(old) = active_voice.take() {
                                     old.stop().await;
                                 }
-                                pending.session_id = None;
-                                pending.token = None;
-                                pending.endpoint = None;
-                                state.set_status(VoiceStatus::Connecting);
-                                state.log(format!(
-                                    "[Lavalink] Handing over voice channel {ch} in guild {gid} to Lavalink..."
-                                ));
-                                state.set_lavalink_voice_connected(false);
-                                ignore_null_voice_until = Some(Instant::now() + Duration::from_secs(3));
-                                let _ = send_voice_state(&mut ws, gid, None, state.is_muted(), state.is_deafened()).await;
-                                tokio::time::sleep(Duration::from_millis(250)).await;
-                                send_voice_state(&mut ws, gid, Some(ch), state.is_muted(), state.is_deafened()).await?;
+                                // If we already have valid Discord voice credentials, hand them straight to Lavalink
+                                // WITHOUT leaving/rejoining the voice channel!
+                                if let Some(info) = pending.build_info(gid, ch) {
+                                    state.log(format!(
+                                        "[Lavalink] Handing existing voice session (ch {ch}) to Lavalink..."
+                                    ));
+                                    let http_l = http.clone();
+                                    let st_l = Arc::clone(&state);
+                                    tokio::spawn(async move {
+                                        if let Err(err) = lavalink::update_player_voice(
+                                            &http_l,
+                                            &st_l,
+                                            info.guild_id,
+                                            info.channel_id,
+                                            &info.session_id,
+                                            &info.token,
+                                            &info.endpoint,
+                                        )
+                                        .await
+                                        {
+                                            st_l.log_err(format!("[Lavalink] Voice handoff error: {err}"));
+                                        }
+                                    });
+                                } else {
+                                    // Not in voice yet -> send a single join (no leave!)
+                                    rejoin_at = None;
+                                    state.set_status(VoiceStatus::Connecting);
+                                    state.log(format!(
+                                        "[Lavalink] Joining voice channel {ch} in guild {gid}..."
+                                    ));
+                                    send_voice_state(
+                                        &mut ws,
+                                        gid,
+                                        Some(ch),
+                                        state.is_muted(),
+                                        state.is_deafened(),
+                                    )
+                                    .await?;
+                                }
                             }
                         }
                     }
@@ -471,8 +498,13 @@ pub async fn run_gateway_session(
 
                                         if !state.is_paused() {
                                             if let Some((gid, ch)) = state.target() {
-                                                state.log(format!("[Voice] Joining channel {ch} in guild {gid}..."));
-                                                send_voice_state(&mut ws, gid, Some(ch), state.is_muted(), state.is_deafened()).await?;
+                                                if state.active_lavalink().is_some() {
+                                                    state.log(format!("[Voice] Joining channel {ch} in guild {gid}..."));
+                                                    send_voice_state(&mut ws, gid, Some(ch), state.is_muted(), state.is_deafened()).await?;
+                                                } else {
+                                                    state.log("[Voice] Waiting briefly for Lavalink before joining channel...");
+                                                    rejoin_at = Some(Instant::now() + Duration::from_secs(2));
+                                                }
                                             } else {
                                                 state.set_status(VoiceStatus::Idle);
                                                 state.log("[Bot] Standby mode: belum ada voice channel. Gunakan /voice atau tag @Bot #nama-voice di Discord!");

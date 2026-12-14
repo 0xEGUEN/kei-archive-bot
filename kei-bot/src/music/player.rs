@@ -238,22 +238,16 @@ pub fn spawn_music_player(
                 }
             }
 
-            // Ensure Lavalink actually owns the Discord voice session before playing audio
+            // Wait briefly for target guild_id and voice credentials to reach Lavalink (never leave/rejoin!)
             let mut guild_id_opt = state.guild_id();
-            if guild_id_opt.is_some()
-                && state.active_lavalink().is_some()
-                && !state.is_lavalink_voice_connected()
-            {
-                state.send_cmd(BotCommand::LavalinkReady);
-            }
-            for _ in 0..16 {
+            for _ in 0..12 {
                 if guild_id_opt.is_some()
                     && state.active_lavalink().is_some()
                     && state.is_lavalink_voice_connected()
                 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 guild_id_opt = state.guild_id();
             }
 
