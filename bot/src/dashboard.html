@@ -45,6 +45,36 @@
     }
     .title-group h1 { font-size: 1.25rem; font-weight: 700; display: flex; align-items: center; gap: 8px; }
     .subtitle { color: var(--muted); font-size: 0.85rem; margin-top: 2px; }
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    a.invite-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+      background: var(--accent);
+      border: 1px solid var(--accent);
+      color: #fff;
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      transition: background 0.15s ease, transform 0.08s ease;
+    }
+    a.invite-btn:hover { background: var(--accent-hover); }
+    a.invite-btn:active { transform: scale(0.98); }
+    a.invite-btn.hidden { display: none; }
+    .copy-invite-btn {
+      padding: 7px 12px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+    }
+    .copy-invite-btn.hidden { display: none; }
+
     .badge {
       display: inline-flex;
       align-items: center;
@@ -177,9 +207,13 @@
           <h1>🎧 <span id="botName">Always-On Voice Bot</span></h1>
           <div class="subtitle" id="guildInfo">Guild ID: -</div>
         </div>
-        <div class="badge">
-          <span class="dot connecting" id="statusDot"></span>
-          <span id="statusText">Connecting...</span>
+        <div class="header-actions">
+          <a id="inviteBtn" class="invite-btn hidden" href="#" target="_blank" rel="noopener noreferrer">➕ Tambah ke Server</a>
+          <button id="copyInviteBtn" class="copy-invite-btn hidden" onclick="copyInvite()">📋 Copy Invite</button>
+          <div class="badge">
+            <span class="dot connecting" id="statusDot"></span>
+            <span id="statusText">Connecting...</span>
+          </div>
         </div>
       </div>
 
@@ -294,6 +328,17 @@
     }
 
     let lastChannelSignature = "";
+    let currentInviteUrl = "";
+
+    async function copyInvite() {
+      if (!currentInviteUrl) return;
+      try {
+        await navigator.clipboard.writeText(currentInviteUrl);
+        setToast("Link invite bot berhasil disalin!", "ok");
+      } catch (_) {
+        prompt("Salin link invite bot:", currentInviteUrl);
+      }
+    }
 
     async function refreshStatus() {
       try {
@@ -302,9 +347,23 @@
         const s = await res.json();
 
         document.getElementById("botName").textContent = s.bot_username || "Always-On Voice Bot";
+        const serverBadge = s.guild_count ? (s.guild_count + " Server • ") : "";
         document.getElementById("guildInfo").textContent =
+          serverBadge +
           (s.guild_id ? ("Guild ID: " + s.guild_id) : "Standby — pilih channel di bawah atau tag @Bot #nama-voice") +
           (s.endpoint ? " • " + s.endpoint : "");
+
+        const inviteBtn = document.getElementById("inviteBtn");
+        const copyInviteBtn = document.getElementById("copyInviteBtn");
+        if (s.invite_url) {
+          currentInviteUrl = s.invite_url;
+          inviteBtn.href = s.invite_url;
+          inviteBtn.classList.remove("hidden");
+          copyInviteBtn.classList.remove("hidden");
+        } else {
+          inviteBtn.classList.add("hidden");
+          copyInviteBtn.classList.add("hidden");
+        }
 
         const dot = document.getElementById("statusDot");
         dot.className = "dot " + s.status_kind;

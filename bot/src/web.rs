@@ -11,6 +11,15 @@ use crate::state::{format_duration, AppState, BotCommand, VoiceStatus};
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
+// VIEW_CHANNEL (1<<10) | SEND_MESSAGES (1<<11) | EMBED_LINKS (1<<14) | CONNECT (1<<20) | SPEAK (1<<21)
+const INVITE_PERMISSIONS: u64 = (1 << 10) | (1 << 11) | (1 << 14) | (1 << 20) | (1 << 21);
+
+fn build_invite_url(state: &AppState) -> Option<String> {
+    let app_id = state.application_id.read().ok().and_then(|g| *g)?;
+    Some(format!(
+        "https://discord.com/oauth2/authorize?client_id={app_id}&permissions={INVITE_PERMISSIONS}&scope=bot%20applications.commands"
+    ))
+}
 
 pub fn spawn_web_server(state: Arc<AppState>, mut shutdown_rx: watch::Receiver<bool>) {
     if !state.config.web_enabled {
@@ -127,6 +136,23 @@ async fn handle_client(mut stream: TcpStream, state: Arc<AppState>) -> Result<()
         }
         ("GET", "/health") => {
             write_response(&mut stream, "200 OK", "text/plain; charset=utf-8", b"ok").await;
+        }
+        ("GET", "/invite") => {
+            if let Some(url) = build_invite_url(&state) {
+                let header = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.flush().await;
+            } else {
+                write_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    b"Bot is still starting up, please retry in a moment.",
+                )
+                .await;
+            }
         }
         ("GET", "/api/status") => {
             let payload = build_status_json(&state);
@@ -298,9 +324,14 @@ fn build_status_json(state: &AppState) -> Value {
         _ => None,
     };
 
+    let guild_count = state.guild_names.read().map(|m| m.len()).unwrap_or(0);
+    let invite_url = build_invite_url(state);
+
     json!({
         "bot_username": bot_username,
         "guild_id": guild_id.map(|v| v.to_string()),
+        "guild_count": guild_count,
+        "invite_url": invite_url,
         "channel_id": channel_id.map(|v| v.to_string()),
         "channel_name": channel_name,
         "has_target": state.target().is_some(),
