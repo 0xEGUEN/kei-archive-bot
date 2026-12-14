@@ -1,0 +1,758 @@
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::Duration,
+};
+
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde_json::{json, Value};
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
+};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{
+        client::IntoClientRequest,
+        http::HeaderValue,
+        protocol::WebSocketConfig,
+        Message,
+    },
+};
+
+use crate::{
+    config::LavalinkNodeConfig,
+    music::ResolvedInput,
+    state::{AppState, BotCommand, LavalinkEvent, LavalinkSession, Track, VoiceStatus},
+};
+
+const PUBLIC_LAVALINK_LIST_URL: &str = "https://lavalink-list.ajieblogs.eu.org/All";
+
+fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
+    vec![
+        LavalinkNodeConfig {
+            name: "trinium-ssl".to_string(),
+            host: "lavalink-v4.triniumhost.com".to_string(),
+            port: 443,
+            password: "free".to_string(),
+            secure: true,
+        },
+        LavalinkNodeConfig {
+            name: "vinster-ssl".to_string(),
+            host: "freelavalinkvinster.in".to_string(),
+            port: 443,
+            password: "youshallnotpass".to_string(),
+            secure: true,
+        },
+        LavalinkNodeConfig {
+            name: "naig-ssl".to_string(),
+            host: "lavalink.naig.me".to_string(),
+            port: 443,
+            password: "naig1229".to_string(),
+            secure: true,
+        },
+        LavalinkNodeConfig {
+            name: "millohost-id".to_string(),
+            host: "lava-v4.millohost.my.id".to_string(),
+            port: 443,
+            password: "https://discord.gg/mjS5J2K3ep".to_string(),
+            secure: true,
+        },
+        LavalinkNodeConfig {
+            name: "trinium-4333".to_string(),
+            host: "lavalink.triniumhost.com".to_string(),
+            port: 4333,
+            password: "free".to_string(),
+            secure: false,
+        },
+        LavalinkNodeConfig {
+            name: "trinium-2333".to_string(),
+            host: "lavalink.triniumhost.com".to_string(),
+            port: 2333,
+            password: "kirito".to_string(),
+            secure: false,
+        },
+        LavalinkNodeConfig {
+            name: "vinster-9018".to_string(),
+            host: "freelavalinkvinster.in".to_string(),
+            port: 9018,
+            password: "youshallnotpass".to_string(),
+            secure: false,
+        },
+    ]
+}
+
+async fn build_node_pool(http: &Client, state: &AppState) -> Vec<LavalinkNodeConfig> {
+    let mut pool = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_unique = |node: LavalinkNodeConfig| {
+        let key = format!("{}:{}", node.host.to_ascii_lowercase(), node.port);
+        if seen.insert(key) {
+            pool.push(node);
+        }
+    };
+
+    // 1. Custom nodes from .env have highest priority
+    for node in &state.config.lavalink_nodes {
+        push_unique(node.clone());
+    }
+
+    // 2. Curated verified v4 nodes (with YouTube/Spotify/SoundCloud + DAVE)
+    for node in default_verified_nodes() {
+        push_unique(node);
+    }
+
+    // 3. Dynamically append any fresh public v4 nodes from lavalink-list
+    if let Ok(Ok(resp)) = timeout(
+        Duration::from_secs(8),
+        http.get(PUBLIC_LAVALINK_LIST_URL).send(),
+    )
+    .await
+    {
+        if resp.status().is_success() {
+            if let Ok(Ok(Value::Array(items))) =
+                timeout(Duration::from_secs(8), resp.json::<Value>()).await
+            {
+                for item in items {
+                    if item.get("version").and_then(Value::as_str) != Some("v4") {
+                        continue;
+                    }
+                    let Some(host) = item.get("host").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(port) = item.get("port").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let Some(password) = item.get("password").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let secure = item.get("secure").and_then(Value::as_bool).unwrap_or(false);
+                    let name = item
+                        .get("identifier")
+                        .and_then(Value::as_str)
+                        .unwrap_or(host)
+                        .to_string();
+                    push_unique(LavalinkNodeConfig {
+                        name,
+                        host: host.to_string(),
+                        port: port as u16,
+                        password: password.to_string(),
+                        secure,
+                    });
+                }
+            }
+        }
+    }
+
+    pool
+}
+
+async fn probe_node(http: &Client, node: &LavalinkNodeConfig) -> bool {
+    let url = format!("{}/v4/info", node.http_base());
+    let Ok(Ok(resp)) = timeout(
+        Duration::from_secs(5),
+        http.get(&url).header("Authorization", &node.password).send(),
+    )
+    .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    timeout(Duration::from_secs(5), resp.json::<Value>())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some()
+}
+
+pub fn spawn_lavalink_manager(
+    state: Arc<AppState>,
+    http: Client,
+    event_tx: mpsc::UnboundedSender<LavalinkEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        // Wait until Discord READY provides bot_id
+        let bot_id = loop {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            if let Some(id) = state.bot_id.read().ok().and_then(|g| *g) {
+                break id;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+            }
+        };
+
+        let mut node_idx: usize = 0;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            let pool = build_node_pool(&http, &state).await;
+            if pool.is_empty() {
+                state.log_err("[Lavalink] No Lavalink nodes configured or discovered.");
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                continue;
+            }
+
+            let mut connected_any = false;
+            for offset in 0..pool.len() {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let idx = (node_idx + offset) % pool.len();
+                let node = &pool[idx];
+
+                if !probe_node(&http, node).await {
+                    continue;
+                }
+
+                state.log(format!(
+                    "[Lavalink] Connecting to {} ({}:{})...",
+                    node.name, node.host, node.port
+                ));
+
+                match run_node_session(
+                    node,
+                    bot_id,
+                    Arc::clone(&state),
+                    event_tx.clone(),
+                    shutdown_rx.clone(),
+                )
+                .await
+                {
+                    Ok(()) => {
+                        connected_any = true;
+                        break;
+                    }
+                    Err(err) => {
+                        state.set_lavalink(None);
+                        state.log_err(format!("[Lavalink] Node {} disconnected: {err}", node.name));
+                        node_idx = (idx + 1) % pool.len();
+                        connected_any = true;
+                        break;
+                    }
+                }
+            }
+
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            let wait_secs = if connected_any { 3 } else { 10 };
+            if !connected_any {
+                state.log_err(
+                    "[Lavalink] All public nodes temporarily unreachable; retrying in 10s...",
+                );
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        state.set_lavalink(None);
+    });
+}
+
+async fn run_node_session(
+    node: &LavalinkNodeConfig,
+    bot_id: u64,
+    state: Arc<AppState>,
+    event_tx: mpsc::UnboundedSender<LavalinkEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut req = node
+        .ws_url()
+        .into_client_request()
+        .map_err(|e| format!("Invalid WS URL: {e}"))?;
+
+    let headers = req.headers_mut();
+    headers.insert(
+        "Authorization",
+        HeaderValue::from_str(&node.password).map_err(|e| format!("Invalid password header: {e}"))?,
+    );
+    headers.insert(
+        "User-Id",
+        HeaderValue::from_str(&bot_id.to_string()).map_err(|e| format!("Invalid User-Id: {e}"))?,
+    );
+    headers.insert("Client-Name", HeaderValue::from_static("kei-bot/2.0"));
+
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(4 * 1024 * 1024);
+    ws_cfg.max_frame_size = Some(2 * 1024 * 1024);
+
+    let (mut ws, _) = timeout(
+        Duration::from_secs(12),
+        connect_async_with_config(req, Some(ws_cfg), false),
+    )
+    .await
+    .map_err(|_| "WebSocket connect timeout".to_string())?
+    .map_err(|e| format!("WebSocket connect error: {e}"))?;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    let _ = ws.close(None).await;
+                    return Ok(());
+                }
+            }
+            msg = ws.next() => {
+                match msg {
+                    Some(Ok(Message::Text(txt))) => {
+                        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                            continue;
+                        };
+                        match val.get("op").and_then(Value::as_str) {
+                            Some("ready") => {
+                                if let Some(sid) = val.get("sessionId").and_then(Value::as_str) {
+                                    state.set_lavalink(Some(LavalinkSession {
+                                        name: node.name.clone(),
+                                        base_url: node.http_base(),
+                                        password: node.password.clone(),
+                                        session_id: sid.to_string(),
+                                    }));
+                                    state.log(format!(
+                                        "[Lavalink] Ready on {} (session {}).",
+                                        node.name, sid
+                                    ));
+                                    state.send_cmd(BotCommand::LavalinkReady);
+                                }
+                            }
+                            Some("playerUpdate") => {
+                                let gid = val
+                                    .get("guildId")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| s.parse::<u64>().ok());
+                                if gid == state.guild_id() && !state.is_paused() {
+                                    let connected = val
+                                        .pointer("/state/connected")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    if connected {
+                                        state.set_status(VoiceStatus::Connected {
+                                            endpoint: format!("Lavalink: {}", node.name),
+                                            dave_version: 1,
+                                        });
+                                    }
+                                }
+                            }
+                            Some("event") => {
+                                let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                                match ev_type {
+                                    "TrackStartEvent" => {
+                                        let _ = event_tx.send(LavalinkEvent::TrackStart);
+                                    }
+                                    "TrackEndEvent" => {
+                                        let reason = val
+                                            .get("reason")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("finished")
+                                            .to_string();
+                                        let _ = event_tx.send(LavalinkEvent::TrackEnd { reason });
+                                    }
+                                    "TrackExceptionEvent" => {
+                                        let message = val
+                                            .pointer("/exception/message")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Track playback failed")
+                                            .to_string();
+                                        let _ = event_tx.send(LavalinkEvent::TrackException { message });
+                                    }
+                                    "WebSocketClosedEvent" => {
+                                        let code = val.get("code").and_then(Value::as_u64).unwrap_or(0);
+                                        let reason = val
+                                            .get("reason")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        let by_remote = val
+                                            .get("byRemote")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        state.log_err(format!(
+                                            "[Lavalink] Discord voice socket closed (code {code}, remote={by_remote}): {reason}"
+                                        ));
+                                        if by_remote && !state.is_paused() && state.target().is_some() {
+                                            state.send_cmd(BotCommand::JoinOrReconnect);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Close(frame))) => {
+                        return Err(format!("Closed: {frame:?}"));
+                    }
+                    Some(Err(e)) => {
+                        return Err(format!("Read error: {e}"));
+                    }
+                    None => {
+                        return Err("Stream ended".to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn parse_lavalink_track(
+    item: &Value,
+    requested_by: String,
+    requested_by_id: Option<u64>,
+) -> Option<Track> {
+    let encoded = item.get("encoded").and_then(Value::as_str)?.to_string();
+    let info = item.get("info")?;
+    let title = info
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown Title")
+        .to_string();
+    let author = info
+        .get("author")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown Artist")
+        .to_string();
+    let uri = info
+        .get("uri")
+        .and_then(Value::as_str)
+        .unwrap_or("https://youtube.com")
+        .to_string();
+    let thumbnail = info
+        .get("artworkUrl")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let is_stream = info
+        .get("isStream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let length_ms = info.get("length").and_then(Value::as_u64).unwrap_or(0);
+    let duration_secs = if is_stream || length_ms == 0 {
+        None
+    } else {
+        Some(length_ms / 1000)
+    };
+
+    Some(Track {
+        title,
+        author,
+        thumbnail,
+        webpage_url: uri,
+        encoded: Some(encoded),
+        lazy_query: None,
+        duration_secs,
+        requested_by,
+        requested_by_id,
+    })
+}
+
+async fn load_tracks_raw(
+    http: &Client,
+    session: &LavalinkSession,
+    identifier: &str,
+) -> Result<Value, String> {
+    let url = format!(
+        "{}/v4/loadtracks?identifier={}",
+        session.base_url,
+        url_encode(identifier)
+    );
+    let resp = timeout(
+        Duration::from_secs(15),
+        http.get(&url)
+            .header("Authorization", &session.password)
+            .send(),
+    )
+    .await
+    .map_err(|_| "Lavalink loadtracks timeout".to_string())?
+    .map_err(|e| format!("Lavalink request error: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Lavalink HTTP {}", resp.status()));
+    }
+
+    timeout(Duration::from_secs(12), resp.json::<Value>())
+        .await
+        .map_err(|_| "Lavalink JSON timeout".to_string())?
+        .map_err(|e| format!("Lavalink JSON parse error: {e}"))
+}
+
+fn parse_load_result(
+    val: &Value,
+    requested_by: String,
+    requested_by_id: Option<u64>,
+) -> Result<ResolvedInput, String> {
+    let load_type = val.get("loadType").and_then(Value::as_str).unwrap_or("empty");
+    match load_type {
+        "track" => {
+            let data = val
+                .get("data")
+                .ok_or_else(|| "Data lagu tidak ditemukan.".to_string())?;
+            let track = parse_lavalink_track(data, requested_by, requested_by_id)
+                .ok_or_else(|| "Gagal membaca metadata lagu dari Lavalink.".to_string())?;
+            Ok(ResolvedInput::Single(track))
+        }
+        "search" => {
+            let first = val
+                .pointer("/data/0")
+                .ok_or_else(|| "Lagu tidak ditemukan.".to_string())?;
+            let track = parse_lavalink_track(first, requested_by, requested_by_id)
+                .ok_or_else(|| "Gagal membaca hasil pencarian Lavalink.".to_string())?;
+            Ok(ResolvedInput::Single(track))
+        }
+        "playlist" => {
+            let name = val
+                .pointer("/data/info/name")
+                .and_then(Value::as_str)
+                .unwrap_or("Playlist")
+                .to_string();
+            let raw_tracks = val
+                .pointer("/data/tracks")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "Playlist kosong.".to_string())?;
+
+            let mut tracks = Vec::new();
+            for item in raw_tracks.iter().take(50) {
+                if let Some(t) =
+                    parse_lavalink_track(item, requested_by.clone(), requested_by_id)
+                {
+                    tracks.push(t);
+                }
+            }
+            if tracks.is_empty() {
+                return Err("Playlist tidak berisi lagu yang bisa diputar.".to_string());
+            }
+            if tracks.len() == 1 {
+                Ok(ResolvedInput::Single(tracks.remove(0)))
+            } else {
+                Ok(ResolvedInput::Playlist { name, tracks })
+            }
+        }
+        "empty" => Err("Lagu tidak ditemukan.".to_string()),
+        "error" => {
+            let msg = val
+                .pointer("/data/message")
+                .and_then(Value::as_str)
+                .unwrap_or("Lavalink gagal memuat lagu");
+            Err(msg.to_string())
+        }
+        other => Err(format!("Respons Lavalink tidak dikenali: {other}")),
+    }
+}
+
+pub async fn load_tracks(
+    http: &Client,
+    state: &AppState,
+    raw_query: &str,
+    requested_by: String,
+    requested_by_id: Option<u64>,
+) -> Result<ResolvedInput, String> {
+    let session = state.active_lavalink().ok_or_else(|| {
+        "Lavalink sedang menghubungkan ke node... coba lagi dalam beberapa detik.".to_string()
+    })?;
+
+    let query = raw_query.trim();
+    let is_url = query.starts_with("http://") || query.starts_with("https://");
+
+    if is_url {
+        let val = load_tracks_raw(http, &session, query).await?;
+        return parse_load_result(&val, requested_by, requested_by_id);
+    }
+
+    // For text search: try ytsearch first, then scsearch fallback
+    let yt_id = format!("ytsearch:{query}");
+    match load_tracks_raw(http, &session, &yt_id)
+        .await
+        .and_then(|v| parse_load_result(&v, requested_by.clone(), requested_by_id))
+    {
+        Ok(res) => Ok(res),
+        Err(yt_err) => {
+            state.log_err(format!(
+                "[Lavalink] ytsearch failed ({yt_err}), trying scsearch..."
+            ));
+            let sc_id = format!("scsearch:{query}");
+            let val = load_tracks_raw(http, &session, &sc_id).await?;
+            parse_load_result(&val, requested_by, requested_by_id)
+        }
+    }
+}
+
+async fn patch_player(
+    http: &Client,
+    session: &LavalinkSession,
+    guild_id: u64,
+    body: Value,
+) -> Result<(), String> {
+    let url = format!(
+        "{}/v4/sessions/{}/players/{guild_id}?noReplace=false",
+        session.base_url, session.session_id
+    );
+    let resp = timeout(
+        Duration::from_secs(10),
+        http.patch(&url)
+            .header("Authorization", &session.password)
+            .json(&body)
+            .send(),
+    )
+    .await
+    .map_err(|_| "Lavalink PATCH player timeout".to_string())?
+    .map_err(|e| format!("Lavalink PATCH player error: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Lavalink PATCH HTTP {status}: {text}"));
+    }
+    Ok(())
+}
+
+pub async fn update_player_voice(
+    http: &Client,
+    state: &AppState,
+    guild_id: u64,
+    channel_id: u64,
+    session_id: &str,
+    token: &str,
+    endpoint: &str,
+) -> Result<(), String> {
+    let Some(session) = state.active_lavalink() else {
+        return Err("Lavalink belum terhubung".to_string());
+    };
+    let clean_endpoint = endpoint
+        .trim_start_matches("wss://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or(endpoint);
+
+    patch_player(
+        http,
+        &session,
+        guild_id,
+        json!({
+            "voice": {
+                "token": token,
+                "endpoint": clean_endpoint,
+                "sessionId": session_id,
+                "channelId": channel_id.to_string()
+            }
+        }),
+    )
+    .await
+}
+
+pub async fn play_track(
+    http: &Client,
+    state: &AppState,
+    guild_id: u64,
+    encoded: &str,
+    volume: u16,
+) -> Result<(), String> {
+    let Some(session) = state.active_lavalink() else {
+        return Err("Lavalink belum terhubung".to_string());
+    };
+    patch_player(
+        http,
+        &session,
+        guild_id,
+        json!({
+            "track": { "encoded": encoded },
+            "paused": false,
+            "volume": volume
+        }),
+    )
+    .await
+}
+
+pub async fn stop_player(http: &Client, state: &AppState, guild_id: u64) -> Result<(), String> {
+    let Some(session) = state.active_lavalink() else {
+        return Ok(());
+    };
+    patch_player(
+        http,
+        &session,
+        guild_id,
+        json!({
+            "track": { "encoded": Value::Null },
+            "paused": false
+        }),
+    )
+    .await
+}
+
+pub async fn set_paused(
+    http: &Client,
+    state: &AppState,
+    guild_id: u64,
+    paused: bool,
+) -> Result<(), String> {
+    let Some(session) = state.active_lavalink() else {
+        return Ok(());
+    };
+    patch_player(http, &session, guild_id, json!({ "paused": paused })).await
+}
+
+pub async fn set_volume(
+    http: &Client,
+    state: &AppState,
+    guild_id: u64,
+    volume: u16,
+) -> Result<(), String> {
+    let Some(session) = state.active_lavalink() else {
+        return Ok(());
+    };
+    patch_player(http, &session, guild_id, json!({ "volume": volume })).await
+}
+
+pub async fn destroy_player(http: &Client, state: &AppState, guild_id: u64) {
+    let Some(session) = state.active_lavalink() else {
+        return;
+    };
+    let url = format!(
+        "{}/v4/sessions/{}/players/{guild_id}",
+        session.base_url, session.session_id
+    );
+    let _ = timeout(
+        Duration::from_secs(6),
+        http.delete(&url)
+            .header("Authorization", &session.password)
+            .send(),
+    )
+    .await;
+}

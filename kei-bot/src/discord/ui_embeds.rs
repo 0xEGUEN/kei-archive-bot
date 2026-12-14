@@ -66,6 +66,11 @@ pub fn build_music_panel(state: &AppState) -> Value {
     let loop_mode = state.loop_mode();
     let loop_label = state.loop_mode_label();
     let autoplay = state.is_autoplay();
+    let vol = state.volume_percent();
+    let node_label = state
+        .active_lavalink()
+        .map(|s| s.name)
+        .unwrap_or_else(|| "connecting".to_string());
     let bot_icon = state.bot_avatar_url.read().ok().and_then(|g| g.clone());
 
     let mut author_obj = json!({ "name": "MUSIC PANEL" });
@@ -83,7 +88,7 @@ pub fn build_music_panel(state: &AppState) -> Value {
             let dur = format_track_duration(t.duration_secs);
             let status_note = if paused { "⏸️ Paused • " } else { "" };
             let footer_text = format!(
-                "{status_note}Loop: {loop_label} • AutoPlay: {} • Antrean: {queue_len} lagu",
+                "{status_note}Vol: {vol}% • Loop: {loop_label} • AutoPlay: {} • Antrean: {queue_len} • Node: {node_label}",
                 if autoplay { "On" } else { "Off" }
             );
 
@@ -119,7 +124,7 @@ pub fn build_music_panel(state: &AppState) -> Value {
                 "description": "💿 *Tidak ada lagu yang sedang diputar.*\nPakai `/play <judul / link YouTube / YT Music / Spotify>` untuk mulai memutar musik!",
                 "footer": {
                     "text": format!(
-                        "Loop: {loop_label} • AutoPlay: {} • Antrean: {queue_len} lagu",
+                        "Vol: {vol}% • Loop: {loop_label} • AutoPlay: {} • Antrean: {queue_len} • Node: {node_label}",
                         if autoplay { "On" } else { "Off" }
                     )
                 }
@@ -144,9 +149,15 @@ pub fn build_music_panel(state: &AppState) -> Value {
                     {
                         "type": 2,
                         "style": 2,
+                        "label": "🔉 Down",
+                        "custom_id": "mp:vol_down"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
                         "label": "⏮️ Back",
                         "custom_id": "mp:back",
-                        "disabled": !has_history
+                        "disabled": !has_history && !has_music
                     },
                     {
                         "type": 2,
@@ -164,16 +175,9 @@ pub fn build_music_panel(state: &AppState) -> Value {
                     },
                     {
                         "type": 2,
-                        "style": 4,
-                        "label": "⏹️ Stop",
-                        "custom_id": "mp:stop",
-                        "disabled": !has_music && queue_len == 0
-                    },
-                    {
-                        "type": 2,
                         "style": 2,
-                        "label": "🔃 Refresh",
-                        "custom_id": "mp:refresh"
+                        "label": "🔊 Up",
+                        "custom_id": "mp:vol_up"
                     }
                 ]
             },
@@ -192,6 +196,13 @@ pub fn build_music_panel(state: &AppState) -> Value {
                         "style": loop_style,
                         "label": format!("🔁 Loop: {loop_label}"),
                         "custom_id": "mp:loop"
+                    },
+                    {
+                        "type": 2,
+                        "style": 4,
+                        "label": "⏹️ Stop",
+                        "custom_id": "mp:stop",
+                        "disabled": !has_music && queue_len == 0
                     },
                     {
                         "type": 2,

@@ -1,10 +1,7 @@
 use std::{
     collections::VecDeque,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{atomic::Ordering, Arc},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::Client;
@@ -12,11 +9,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{
     discord::ui_embeds::sync_music_panel,
-    music::{
-        audio_stream::stream_track_opus,
-        youtube::{cleanup_local_ytdlp, resolve_ytdlp_track},
-    },
-    state::{AppState, BotCommand, MusicCommand, OpusFrame, Track},
+    music::{lavalink, ResolvedInput},
+    state::{AppState, BotCommand, LavalinkEvent, MusicCommand, Track, VoiceStatus},
 };
 
 fn shuffle_queue(queue: &mut VecDeque<Track>) {
@@ -43,331 +37,393 @@ fn shuffle_queue(queue: &mut VecDeque<Track>) {
 pub fn spawn_music_player(
     state: Arc<AppState>,
     http: Client,
-    opus_tx: mpsc::Sender<OpusFrame>,
     mut music_rx: mpsc::UnboundedReceiver<MusicCommand>,
+    mut lavalink_event_rx: mpsc::UnboundedReceiver<LavalinkEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
-        if !state.config.ytdlp_keep_binary {
-            cleanup_local_ytdlp(&state);
-        }
-        let mut active_cancel: Option<Arc<AtomicBool>> = None;
-        let mut active_handle: Option<tokio::task::JoinHandle<()>> = None;
-        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Option<Track>>();
+        let mut was_muted_before_music: Option<bool> = None;
+        let mut last_played_track: Option<Track> = None;
 
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
 
-            if active_handle.is_none() {
-                let next_track = state
-                    .music_queue
-                    .write()
-                    .ok()
-                    .and_then(|mut q| q.pop_front());
+            let next_track = state
+                .music_queue
+                .write()
+                .ok()
+                .and_then(|mut q| q.pop_front());
 
-                if let Some(mut track) = next_track {
-                    state.music_paused.store(false, Ordering::Relaxed);
-                    if let Ok(mut np) = state.now_playing.write() {
-                        *np = Some(track.clone());
-                    }
-                    if state.is_muted() {
-                        state.send_cmd(BotCommand::SetMute(false));
-                    }
-
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    active_cancel = Some(Arc::clone(&cancel));
-                    let http_c = http.clone();
-                    let st_c = Arc::clone(&state);
-                    let opus_tx_c = opus_tx.clone();
-                    let done_tx_c = done_tx.clone();
-
-                    active_handle = Some(tokio::spawn(async move {
-                        if track.stream_url.is_empty() {
-                            if let Some(ref lq) = track.lazy_query {
-                                st_c.log(format!("[Music] Resolving stream for: {}", track.title));
-                                match resolve_ytdlp_track(
-                                    &http_c,
-                                    &st_c,
-                                    lq,
-                                    track.requested_by.clone(),
-                                    track.requested_by_id,
-                                )
-                                .await
-                                {
-                                    Ok(resolved) => {
-                                        track.stream_url = resolved.stream_url;
-                                        track.ext = resolved.ext;
-                                        track.user_agent = resolved.user_agent;
-                                        if track.thumbnail.is_none() {
-                                            track.thumbnail = resolved.thumbnail;
-                                        }
-                                        if track.duration_secs.is_none() {
-                                            track.duration_secs = resolved.duration_secs;
-                                        }
-                                        if let Ok(mut np) = st_c.now_playing.write() {
-                                            *np = Some(track.clone());
-                                        }
+            let Some(mut track) = next_track else {
+                // AutoPlay: queue empty + autoplay enabled + we have a previous track
+                if state.is_autoplay() {
+                    if let Some(prev) = last_played_track.clone() {
+                        let base = if !prev.author.is_empty()
+                            && !prev.author.eq_ignore_ascii_case("Unknown Artist")
+                        {
+                            format!("{} {} official audio", prev.author, prev.title)
+                        } else {
+                            format!("{} mix", prev.title)
+                        };
+                        state.log(format!("[Music] AutoPlay mencari lagu berikutnya: {base}"));
+                        if let Ok(resolved) = lavalink::load_tracks(
+                            &http,
+                            &state,
+                            &base,
+                            "AutoPlay".to_string(),
+                            None,
+                        )
+                        .await
+                        {
+                            let candidate = match resolved {
+                                ResolvedInput::Single(t) => Some(t),
+                                ResolvedInput::Playlist { mut tracks, .. } => tracks.drain(..).next(),
+                            };
+                            if let Some(auto_track) = candidate {
+                                if auto_track.webpage_url != prev.webpage_url {
+                                    if let Ok(mut q) = state.music_queue.write() {
+                                        q.push_back(auto_track);
                                     }
-                                    Err(err) => {
-                                        st_c.log_err(format!(
-                                            "[Music] Failed resolving '{}': {err}",
-                                            track.title
-                                        ));
-                                        let _ = done_tx_c.send(None);
-                                        return;
-                                    }
+                                    continue;
                                 }
                             }
                         }
+                    }
+                }
 
-                        if cancel.load(Ordering::Relaxed) {
-                            let _ = done_tx_c.send(None);
-                            return;
+                if let Some(prev_muted) = was_muted_before_music.take() {
+                    if prev_muted {
+                        state.send_cmd(BotCommand::SetMute(true));
+                    }
+                }
+                if let Ok(mut np) = state.now_playing.write() {
+                    *np = None;
+                }
+                state.music_paused.store(false, Ordering::Relaxed);
+                sync_music_panel(&http, &state).await;
+
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
                         }
-
-                        st_c.log(format!("[Music] Now playing: {}", track.title));
-                        sync_music_panel(&http_c, &st_c).await;
-
-                        if let Err(err) =
-                            stream_track_opus(&http_c, &track, &opus_tx_c, Arc::clone(&cancel))
-                                .await
-                        {
-                            st_c.log_err(format!("[Music] Playback error ({}): {err}", track.title));
+                    }
+                    _ = lavalink_event_rx.recv() => {
+                        // Drain idle events
+                    }
+                    cmd = music_rx.recv() => {
+                        match cmd {
+                            Some(MusicCommand::Enqueue(t)) => {
+                                if let Ok(mut q) = state.music_queue.write() {
+                                    q.push_back(t);
+                                }
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::Back) => {
+                                if let Some(prev) = state.pop_history() {
+                                    if let Ok(mut q) = state.music_queue.write() {
+                                        q.push_front(prev);
+                                    }
+                                    sync_music_panel(&http, &state).await;
+                                }
+                            }
+                            Some(MusicCommand::Shuffle) => {
+                                if let Ok(mut q) = state.music_queue.write() {
+                                    shuffle_queue(&mut q);
+                                }
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::CycleLoop) => {
+                                let mode = state.cycle_loop_mode();
+                                state.log(format!("[Music] Loop mode: {}", state.loop_mode_label()));
+                                let _ = mode;
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::ToggleAutoplay) => {
+                                let on = state.toggle_autoplay();
+                                state.log(format!("[Music] AutoPlay: {}", if on { "ON" } else { "OFF" }));
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::VolumeDown) => {
+                                let vol = state.adjust_volume(-10);
+                                if let Some(gid) = state.guild_id() {
+                                    let _ = lavalink::set_volume(&http, &state, gid, vol).await;
+                                }
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::VolumeUp) => {
+                                let vol = state.adjust_volume(10);
+                                if let Some(gid) = state.guild_id() {
+                                    let _ = lavalink::set_volume(&http, &state, gid, vol).await;
+                                }
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::Stop) => {
+                                if let Ok(mut q) = state.music_queue.write() {
+                                    q.clear();
+                                }
+                                if let Some(gid) = state.guild_id() {
+                                    let _ = lavalink::stop_player(&http, &state, gid).await;
+                                }
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::Skip) | Some(MusicCommand::TogglePause) => {}
+                            None => break,
                         }
+                    }
+                }
+                continue;
+            };
 
-                        if cancel.load(Ordering::Relaxed) {
-                            let _ = done_tx_c.send(None);
-                        } else {
-                            let _ = done_tx_c.send(Some(track));
+            // Lazy-resolve tracks without an encoded payload (e.g. Spotify embed fallback)
+            if track.encoded.is_none() {
+                if let Some(ref lq) = track.lazy_query.clone() {
+                    state.log(format!("[Music] Resolving track via Lavalink: {}", track.title));
+                    match lavalink::load_tracks(
+                        &http,
+                        &state,
+                        lq,
+                        track.requested_by.clone(),
+                        track.requested_by_id,
+                    )
+                    .await
+                    {
+                        Ok(ResolvedInput::Single(resolved)) => {
+                            track.encoded = resolved.encoded;
+                            if track.thumbnail.is_none() {
+                                track.thumbnail = resolved.thumbnail;
+                            }
+                            if track.duration_secs.is_none() {
+                                track.duration_secs = resolved.duration_secs;
+                            }
                         }
-                    }));
+                        Ok(ResolvedInput::Playlist { mut tracks, .. }) => {
+                            if let Some(resolved) = tracks.drain(..).next() {
+                                track.encoded = resolved.encoded;
+                                if track.thumbnail.is_none() {
+                                    track.thumbnail = resolved.thumbnail;
+                                }
+                                if track.duration_secs.is_none() {
+                                    track.duration_secs = resolved.duration_secs;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            state.log_err(format!(
+                                "[Music] Gagal memuat '{}': {err}",
+                                track.title
+                            ));
+                            continue;
+                        }
+                    }
                 }
             }
 
-            tokio::select! {
-                biased;
+            let Some(encoded) = track.encoded.clone() else {
+                state.log_err(format!(
+                    "[Music] Track '{}' tidak memiliki payload Lavalink.",
+                    track.title
+                ));
+                continue;
+            };
 
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
+            // Auto-unmute while playing music
+            if was_muted_before_music.is_none() {
+                let prev = state.is_muted();
+                was_muted_before_music = Some(prev);
+                if prev {
+                    state.send_cmd(BotCommand::SetMute(false));
                 }
+            }
 
-                Some(finished_opt) = done_rx.recv() => {
-                    active_handle = None;
-                    active_cancel = None;
-                    if let Ok(mut np) = state.now_playing.write() {
-                        *np = None;
+            // Wait briefly for target guild_id, Lavalink session, and voice connection so intro isn't clipped
+            let mut guild_id_opt = state.guild_id();
+            for _ in 0..12 {
+                let voice_ready = matches!(state.get_status(), VoiceStatus::Connected { .. });
+                if guild_id_opt.is_some() && state.active_lavalink().is_some() && voice_ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                guild_id_opt = state.guild_id();
+            }
+
+            let Some(guild_id) = guild_id_opt else {
+                state.log_err("[Music] Tidak ada voice channel aktif untuk memutar musik.");
+                continue;
+            };
+
+            state.music_paused.store(false, Ordering::Relaxed);
+            if let Ok(mut np) = state.now_playing.write() {
+                *np = Some(track.clone());
+            }
+            state.log(format!(
+                "[Music] Now playing via Lavalink: {} ({})",
+                track.title, track.requested_by
+            ));
+
+            // Drain any stale events before starting new track
+            while lavalink_event_rx.try_recv().is_ok() {}
+
+            let volume = state.volume_percent();
+            if let Err(err) = lavalink::play_track(&http, &state, guild_id, &encoded, volume).await
+            {
+                state.log_err(format!("[Music] Lavalink play error: {err}"));
+                continue;
+            }
+            sync_music_panel(&http, &state).await;
+
+            let mut stopped = false;
+            let mut skipped = false;
+            let mut went_back = false;
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            let _ = lavalink::stop_player(&http, &state, guild_id).await;
+                            stopped = true;
+                            break;
+                        }
                     }
-
-                    if let Some(mut finished) = finished_opt {
-                        let loop_mode = state.loop_mode();
-                        if loop_mode == 1 {
-                            finished.stream_url.clear();
-                            if let Ok(mut q) = state.music_queue.write() {
-                                q.push_front(finished);
+                    ev = lavalink_event_rx.recv() => {
+                        match ev {
+                            Some(LavalinkEvent::TrackStart) => {
+                                sync_music_panel(&http, &state).await;
                             }
-                        } else {
-                            let for_autoplay = finished.clone();
-                            let mut hist_copy = finished.clone();
-                            hist_copy.stream_url.clear();
-                            if let Ok(mut hist) = state.music_history.write() {
-                                if hist.len() >= 20 {
-                                    hist.pop_front();
+                            Some(LavalinkEvent::TrackEnd { reason }) => {
+                                if reason == "replaced" {
+                                    // Replaced by a new track call, ignore
+                                    continue;
                                 }
-                                hist.push_back(hist_copy);
-                            }
-
-                            if loop_mode == 2 {
-                                finished.stream_url.clear();
-                                if let Ok(mut q) = state.music_queue.write() {
-                                    q.push_back(finished);
-                                }
-                            } else {
-                                let queue_empty = state
-                                    .music_queue
-                                    .read()
-                                    .map(|q| q.is_empty())
-                                    .unwrap_or(true);
-                                if queue_empty && state.is_autoplay() {
-                                    let ap_track = Track {
-                                        title: format!("AutoPlay ({})", for_autoplay.author),
-                                        author: for_autoplay.author.clone(),
-                                        thumbnail: None,
-                                        webpage_url: for_autoplay.webpage_url.clone(),
-                                        stream_url: String::new(),
-                                        lazy_query: Some(format!("{} songs mix", for_autoplay.author)),
-                                        ext: "webm".to_string(),
-                                        duration_secs: None,
-                                        requested_by: "AutoPlay".to_string(),
-                                        requested_by_id: None,
-                                        user_agent: None,
-                                    };
-                                    if let Ok(mut q) = state.music_queue.write() {
-                                        q.push_back(ap_track);
-                                    }
-                                    state.log(format!(
-                                        "[Music] AutoPlay queued related track for '{}'",
-                                        for_autoplay.author
+                                if reason == "loadFailed" {
+                                    state.log_err(format!(
+                                        "[Music] Lavalink gagal memuat stream untuk '{}'.",
+                                        track.title
                                     ));
                                 }
+                                break;
                             }
+                            Some(LavalinkEvent::TrackException { message }) => {
+                                state.log_err(format!("[Music] Lavalink exception: {message}"));
+                                break;
+                            }
+                            None => break,
                         }
                     }
-
-                    let still_empty = state
-                        .music_queue
-                        .read()
-                        .map(|q| q.is_empty())
-                        .unwrap_or(true);
-                    if still_empty {
-                        sync_music_panel(&http, &state).await;
-                    }
-                }
-
-                Some(cmd) = music_rx.recv() => {
-                    match cmd {
-                        MusicCommand::Enqueue(track) => {
-                            if let Ok(mut q) = state.music_queue.write() {
-                                q.push_back(track);
-                            }
-                            if state.current_track().is_some() {
-                                sync_music_panel(&http, &state).await;
-                            }
-                        }
-                        MusicCommand::Back => {
-                            let prev = state
-                                .music_history
-                                .write()
-                                .ok()
-                                .and_then(|mut h| h.pop_back());
-                            if let Some(mut prev_track) = prev {
-                                prev_track.stream_url.clear();
-                                if let Some(mut cur) = state.current_track() {
-                                    cur.stream_url.clear();
-                                    if let Ok(mut q) = state.music_queue.write() {
-                                        q.push_front(cur);
-                                    }
-                                }
+                    cmd = music_rx.recv() => {
+                        match cmd {
+                            Some(MusicCommand::Enqueue(t)) => {
                                 if let Ok(mut q) = state.music_queue.write() {
-                                    q.push_front(prev_track);
+                                    q.push_back(t);
                                 }
-                                state.music_paused.store(false, Ordering::Relaxed);
-                                if let Some(cancel) = active_cancel.take() {
-                                    cancel.store(true, Ordering::Relaxed);
-                                }
-                                if let Some(handle) = active_handle.take() {
-                                    handle.abort();
-                                }
-                                {
-                                    let mut rx = state.opus_rx.lock().await;
-                                    while rx.try_recv().is_ok() {}
-                                }
-                                if let Ok(mut np) = state.now_playing.write() {
-                                    *np = None;
-                                }
-                                state.log("[Music] Going back to previous track.");
-                            }
-                        }
-                        MusicCommand::Skip => {
-                            if let Some(mut cur) = state.current_track() {
-                                cur.stream_url.clear();
-                                if let Ok(mut hist) = state.music_history.write() {
-                                    if hist.len() >= 20 {
-                                        hist.pop_front();
-                                    }
-                                    hist.push_back(cur);
-                                }
-                            }
-                            state.music_paused.store(false, Ordering::Relaxed);
-                            if let Some(cancel) = active_cancel.take() {
-                                cancel.store(true, Ordering::Relaxed);
-                            }
-                            if let Some(handle) = active_handle.take() {
-                                handle.abort();
-                            }
-                            {
-                                let mut rx = state.opus_rx.lock().await;
-                                while rx.try_recv().is_ok() {}
-                            }
-                            if let Ok(mut np) = state.now_playing.write() {
-                                *np = None;
-                            }
-                            state.log("[Music] Track skipped.");
-                            let queue_empty = state
-                                .music_queue
-                                .read()
-                                .map(|q| q.is_empty())
-                                .unwrap_or(true);
-                            if queue_empty {
                                 sync_music_panel(&http, &state).await;
                             }
-                        }
-                        MusicCommand::Stop => {
-                            state.music_paused.store(false, Ordering::Relaxed);
-                            if let Ok(mut q) = state.music_queue.write() {
-                                q.clear();
+                            Some(MusicCommand::Skip) => {
+                                state.log("[Music] Skipping current track.");
+                                skipped = true;
+                                let _ = lavalink::stop_player(&http, &state, guild_id).await;
+                                break;
                             }
-                            if let Some(cancel) = active_cancel.take() {
-                                cancel.store(true, Ordering::Relaxed);
+                            Some(MusicCommand::Back) => {
+                                if let Some(prev) = state.pop_history() {
+                                    state.log(format!("[Music] Going back to: {}", prev.title));
+                                    if let Ok(mut q) = state.music_queue.write() {
+                                        q.push_front(track.clone());
+                                        q.push_front(prev);
+                                    }
+                                    went_back = true;
+                                    let _ = lavalink::stop_player(&http, &state, guild_id).await;
+                                    break;
+                                } else {
+                                    // Restart current track
+                                    state.log("[Music] Restarting current track.");
+                                    if let Ok(mut q) = state.music_queue.write() {
+                                        q.push_front(track.clone());
+                                    }
+                                    went_back = true;
+                                    let _ = lavalink::stop_player(&http, &state, guild_id).await;
+                                    break;
+                                }
                             }
-                            if let Some(handle) = active_handle.take() {
-                                handle.abort();
+                            Some(MusicCommand::Stop) => {
+                                state.log("[Music] Stopping playback and clearing queue.");
+                                stopped = true;
+                                if let Ok(mut q) = state.music_queue.write() {
+                                    q.clear();
+                                }
+                                let _ = lavalink::stop_player(&http, &state, guild_id).await;
+                                break;
                             }
-                            {
-                                let mut rx = state.opus_rx.lock().await;
-                                while rx.try_recv().is_ok() {}
+                            Some(MusicCommand::TogglePause) => {
+                                let now_paused = !state.music_paused.load(Ordering::Relaxed);
+                                state.music_paused.store(now_paused, Ordering::Relaxed);
+                                let _ = lavalink::set_paused(&http, &state, guild_id, now_paused).await;
+                                state.log(format!(
+                                    "[Music] {}.",
+                                    if now_paused { "Paused" } else { "Resumed" }
+                                ));
+                                sync_music_panel(&http, &state).await;
                             }
-                            if let Ok(mut np) = state.now_playing.write() {
-                                *np = None;
+                            Some(MusicCommand::VolumeDown) => {
+                                let vol = state.adjust_volume(-10);
+                                let _ = lavalink::set_volume(&http, &state, guild_id, vol).await;
+                                state.log(format!("[Music] Volume: {vol}%"));
+                                sync_music_panel(&http, &state).await;
                             }
-                            state.log("[Music] Playback stopped and queue cleared.");
-                            sync_music_panel(&http, &state).await;
-                        }
-                        MusicCommand::TogglePause => {
-                            let new_val = !state.is_music_paused();
-                            state.music_paused.store(new_val, Ordering::Relaxed);
-                            state.log(if new_val {
-                                "[Music] Playback paused."
-                            } else {
-                                "[Music] Playback resumed."
-                            });
-                            sync_music_panel(&http, &state).await;
-                        }
-                        MusicCommand::Shuffle => {
-                            if let Ok(mut q) = state.music_queue.write() {
-                                shuffle_queue(&mut q);
+                            Some(MusicCommand::VolumeUp) => {
+                                let vol = state.adjust_volume(10);
+                                let _ = lavalink::set_volume(&http, &state, guild_id, vol).await;
+                                state.log(format!("[Music] Volume: {vol}%"));
+                                sync_music_panel(&http, &state).await;
                             }
-                            state.log("[Music] Queue shuffled.");
-                            sync_music_panel(&http, &state).await;
-                        }
-                        MusicCommand::CycleLoop => {
-                            let next = (state.loop_mode() + 1) % 3;
-                            state.loop_mode.store(next, Ordering::Relaxed);
-                            state.log(format!("[Music] Loop mode: {}", state.loop_mode_label()));
-                            sync_music_panel(&http, &state).await;
-                        }
-                        MusicCommand::ToggleAutoplay => {
-                            let next = !state.is_autoplay();
-                            state.autoplay.store(next, Ordering::Relaxed);
-                            state.log(format!(
-                                "[Music] AutoPlay: {}",
-                                if next { "ON" } else { "OFF" }
-                            ));
-                            sync_music_panel(&http, &state).await;
+                            Some(MusicCommand::Shuffle) => {
+                                if let Ok(mut q) = state.music_queue.write() {
+                                    shuffle_queue(&mut q);
+                                }
+                                state.log("[Music] Queue shuffled.");
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::CycleLoop) => {
+                                state.cycle_loop_mode();
+                                state.log(format!("[Music] Loop mode: {}", state.loop_mode_label()));
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::ToggleAutoplay) => {
+                                let on = state.toggle_autoplay();
+                                state.log(format!("[Music] AutoPlay: {}", if on { "ON" } else { "OFF" }));
+                                sync_music_panel(&http, &state).await;
+                            }
+                            None => {
+                                stopped = true;
+                                break;
+                            }
                         }
                     }
                 }
             }
-        }
 
-        if let Some(cancel) = active_cancel {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        if let Some(handle) = active_handle {
-            handle.abort();
+            if !went_back {
+                state.push_history(track.clone());
+                last_played_track = Some(track.clone());
+            }
+
+            if !stopped && !went_back {
+                let loop_mode = state.loop_mode();
+                if loop_mode == 1 && !skipped {
+                    if let Ok(mut q) = state.music_queue.write() {
+                        q.push_front(track);
+                    }
+                } else if loop_mode == 2 {
+                    if let Ok(mut q) = state.music_queue.write() {
+                        q.push_back(track);
+                    }
+                }
+            }
+            if stopped {
+                last_played_track = None;
+            }
         }
     });
 }

@@ -5,7 +5,7 @@ use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::{
-    music::{youtube::resolve_ytdlp_track, ResolvedInput},
+    music::{lavalink, ResolvedInput},
     state::{AppState, Track},
 };
 
@@ -145,11 +145,18 @@ pub async fn resolve_spotify_input(
             };
 
             state.log(format!(
-                "[Music] Spotify track detected: '{title}' by '{artists}' -> searching YouTube..."
+                "[Music] Spotify track detected: '{title}' by '{artists}' -> searching via Lavalink..."
             ));
-            let mut track =
-                resolve_ytdlp_track(http, state, &search_query, requested_by, requested_by_id)
+            let resolved =
+                lavalink::load_tracks(http, state, &search_query, requested_by, requested_by_id)
                     .await?;
+            let mut track = match resolved {
+                ResolvedInput::Single(t) => t,
+                ResolvedInput::Playlist { mut tracks, .. } => tracks
+                    .drain(..)
+                    .next()
+                    .ok_or_else(|| "Gagal menemukan lagu Spotify di Lavalink.".to_string())?,
+            };
             track.title = title;
             if !artists.is_empty() {
                 track.author = artists;
@@ -202,13 +209,11 @@ pub async fn resolve_spotify_input(
                     author: display_author,
                     thumbnail: None,
                     webpage_url: final_url.clone(),
-                    stream_url: String::new(),
+                    encoded: None,
                     lazy_query: Some(search_q),
-                    ext: "webm".to_string(),
                     duration_secs: dur_secs,
                     requested_by: requested_by.clone(),
                     requested_by_id,
-                    user_agent: None,
                 });
             }
 

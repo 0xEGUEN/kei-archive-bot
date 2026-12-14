@@ -338,6 +338,14 @@ async fn handle_component(
         }
 
         match custom_id {
+            "mp:vol_down" => {
+                state.send_music(MusicCommand::VolumeDown);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            "mp:vol_up" => {
+                state.send_music(MusicCommand::VolumeUp);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
             "mp:back" => {
                 state.send_music(MusicCommand::Back);
                 tokio::time::sleep(Duration::from_millis(200)).await;

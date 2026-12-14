@@ -27,6 +27,7 @@ use crate::{
         rest::refresh_guild_voice_channels,
         slash_commands::{clear_global_commands, register_guild_commands},
     },
+    music::lavalink,
     state::{AppState, BotCommand, VoiceStatus},
     voice::{run_voice_session, VoiceConnectionInfo},
 };
@@ -291,6 +292,7 @@ pub async fn run_gateway_session(
                         pending.endpoint = None;
                         state.log("[UI] Leaving voice channel (paused).");
                         if let Some(gid) = state.guild_id() {
+                            lavalink::destroy_player(&http, &state, gid).await;
                             send_voice_state(&mut ws, gid, None, state.is_muted(), state.is_deafened()).await?;
                         }
                     }
@@ -307,6 +309,7 @@ pub async fn run_gateway_session(
                         }
                         if let Some(old_gid) = prev_gid {
                             if old_gid != new_gid {
+                                lavalink::destroy_player(&http, &state, old_gid).await;
                                 let _ = send_voice_state(&mut ws, old_gid, None, false, false).await;
                             }
                         }
@@ -359,6 +362,25 @@ pub async fn run_gateway_session(
                             p.activity_text
                         ));
                         send_presence_update(&mut ws, &p).await?;
+                    }
+                    BotCommand::LavalinkReady => {
+                        if !state.is_paused() {
+                            if let Some((gid, ch)) = state.target() {
+                                if let Some(old) = active_voice.take() {
+                                    old.stop().await;
+                                }
+                                pending.session_id = None;
+                                pending.token = None;
+                                pending.endpoint = None;
+                                state.set_status(VoiceStatus::Connecting);
+                                state.log(format!(
+                                    "[Lavalink] Handing over voice channel {ch} in guild {gid} to Lavalink..."
+                                ));
+                                let _ = send_voice_state(&mut ws, gid, None, state.is_muted(), state.is_deafened()).await;
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                send_voice_state(&mut ws, gid, Some(ch), state.is_muted(), state.is_deafened()).await?;
+                            }
+                        }
                     }
                 }
             }
@@ -532,14 +554,34 @@ pub async fn run_gateway_session(
                                                             old.stop().await;
                                                         }
                                                         voice_fail_attempts = 0;
-                                                        let task_id = next_voice_gen;
-                                                        next_voice_gen += 1;
-                                                        active_voice = Some(spawn_voice_task(
-                                                            task_id,
-                                                            info,
-                                                            Arc::clone(&state),
-                                                            voice_ended_tx.clone(),
-                                                        ));
+                                                        if state.active_lavalink().is_some() {
+                                                            let http_l = http.clone();
+                                                            let st_l = Arc::clone(&state);
+                                                            tokio::spawn(async move {
+                                                                if let Err(err) = lavalink::update_player_voice(
+                                                                    &http_l,
+                                                                    &st_l,
+                                                                    info.guild_id,
+                                                                    info.channel_id,
+                                                                    &info.session_id,
+                                                                    &info.token,
+                                                                    &info.endpoint,
+                                                                )
+                                                                .await
+                                                                {
+                                                                    st_l.log_err(format!("[Lavalink] Voice update error: {err}"));
+                                                                }
+                                                            });
+                                                        } else {
+                                                            let task_id = next_voice_gen;
+                                                            next_voice_gen += 1;
+                                                            active_voice = Some(spawn_voice_task(
+                                                                task_id,
+                                                                info,
+                                                                Arc::clone(&state),
+                                                                voice_ended_tx.clone(),
+                                                            ));
+                                                        }
                                                     }
                                                 }
                                             }
@@ -577,14 +619,34 @@ pub async fn run_gateway_session(
                                             }
                                             voice_fail_attempts = 0;
                                             rejoin_at = None;
-                                            let task_id = next_voice_gen;
-                                            next_voice_gen += 1;
-                                            active_voice = Some(spawn_voice_task(
-                                                task_id,
-                                                info,
-                                                Arc::clone(&state),
-                                                voice_ended_tx.clone(),
-                                            ));
+                                            if state.active_lavalink().is_some() {
+                                                let http_l = http.clone();
+                                                let st_l = Arc::clone(&state);
+                                                tokio::spawn(async move {
+                                                    if let Err(err) = lavalink::update_player_voice(
+                                                        &http_l,
+                                                        &st_l,
+                                                        info.guild_id,
+                                                        info.channel_id,
+                                                        &info.session_id,
+                                                        &info.token,
+                                                        &info.endpoint,
+                                                    )
+                                                    .await
+                                                    {
+                                                        st_l.log_err(format!("[Lavalink] Voice update error: {err}"));
+                                                    }
+                                                });
+                                            } else {
+                                                let task_id = next_voice_gen;
+                                                next_voice_gen += 1;
+                                                active_voice = Some(spawn_voice_task(
+                                                    task_id,
+                                                    info,
+                                                    Arc::clone(&state),
+                                                    voice_ended_tx.clone(),
+                                                ));
+                                            }
                                         }
                                     }
                                     _ => {}
@@ -642,6 +704,7 @@ pub async fn run_gateway_session(
         old.stop().await;
     }
     if let Some(gid) = state.guild_id() {
+        lavalink::destroy_player(&http, &state, gid).await;
         let _ = send_voice_state(&mut ws, gid, None, false, false).await;
     }
     let _ = ws.close(None).await;

@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering},
         RwLock,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -22,6 +22,22 @@ pub enum BotCommand {
     SetMute(bool),
     ToggleDeaf,
     UpdatePresence(PresenceConfig),
+    LavalinkReady,
+}
+
+#[derive(Clone, Debug)]
+pub struct LavalinkSession {
+    pub name: String,
+    pub base_url: String,
+    pub password: String,
+    pub session_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum LavalinkEvent {
+    TrackStart,
+    TrackEnd { reason: String },
+    TrackException { message: String },
 }
 
 #[derive(Clone, Debug)]
@@ -30,13 +46,11 @@ pub struct Track {
     pub author: String,
     pub thumbnail: Option<String>,
     pub webpage_url: String,
-    pub stream_url: String,
+    pub encoded: Option<String>,
     pub lazy_query: Option<String>,
-    pub ext: String,
     pub duration_secs: Option<u64>,
     pub requested_by: String,
     pub requested_by_id: Option<u64>,
-    pub user_agent: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +60,8 @@ pub enum MusicCommand {
     Skip,
     Stop,
     TogglePause,
+    VolumeDown,
+    VolumeUp,
     Shuffle,
     CycleLoop,
     ToggleAutoplay,
@@ -102,10 +118,12 @@ pub struct AppState {
     pub music_queue: RwLock<VecDeque<Track>>,
     pub music_history: RwLock<VecDeque<Track>>,
     pub music_paused: AtomicBool,
+    pub volume: AtomicU16,
     pub loop_mode: AtomicU8, // 0 = Off, 1 = Track, 2 = Queue
     pub autoplay: AtomicBool,
     pub music_panel_channel_id: AtomicU64,
     pub music_panel_message_id: AtomicU64,
+    pub lavalink: RwLock<Option<LavalinkSession>>,
     pub presence: RwLock<PresenceConfig>,
     pub logs: RwLock<VecDeque<String>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCommand>,
@@ -166,10 +184,12 @@ impl AppState {
             music_queue: RwLock::new(VecDeque::new()),
             music_history: RwLock::new(VecDeque::new()),
             music_paused: AtomicBool::new(false),
+            volume: AtomicU16::new(80),
             loop_mode: AtomicU8::new(0),
             autoplay: AtomicBool::new(false),
             music_panel_channel_id: AtomicU64::new(0),
             music_panel_message_id: AtomicU64::new(0),
+            lavalink: RwLock::new(None),
             presence: RwLock::new(presence),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             cmd_tx,
@@ -378,6 +398,52 @@ impl AppState {
 
     pub fn send_music(&self, cmd: MusicCommand) {
         let _ = self.music_tx.send(cmd);
+    }
+
+    pub fn active_lavalink(&self) -> Option<LavalinkSession> {
+        self.lavalink.read().ok()?.clone()
+    }
+
+    pub fn set_lavalink(&self, session: Option<LavalinkSession>) {
+        if let Ok(mut guard) = self.lavalink.write() {
+            *guard = session;
+        }
+    }
+
+    pub fn volume_percent(&self) -> u16 {
+        self.volume.load(Ordering::Relaxed)
+    }
+
+    pub fn adjust_volume(&self, delta: i16) -> u16 {
+        let cur = self.volume.load(Ordering::Relaxed) as i16;
+        let next = (cur + delta).clamp(10, 150) as u16;
+        self.volume.store(next, Ordering::Relaxed);
+        next
+    }
+
+    pub fn push_history(&self, track: Track) {
+        if let Ok(mut h) = self.music_history.write() {
+            if h.len() >= 25 {
+                h.pop_front();
+            }
+            h.push_back(track);
+        }
+    }
+
+    pub fn pop_history(&self) -> Option<Track> {
+        self.music_history.write().ok()?.pop_back()
+    }
+
+    pub fn cycle_loop_mode(&self) -> u8 {
+        let next = (self.loop_mode.load(Ordering::Relaxed) + 1) % 3;
+        self.loop_mode.store(next, Ordering::Relaxed);
+        next
+    }
+
+    pub fn toggle_autoplay(&self) -> bool {
+        let next = !self.autoplay.load(Ordering::Relaxed);
+        self.autoplay.store(next, Ordering::Relaxed);
+        next
     }
 }
 

@@ -11,6 +11,27 @@ pub struct PresenceConfig {
     pub activity_text: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct LavalinkNodeConfig {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub password: String,
+    pub secure: bool,
+}
+
+impl LavalinkNodeConfig {
+    pub fn http_base(&self) -> String {
+        let scheme = if self.secure { "https" } else { "http" };
+        format!("{scheme}://{}:{}", self.host, self.port)
+    }
+
+    pub fn ws_url(&self) -> String {
+        let scheme = if self.secure { "wss" } else { "ws" };
+        format!("{scheme}://{}:{}/v4/websocket", self.host, self.port)
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub token: String,
@@ -22,9 +43,7 @@ pub struct Config {
     pub web_port: u16,
     pub web_password: Option<String>,
     pub public_controls: bool,
-    pub ytdlp_cookies: Option<String>,
-    pub ytdlp_proxy: Option<String>,
-    pub ytdlp_keep_binary: bool,
+    pub lavalink_nodes: Vec<LavalinkNodeConfig>,
     pub owner_id: Option<u64>,
     pub default_presence: PresenceConfig,
 }
@@ -156,6 +175,73 @@ pub fn activity_type_label(t: u8) -> &'static str {
     }
 }
 
+fn parse_lavalink_nodes_env() -> Vec<LavalinkNodeConfig> {
+    let mut nodes = Vec::new();
+
+    if let Ok(raw) = env::var("LAVALINK_NODES") {
+        for (idx, item) in raw.split(',').enumerate() {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Format: host:port:password[:secure]
+            let parts: Vec<&str> = trimmed.split(':').collect();
+            if parts.len() >= 3 {
+                let host = parts[0].trim();
+                let port = parts[1].trim().parse::<u16>().unwrap_or(2333);
+                let secure = if parts.len() >= 4 {
+                    matches!(
+                        parts.last().unwrap_or(&"").trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "ssl" | "tls" | "yes"
+                    )
+                } else {
+                    port == 443
+                };
+                let pass_end = if parts.len() >= 4 {
+                    parts.len() - 1
+                } else {
+                    parts.len()
+                };
+                let password = parts[2..pass_end].join(":");
+                if !host.is_empty() && !password.is_empty() {
+                    nodes.push(LavalinkNodeConfig {
+                        name: format!("custom-{}-{host}", idx + 1),
+                        host: host.to_string(),
+                        port,
+                        password,
+                        secure,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Ok(host) = env::var("LAVALINK_HOST") {
+        let host = host.trim();
+        if !host.is_empty() {
+            let port = env::var("LAVALINK_PORT")
+                .ok()
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .unwrap_or(2333);
+            let password = env::var("LAVALINK_PASSWORD")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "youshallnotpass".to_string());
+            let secure = parse_bool_env("LAVALINK_SECURE", port == 443);
+            nodes.push(LavalinkNodeConfig {
+                name: format!("env-{host}"),
+                host: host.to_string(),
+                port,
+                password,
+                secure,
+            });
+        }
+    }
+
+    nodes
+}
+
 pub fn load_config() -> Result<Config, String> {
     let token = env::var("DISCORD_TOKEN")
         .ok()
@@ -171,22 +257,7 @@ pub fn load_config() -> Result<Config, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let ytdlp_cookies = env::var("YTDLP_COOKIES")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            if Path::new("cookies.txt").is_file() {
-                Some("cookies.txt".to_string())
-            } else {
-                None
-            }
-        });
-
-    let ytdlp_proxy = env::var("YTDLP_PROXY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let lavalink_nodes = parse_lavalink_nodes_env();
 
     let owner_id = parse_optional_u64_env("OWNER_ID")?;
     let online_status = env::var("BOT_ONLINE_STATUS")
@@ -214,9 +285,7 @@ pub fn load_config() -> Result<Config, String> {
         web_port: parse_port_env(),
         web_password,
         public_controls: parse_bool_env("PUBLIC_CONTROLS", false),
-        ytdlp_cookies,
-        ytdlp_proxy,
-        ytdlp_keep_binary: parse_bool_env("YTDLP_KEEP_BINARY", false),
+        lavalink_nodes,
         owner_id,
         default_presence: PresenceConfig {
             online_status,

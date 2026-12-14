@@ -1,7 +1,7 @@
 use reqwest::Client;
 
 use crate::{
-    music::{spotify, youtube},
+    music::{lavalink, spotify},
     state::{AppState, Track},
 };
 
@@ -37,18 +37,29 @@ pub async fn resolve_input(
     let query = raw_query.trim();
     if query.is_empty() {
         return Err(
-            "Masukkan judul lagu, link YouTube / YouTube Music, atau link Spotify.".to_string(),
+            "Masukkan judul lagu, link YouTube / YouTube Music, Spotify, atau SoundCloud."
+                .to_string(),
         );
     }
 
-    if spotify::is_spotify_url(query) {
-        return spotify::resolve_spotify_input(http, state, query, requested_by, requested_by_id)
-            .await;
-    }
-
     let normalized = normalize_youtube_music_url(query);
-    let track =
-        youtube::resolve_ytdlp_track(http, state, &normalized, requested_by, requested_by_id)
-            .await?;
-    Ok(ResolvedInput::Single(track))
+
+    // Primary: Lavalink v4 handles YouTube, YT Music, Spotify (LavaSrc), SoundCloud, Deezer, HTTP, search
+    match lavalink::load_tracks(http, state, &normalized, requested_by.clone(), requested_by_id)
+        .await
+    {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            // If a public Lavalink node doesn't have the Spotify plugin enabled, parse Spotify metadata & resolve via Lavalink search
+            if spotify::is_spotify_url(query) {
+                state.log(format!(
+                    "[Music] Lavalink direct Spotify failed ({err}), using Spotify embed fallback..."
+                ));
+                spotify::resolve_spotify_input(http, state, query, requested_by, requested_by_id)
+                    .await
+            } else {
+                Err(err)
+            }
+        }
+    }
 }

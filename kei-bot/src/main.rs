@@ -49,17 +49,24 @@ async fn main() {
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     let (music_tx, music_rx) = mpsc::unbounded_channel();
-    let (opus_tx, opus_rx) = mpsc::channel(50);
+    let (lavalink_ev_tx, lavalink_ev_rx) = mpsc::unbounded_channel();
+    let (_opus_tx, opus_rx) = mpsc::channel(4);
     let state = Arc::new(AppState::new(config, cmd_tx, music_tx, opus_rx));
     let http = discord::build_http_client();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     dashboard::spawn_dashboard_server(Arc::clone(&state), http.clone(), shutdown_rx.clone());
+    music::spawn_lavalink_manager(
+        Arc::clone(&state),
+        http.clone(),
+        lavalink_ev_tx,
+        shutdown_rx.clone(),
+    );
     music::spawn_music_player(
         Arc::clone(&state),
         http.clone(),
-        opus_tx,
         music_rx,
+        lavalink_ev_rx,
         shutdown_rx.clone(),
     );
 
