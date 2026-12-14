@@ -692,69 +692,32 @@ pub async fn update_player_voice(
     let Some(session) = state.active_lavalink() else {
         return Err("Lavalink belum terhubung".to_string());
     };
-    let raw_ep = endpoint
+    // Pass Discord's VOICE_SERVER_UPDATE endpoint verbatim (MUST preserve path like `eeu.discord.media:443/1489805426760614102`!)
+    let exact_ep = endpoint
+        .trim()
         .trim_start_matches("wss://")
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .unwrap_or(endpoint);
-    let no_port_ep = raw_ep
-        .trim_end_matches(":443")
-        .trim_end_matches(":80");
+        .trim_start_matches("https://");
 
-    // 1. Try standard Koe/Lavalink v4 format without trailing :443/:80 port
-    let res = patch_player(
+    if let Err(err) = patch_player(
         http,
         &session,
         guild_id,
         json!({
             "voice": {
                 "token": token,
-                "endpoint": no_port_ep,
+                "endpoint": exact_ep,
                 "sessionId": session_id,
                 "channelId": channel_id.to_string()
             }
         }),
     )
-    .await;
-
-    let final_ep = match res {
-        Ok(()) => no_port_ep,
-        Err(first_err) if raw_ep != no_port_ep => {
-            state.log_err(format!(
-                "[Lavalink] Voice update without port failed ({first_err}), retrying with raw endpoint '{raw_ep}'..."
-            ));
-            match patch_player(
-                http,
-                &session,
-                guild_id,
-                json!({
-                    "voice": {
-                        "token": token,
-                        "endpoint": raw_ep,
-                        "sessionId": session_id,
-                        "channelId": channel_id.to_string()
-                    }
-                }),
-            )
-            .await
-            {
-                Ok(()) => raw_ep,
-                Err(second_err) => {
-                    if second_err.contains("500") || second_err.contains("Failed to connect to voice") {
-                        state.lavalink_force_switch.store(true, Ordering::Relaxed);
-                    }
-                    return Err(second_err);
-                }
-            }
+    .await
+    {
+        if err.contains("500") || err.contains("Failed to connect to voice") {
+            state.lavalink_force_switch.store(true, Ordering::Relaxed);
         }
-        Err(err) => {
-            if err.contains("500") || err.contains("Failed to connect to voice") {
-                state.lavalink_force_switch.store(true, Ordering::Relaxed);
-            }
-            return Err(err);
-        }
-    };
+        return Err(err);
+    }
 
     state.set_lavalink_voice_connected(true);
     state.set_status(VoiceStatus::Connected {
@@ -763,7 +726,7 @@ pub async fn update_player_voice(
     });
     state.log(format!(
         "[Lavalink] Sent voice credentials to {} (guild={}, ch={}, ep={}).",
-        session.name, guild_id, channel_id, final_ep
+        session.name, guild_id, channel_id, exact_ep
     ));
     Ok(())
 }
