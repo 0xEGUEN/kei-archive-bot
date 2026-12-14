@@ -105,6 +105,10 @@ pub fn build_panel_message(state: &AppState) -> Value {
     let deafened = state.is_deafened();
     let paused = state.is_paused();
     let uptime = format_duration(state.uptime_secs());
+    let ping_str = state
+        .ping_ms()
+        .map(|ms| format!("`{ms} ms`"))
+        .unwrap_or_else(|| "`...`".to_string());
 
     let (status_label, color, detail) = match state.get_status() {
         VoiceStatus::Connected {
@@ -165,6 +169,11 @@ pub fn build_panel_message(state: &AppState) -> Value {
                     {
                         "name": "Uptime",
                         "value": format!("`{uptime}`"),
+                        "inline": true
+                    },
+                    {
+                        "name": "Ping",
+                        "value": ping_str,
                         "inline": true
                     },
                     {
@@ -358,5 +367,130 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
             }
         }
         _ => {}
+    }
+}
+
+pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Value) {
+    if msg.pointer("/author/bot").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+
+    let Some(bot_id) = state.bot_id.read().ok().and_then(|g| *g) else {
+        return;
+    };
+    let bot_id_str = bot_id.to_string();
+
+    let mentioned_in_list = msg
+        .get("mentions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .any(|u| u.get("id").and_then(Value::as_str) == Some(bot_id_str.as_str()))
+        })
+        .unwrap_or(false);
+
+    let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+    let tag_plain = format!("<@{bot_id}>");
+    let tag_nick = format!("<@!{bot_id}>");
+    let mentioned_in_text = content.contains(&tag_plain) || content.contains(&tag_nick);
+
+    if !mentioned_in_list && !mentioned_in_text {
+        return;
+    }
+
+    // Ignore replies that auto-ping the bot unless the user actually wrote a tag in the text
+    if !mentioned_in_text && msg.get("referenced_message").is_some_and(|v| !v.is_null()) {
+        return;
+    }
+
+    let Some(channel_id) = msg.get("channel_id").and_then(Value::as_str) else {
+        return;
+    };
+    let message_id = msg.get("id").and_then(Value::as_str);
+
+    let cleaned = content
+        .replace(&tag_nick, "")
+        .replace(&tag_plain, "")
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut payload = if matches!(cleaned.as_str(), "menu" | "panel" | "voice" | "ui" | "control") {
+        build_panel_message(&state)
+    } else {
+        let ping_text = state
+            .ping_ms()
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| "measuring...".to_string());
+        let uptime = format_duration(state.uptime_secs());
+        let voice_ch = state.channel_id();
+        let status_short = match state.get_status() {
+            VoiceStatus::Connected { dave_version, .. } => {
+                format!("🟢 Connected (DAVE v{dave_version})")
+            }
+            VoiceStatus::Connecting => "🟡 Connecting...".to_string(),
+            VoiceStatus::Paused => "⏸️ Paused".to_string(),
+            VoiceStatus::Disconnected { .. } => "🔴 Reconnecting...".to_string(),
+        };
+
+        let title = if cleaned == "ping" {
+            format!("🏓 Pong! `{ping_text}`")
+        } else {
+            format!("👋 Halo! Ping: `{ping_text}`")
+        };
+
+        json!({
+            "embeds": [
+                {
+                    "title": title,
+                    "color": 0x5865F2u32,
+                    "description": format!(
+                        "**Status:** {status_short}\n**Channel:** <#{voice_ch}>\n**Uptime:** `{uptime}`\n\nKetik **`/voice`** atau tag **`<@{bot_id}> menu`** (atau klik tombol di bawah) untuk membuka menu kontrol."
+                    )
+                }
+            ],
+            "components": [
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 2,
+                            "style": 1,
+                            "label": "🎛️ Buka Menu Kontrol",
+                            "custom_id": "voice:refresh"
+                        }
+                    ]
+                }
+            ]
+        })
+    };
+
+    if let (Some(mid), Some(obj)) = (message_id, payload.as_object_mut()) {
+        obj.insert(
+            "message_reference".to_string(),
+            json!({
+                "message_id": mid,
+                "fail_if_not_exists": false
+            }),
+        );
+        obj.insert("allowed_mentions".to_string(), json!({ "replied_user": false }));
+    }
+
+    let url = format!("{DISCORD_API}/channels/{channel_id}/messages");
+    match http
+        .post(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            state.log_err(format!("[Discord UI] Failed to reply mention ({status}): {text}"));
+        }
+        Err(err) => {
+            state.log_err(format!("[Discord UI] Error replying mention: {err}"));
+        }
     }
 }

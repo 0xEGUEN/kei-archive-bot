@@ -291,6 +291,7 @@ fn build_status_json(state: &AppState) -> Value {
         "self_deaf": state.is_deafened(),
         "paused": state.is_paused(),
         "uptime": format_duration(state.uptime_secs()),
+        "ping_ms": state.ping_ms(),
         "auth_required": state.config.web_password.is_some(),
         "voice_channels": channels,
         "logs": logs

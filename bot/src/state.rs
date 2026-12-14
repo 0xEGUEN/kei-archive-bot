@@ -64,6 +64,7 @@ pub struct AppState {
     pub self_mute: AtomicBool,
     pub self_deaf: AtomicBool,
     pub paused: AtomicBool,
+    pub gateway_ping_ms: AtomicU64,
     pub voice_status: RwLock<VoiceStatus>,
     pub voice_channels: RwLock<Vec<VoiceChannelEntry>>,
     pub logs: RwLock<VecDeque<String>>,
@@ -85,6 +86,7 @@ impl AppState {
             self_mute: AtomicBool::new(mute),
             self_deaf: AtomicBool::new(deaf),
             paused: AtomicBool::new(false),
+            gateway_ping_ms: AtomicU64::new(0),
             voice_status: RwLock::new(VoiceStatus::Connecting),
             voice_channels: RwLock::new(Vec::new()),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
@@ -149,6 +151,15 @@ impl AppState {
 
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
+    }
+
+    pub fn set_ping_ms(&self, ms: u64) {
+        self.gateway_ping_ms.store(ms.max(1), Ordering::Relaxed);
+    }
+
+    pub fn ping_ms(&self) -> Option<u64> {
+        let v = self.gateway_ping_ms.load(Ordering::Relaxed);
+        if v == 0 { None } else { Some(v) }
     }
 
     pub fn channel_name(&self, id: u64) -> Option<String> {

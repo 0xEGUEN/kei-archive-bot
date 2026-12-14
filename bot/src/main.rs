@@ -27,8 +27,8 @@ use state::{load_config, AppState, BotCommand, VoiceStatus};
 use voice::{run_voice_session, VoiceConnectionInfo};
 
 const DISCORD_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
-// GUILDS (1 << 0) | GUILD_VOICE_STATES (1 << 7)
-const GATEWAY_INTENTS: u64 = (1 << 0) | (1 << 7);
+// GUILDS (1 << 0) | GUILD_VOICE_STATES (1 << 7) | GUILD_MESSAGES (1 << 9)
+const GATEWAY_INTENTS: u64 = (1 << 0) | (1 << 7) | (1 << 9);
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -187,6 +187,7 @@ async fn run_gateway_session(
 
     let heartbeat_interval = Duration::from_millis(hello_interval_ms.max(1000));
     let mut next_heartbeat = Instant::now() + heartbeat_interval;
+    let mut last_heartbeat_sent: Option<Instant> = None;
     let mut last_seq: Option<u64> = None;
 
     let mut pending = PendingVoice::new();
@@ -223,6 +224,7 @@ async fn run_gateway_session(
             _ = sleep_until(next_heartbeat) => {
                 let hb = json!({ "op": 1, "d": last_seq });
                 send_payload(&mut ws, &hb).await?;
+                last_heartbeat_sent = Some(Instant::now());
                 next_heartbeat = Instant::now() + heartbeat_interval;
             }
 
@@ -389,6 +391,16 @@ async fn run_gateway_session(
                                             discord_ui::handle_interaction(http_c, st_c, interaction).await;
                                         });
                                     }
+                                    "MESSAGE_CREATE" => {
+                                        if d.get("guild_id").and_then(Value::as_str) == Some(guild_id_str.as_str()) {
+                                            let http_c = http.clone();
+                                            let st_c = Arc::clone(&state);
+                                            let msg_val = d.clone();
+                                            tokio::spawn(async move {
+                                                discord_ui::handle_mention_message(http_c, st_c, msg_val).await;
+                                            });
+                                        }
+                                    }
                                     "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "CHANNEL_DELETE" => {
                                         if d.get("guild_id").and_then(Value::as_str) == Some(guild_id_str.as_str()) {
                                             let http_c = http.clone();
@@ -484,6 +496,12 @@ async fn run_gateway_session(
                             Some(1) => {
                                 let hb = json!({ "op": 1, "d": last_seq });
                                 send_payload(&mut ws, &hb).await?;
+                                last_heartbeat_sent = Some(Instant::now());
+                            }
+                            Some(11) => {
+                                if let Some(sent) = last_heartbeat_sent.take() {
+                                    state.set_ping_ms(sent.elapsed().as_millis() as u64);
+                                }
                             }
                             Some(7) => {
                                 if let Some(old) = active_voice.take() {

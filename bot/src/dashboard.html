@@ -311,7 +311,8 @@
           (s.self_mute ? "🔇 Muted" : "🎙️ Unmuted") + " • " + (s.self_deaf ? "🎧 Deafened" : "🔊 Undeafened");
         document.getElementById("daveDisplay").textContent =
           s.dave_version !== null ? ("DAVE v" + s.dave_version) : "-";
-        document.getElementById("uptimeDisplay").textContent = s.uptime;
+        document.getElementById("uptimeDisplay").textContent =
+          s.uptime + (s.ping_ms ? (" • " + s.ping_ms + " ms") : "");
 
         const btnJoin = document.getElementById("btnJoin");
         btnJoin.textContent = s.paused ? "▶️ Join Voice" : "🔄 Reconnect";
