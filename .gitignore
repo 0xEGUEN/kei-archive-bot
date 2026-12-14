@@ -1,4 +1,7 @@
 /target/
+/bot/target/
+/.bin/
 .env
 Cargo.lock
+bot/Cargo.lock
 upload-pterodactyl.zip

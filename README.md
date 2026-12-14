@@ -1,35 +1,23 @@
 # Discord Always-On Voice Bot (Rust)
 
-Bot Discord ultra-ringan berbasis Rust murni (tanpa `serenity`, `songbird`, `cmake`, maupun `libopus`) untuk stay 24/7 di satu voice channel dengan dukungan Discord Gateway v10, Voice Gateway v8, UDP IP Discovery, dan DAVE E2EE (`davey`).
+Bot Discord ultra-ringan berbasis Rust murni (Gateway v10 + Voice Gateway v8 + UDP IP Discovery + DAVE E2EE) yang dioptimalkan untuk hosting gratis berspesifikasi kecil seperti **Pterodactyl 512 MB RAM / 1 GB Disk / watchdog CPU**.
 
-Dirancang agar muat dan stabil di hosting gratis berspesifikasi kecil seperti **Pterodactyl 512 MB RAM / 1 GB Disk / 100% CPU**.
-
-## Optimasi Resource
-- **Tanpa library berat:** Langsung berbicara ke Discord Gateway v10 & Voice Gateway v8 lewat `tokio-tungstenite` + `rustls` + `davey`.
-- **Aman compile di 512 MB RAM:** `.cargo/config.toml` membatasi `jobs = 1` dan `[profile.release]` memakai `opt-level = 1`, `lto = false`, `debug = false`, `incremental = false`, `panic = "abort"`, `strip = true`.
-- **Hemat RAM saat jalan:** Runtime Tokio single-threaded (`current_thread`).
-- **Auto-reconnect:** Exponential backoff (`5s`–`60s`) jika gateway/voice putus atau bot di-kick/dipindah channel.
-- **Pterodactyl-friendly:** Mendukung `.env` maupun Environment Variables panel, `Cargo.lock` di-ignore agar `git pull` otomatis tidak konflik, serta mendukung `SIGINT` dan `SIGTERM`.
+## Arsitektur Build Terpisah (Anti-CPU Tinggi di Panel)
+Agar perintah `if [[ -d .git ]] && [[ 1 == "1" ]]; then git pull; fi; cargo run --release` tidak memicu watchdog CPU tinggi saat compile ratusan crate di server hosting:
+- **GitHub Actions (`.github/workflows/release-bot.yml`)** meng-compile binary Linux statis (`x86_64` & `aarch64` musl) dari folder `bot/` secara otomatis setiap ada push ke `main`, lalu mempublikasikannya ke GitHub Release `latest-bin`.
+- **Root crate (`Cargo.toml` + `src/main.rs`)** adalah launcher **0 dependensi** yang selesai di-compile dalam **< 1 detik** di server:
+  1. Mengecek apakah binary `.bin/kei-bot` sudah ada dan hash SHA-256-nya sudah cocok dengan rilis terbaru.
+  2. Jika sudah ada & cocok → langsung menjalankan bot tanpa compile atau download ulang.
+  3. Jika belum ada / ada update baru → mengunduh binary jadi (~4–6 MB) lalu langsung menjalankannya dengan `exec`.
 
 ## Cara Setup
-
-1. **Buat Bot di Discord Developer Portal**
-   - Buka https://discord.com/developers/applications -> **New Application**.
-   - Menu **Bot** -> salin **Token**.
-   - Menu **OAuth2** -> **URL Generator**:
-     - Scope: `bot`
-     - Bot Permissions: `View Channels`, `Connect`
-   - Invite bot ke server kamu.
-
-2. **Konfigurasi Environment**
-   Isi `.env` (salin dari `.env.example`) atau set Environment Variables:
+1. Isi `.env` (salin dari `.env.example`) atau Environment Variables di panel:
    - `DISCORD_TOKEN`
    - `GUILD_ID`
    - `VOICE_CHANNEL_ID`
    - `SELF_MUTE` (opsional, default `true`)
    - `SELF_DEAF` (opsional, default `true`)
-
-3. **Jalankan**
+2. Jalankan dengan startup command Pterodactyl:
    ```bash
    if [[ -d .git ]] && [[ 1 == "1" ]]; then git pull; fi; cargo run --release
    ```

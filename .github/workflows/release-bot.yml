@@ -1,0 +1,83 @@
+name: Build & Publish Prebuilt Bot Binary
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'bot/**'
+      - '.github/workflows/release-bot.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            asset: kei-bot-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: kei-bot-linux-aarch64
+
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build static release binary
+        env:
+          CARGO_BUILD_JOBS: 4
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --manifest-path bot/Cargo.toml --target ${{ matrix.target }}
+          cp bot/target/${{ matrix.target }}/release/discord-voice-always-on ${{ matrix.asset }}
+          sha256sum ${{ matrix.asset }} | awk '{print $1}' > ${{ matrix.asset }}.sha256
+          ls -lh ${{ matrix.asset }} ${{ matrix.asset }}.sha256
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.sha256
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish rolling release latest-bin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lh artifacts/
+          if gh release view latest-bin --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload latest-bin artifacts/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create latest-bin artifacts/* \
+              --repo "${{ github.repository }}" \
+              --title "Latest Prebuilt Bot Binaries" \
+              --notes "Automatically built static Linux binaries for zero-CPU Pterodactyl/VPS startup."
+          fi
