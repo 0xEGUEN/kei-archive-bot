@@ -1,4 +1,4 @@
-# Kei Archive Bot — 24/7 Discord Voice & Music Bot (Rust)
+# Kei Archive Bot 24/7 Discord Voice & Music Bot (Rust)
 
 Bot Discord ultra-ringan berbasis Rust murni (Gateway v10 + Voice Gateway v8 + UDP IP Discovery + DAVE E2EE) dengan **Music Player (YouTube, YouTube Music, Spotify)**, **Discord UI interaktif**, dan **Web Dashboard**, dioptimalkan untuk hosting hemat resource (512 MB RAM / 1 GB Disk / watchdog CPU).
 
