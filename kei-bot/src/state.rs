@@ -9,7 +9,9 @@ use std::{
 
 use tokio::sync::mpsc;
 
-use crate::config::{load_saved_state, write_saved_state, Config, PresenceConfig};
+use crate::config::{
+    load_saved_state, write_saved_state, Config, LavalinkNodeConfig, PresenceConfig,
+};
 
 const MAX_LOG_LINES: usize = 80;
 
@@ -127,6 +129,7 @@ pub struct AppState {
     pub lavalink_voice_connected: AtomicBool,
     pub lavalink_force_switch: AtomicBool,
     pub lavalink_preferred_node: RwLock<Option<String>>,
+    pub custom_lavalink_nodes: RwLock<Vec<LavalinkNodeConfig>>,
     pub presence: RwLock<PresenceConfig>,
     pub logs: RwLock<VecDeque<String>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCommand>,
@@ -196,6 +199,7 @@ impl AppState {
             lavalink_voice_connected: AtomicBool::new(false),
             lavalink_force_switch: AtomicBool::new(false),
             lavalink_preferred_node: RwLock::new(None),
+            custom_lavalink_nodes: RwLock::new(saved.custom_lavalink_nodes),
             presence: RwLock::new(presence),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             cmd_tx,
@@ -213,12 +217,14 @@ impl AppState {
 
     pub fn persist_state(&self) {
         let p = self.get_presence();
+        let custom_nodes = self.custom_lavalink_nodes();
         write_saved_state(
             self.guild_id(),
             self.channel_id(),
             self.is_muted(),
             self.is_deafened(),
             &p,
+            &custom_nodes,
         );
     }
 
@@ -437,6 +443,40 @@ impl AppState {
 
     pub fn take_preferred_lavalink_node(&self) -> Option<String> {
         self.lavalink_preferred_node.write().ok()?.take()
+    }
+
+    pub fn custom_lavalink_nodes(&self) -> Vec<LavalinkNodeConfig> {
+        self.custom_lavalink_nodes
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn add_custom_lavalink_node(&self, node: LavalinkNodeConfig) {
+        if let Ok(mut guard) = self.custom_lavalink_nodes.write() {
+            guard.retain(|n| {
+                !(n.host.eq_ignore_ascii_case(&node.host) && n.port == node.port)
+            });
+            guard.insert(0, node);
+            if guard.len() > 10 {
+                guard.truncate(10);
+            }
+        }
+        self.persist_state();
+    }
+
+    pub fn clear_custom_lavalink_nodes(&self) -> usize {
+        let removed = if let Ok(mut guard) = self.custom_lavalink_nodes.write() {
+            let count = guard.len();
+            guard.clear();
+            count
+        } else {
+            0
+        };
+        if removed > 0 {
+            self.persist_state();
+        }
+        removed
     }
 
     pub fn volume_percent(&self) -> u16 {

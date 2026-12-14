@@ -9,10 +9,81 @@ use crate::{
     state::{format_duration, format_track_duration, AppState, VoiceStatus},
 };
 
+pub fn build_add_node_modal() -> Value {
+    json!({
+        "type": 9,
+        "data": {
+            "custom_id": "node:add_submit",
+            "title": "Tambah Lavalink Node Sendiri",
+            "components": [
+                {
+                    "type": 1,
+                    "components": [{
+                        "type": 4,
+                        "custom_id": "host",
+                        "label": "Host / Domain / IP",
+                        "style": 1,
+                        "required": true,
+                        "placeholder": "lavalink-free.cratehost.in"
+                    }]
+                },
+                {
+                    "type": 1,
+                    "components": [{
+                        "type": 4,
+                        "custom_id": "port",
+                        "label": "Port",
+                        "style": 1,
+                        "required": true,
+                        "value": "443",
+                        "placeholder": "443 atau 2333"
+                    }]
+                },
+                {
+                    "type": 1,
+                    "components": [{
+                        "type": 4,
+                        "custom_id": "password",
+                        "label": "Password",
+                        "style": 1,
+                        "required": true,
+                        "placeholder": "youshallnotpass"
+                    }]
+                },
+                {
+                    "type": 1,
+                    "components": [{
+                        "type": 4,
+                        "custom_id": "secure",
+                        "label": "Secure SSL? (true / false)",
+                        "style": 1,
+                        "required": false,
+                        "value": "true",
+                        "placeholder": "true (port 443) atau false (HTTP)"
+                    }]
+                },
+                {
+                    "type": 1,
+                    "components": [{
+                        "type": 4,
+                        "custom_id": "label",
+                        "label": "Nama Node (opsional)",
+                        "style": 1,
+                        "required": false,
+                        "placeholder": "node-pribadi"
+                    }]
+                }
+            ]
+        }
+    })
+}
+
 pub fn build_node_panel(state: &AppState) -> Value {
     let active = state.active_lavalink();
     let voice_ok = state.is_lavalink_voice_connected();
     let nodes = lavalink::available_nodes(state);
+    let custom_nodes = state.custom_lavalink_nodes();
+    let has_custom = !custom_nodes.is_empty();
 
     let (active_name, active_url, color) = match &active {
         Some(s) => (
@@ -32,8 +103,17 @@ pub fn build_node_panel(state: &AppState) -> Value {
         .take(25)
         .map(|n| {
             let is_cur = active.as_ref().map(|a| a.name == n.name).unwrap_or(false);
+            let is_custom = custom_nodes
+                .iter()
+                .any(|c| c.host.eq_ignore_ascii_case(&n.host) && c.port == n.port);
+            let prefix = if is_custom { "⭐ " } else { "" };
+            let label = if is_cur {
+                format!("{prefix}{} (Aktif)", n.name)
+            } else {
+                format!("{prefix}{}", n.name)
+            };
             json!({
-                "label": if is_cur { format!("{} (Aktif)", n.name) } else { n.name.clone() },
+                "label": label.chars().take(100).collect::<String>(),
                 "value": n.name,
                 "description": format!("{}:{} ({})", n.host, n.port, if n.secure { "SSL" } else { "HTTP" }),
                 "default": is_cur
@@ -46,9 +126,22 @@ pub fn build_node_panel(state: &AppState) -> Value {
         "components": [
             {
                 "type": 2,
+                "style": 3,
+                "label": "➕ Tambah Node",
+                "custom_id": "node:add_modal"
+            },
+            {
+                "type": 2,
                 "style": 1,
-                "label": "🔄 Pindah Node Berikutnya",
+                "label": "🔄 Pindah Node",
                 "custom_id": "node:next"
+            },
+            {
+                "type": 2,
+                "style": 4,
+                "label": "🗑️ Hapus Custom",
+                "custom_id": "node:clear_custom",
+                "disabled": !has_custom
             },
             {
                 "type": 2,
@@ -78,14 +171,14 @@ pub fn build_node_panel(state: &AppState) -> Value {
             {
                 "title": "🌐 Server Audio (Lavalink Node Panel)",
                 "color": color,
-                "description": "Kalau suara terasa putus-putus, ganti ke node lain lewat dropdown di bawah.",
+                "description": "Ganti server lewat dropdown, atau klik **➕ Tambah Node** untuk memasukkan server Lavalink sendiri (otomatis disimpan).",
                 "fields": [
                     { "name": "Node Aktif", "value": active_name, "inline": true },
                     { "name": "Voice Audio", "value": if voice_ok { "🟢 Terhubung" } else { "⚪ Standby" }, "inline": true },
                     { "name": "Volume", "value": format!("`{}%`", state.volume_percent()), "inline": true },
                     { "name": "Endpoint", "value": active_url, "inline": false }
                 ],
-                "footer": { "text": "Tip: Volume 100% adalah mode paling lancar (tanpa re-encode)." }
+                "footer": { "text": format!("Custom nodes tersimpan: {} • Volume 100% paling lancar (passthrough)", custom_nodes.len()) }
             }
         ],
         "components": components

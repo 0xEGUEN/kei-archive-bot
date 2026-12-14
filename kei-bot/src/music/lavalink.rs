@@ -32,17 +32,10 @@ const PUBLIC_LAVALINK_LIST_URL: &str = "https://lavalink-list.ajieblogs.eu.org/A
 fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
     vec![
         LavalinkNodeConfig {
-            name: "millohost-id".to_string(),
-            host: "lava-v4.millohost.my.id".to_string(),
+            name: "cratehost-ssl".to_string(),
+            host: "lavalink-free.cratehost.in".to_string(),
             port: 443,
-            password: "https://discord.gg/mjS5J2K3ep".to_string(),
-            secure: true,
-        },
-        LavalinkNodeConfig {
-            name: "naig-ssl".to_string(),
-            host: "lavalink.naig.me".to_string(),
-            port: 443,
-            password: "naig1229".to_string(),
+            password: "https://cratehost.in".to_string(),
             secure: true,
         },
         LavalinkNodeConfig {
@@ -53,10 +46,10 @@ fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
             secure: false,
         },
         LavalinkNodeConfig {
-            name: "trinium-ssl".to_string(),
-            host: "lavalink-v4.triniumhost.com".to_string(),
+            name: "naig-ssl".to_string(),
+            host: "lavalink.naig.me".to_string(),
             port: 443,
-            password: "free".to_string(),
+            password: "naig1229".to_string(),
             secure: true,
         },
         LavalinkNodeConfig {
@@ -65,6 +58,27 @@ fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
             port: 4333,
             password: "free".to_string(),
             secure: false,
+        },
+        LavalinkNodeConfig {
+            name: "vinster-9018".to_string(),
+            host: "freelavalinkvinster.in".to_string(),
+            port: 9018,
+            password: "youshallnotpass".to_string(),
+            secure: false,
+        },
+        LavalinkNodeConfig {
+            name: "millohost-id".to_string(),
+            host: "lava-v4.millohost.my.id".to_string(),
+            port: 443,
+            password: "https://discord.gg/mjS5J2K3ep".to_string(),
+            secure: true,
+        },
+        LavalinkNodeConfig {
+            name: "trinium-ssl".to_string(),
+            host: "lavalink-v4.triniumhost.com".to_string(),
+            port: 443,
+            password: "free".to_string(),
+            secure: true,
         },
         LavalinkNodeConfig {
             name: "nodelink-2".to_string(),
@@ -87,10 +101,9 @@ pub fn available_nodes(state: &AppState) -> Vec<LavalinkNodeConfig> {
     let mut list = Vec::new();
     let mut seen = HashSet::new();
     for node in state
-        .config
-        .lavalink_nodes
-        .iter()
-        .cloned()
+        .custom_lavalink_nodes()
+        .into_iter()
+        .chain(state.config.lavalink_nodes.iter().cloned())
         .chain(default_verified_nodes())
     {
         let key = format!("{}:{}", node.host.to_ascii_lowercase(), node.port);
@@ -112,7 +125,12 @@ async fn build_node_pool(http: &Client, state: &AppState) -> Vec<LavalinkNodeCon
         }
     };
 
-    // 1. Custom nodes from .env have highest priority
+    // 1. Custom nodes added via /node have highest priority
+    for node in state.custom_lavalink_nodes() {
+        push_unique(node);
+    }
+
+    // 2. Custom nodes from .env
     for node in &state.config.lavalink_nodes {
         push_unique(node.clone());
     }
@@ -170,7 +188,7 @@ async fn build_node_pool(http: &Client, state: &AppState) -> Vec<LavalinkNodeCon
     pool
 }
 
-async fn probe_node(http: &Client, node: &LavalinkNodeConfig, skip_overloaded: bool) -> bool {
+pub async fn probe_node(http: &Client, node: &LavalinkNodeConfig, skip_overloaded: bool) -> bool {
     let info_url = format!("{}/v4/info", node.http_base());
     let Ok(Ok(resp)) = timeout(
         Duration::from_secs(4),

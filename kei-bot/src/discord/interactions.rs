@@ -4,13 +4,16 @@ use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::{
-    config::{activity_type_label, parse_activity_type, PresenceConfig},
+    config::{activity_type_label, parse_activity_type, LavalinkNodeConfig, PresenceConfig},
     discord::{
         rest::{
             edit_original_interaction, ensure_voice_for_play, send_interaction_callback,
             user_can_control_interaction, user_is_owner_or_admin,
         },
-        ui_embeds::{build_music_panel, build_node_panel, build_queue_embed, build_voice_panel},
+        ui_embeds::{
+            build_add_node_modal, build_music_panel, build_node_panel, build_queue_embed,
+            build_voice_panel,
+        },
     },
     music,
     state::{format_track_duration, AppState, BotCommand, MusicCommand},
@@ -47,6 +50,9 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
         }
         3 => {
             handle_component(&http, &state, &interaction, id, token, guild_id).await;
+        }
+        5 => {
+            handle_modal_submit(&http, &state, &interaction, id, token).await;
         }
         _ => {}
     }
@@ -322,6 +328,54 @@ async fn handle_component(
 
     if custom_id.starts_with("node:") {
         match custom_id {
+            "node:add_modal" => {
+                if !user_is_owner_or_admin(state, interaction)
+                    && !user_can_control_interaction(state, interaction)
+                {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": {
+                                "content": "🔒 Hanya Owner / Admin / Manage Channels yang boleh menambahkan custom node.",
+                                "flags": 64
+                            }
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+                let _ = send_interaction_callback(http, id, token, build_add_node_modal()).await;
+                return;
+            }
+            "node:clear_custom" => {
+                if !user_is_owner_or_admin(state, interaction)
+                    && !user_can_control_interaction(state, interaction)
+                {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": {
+                                "content": "🔒 Hanya Owner / Admin yang boleh menghapus custom node.",
+                                "flags": 64
+                            }
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+                let removed = state.clear_custom_lavalink_nodes();
+                state.log(format!("[Lavalink] Cleared {removed} custom node(s) via /node."));
+                if removed > 0 {
+                    state.request_lavalink_node(None);
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                }
+            }
             "node:next" => {
                 state.request_lavalink_node(None);
                 tokio::time::sleep(Duration::from_millis(900)).await;
@@ -466,4 +520,171 @@ async fn handle_component(
     if let Err(err) = send_interaction_callback(http, id, token, payload).await {
         state.log_err(format!("[Discord UI] {err}"));
     }
+}
+
+fn extract_modal_field(interaction: &Value, field_id: &str) -> String {
+    let Some(rows) = interaction
+        .pointer("/data/components")
+        .and_then(Value::as_array)
+    else {
+        return String::new();
+    };
+    for row in rows {
+        if let Some(comps) = row.get("components").and_then(Value::as_array) {
+            for comp in comps {
+                if comp.get("custom_id").and_then(Value::as_str) == Some(field_id) {
+                    return comp
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+async fn handle_modal_submit(
+    http: &Client,
+    state: &Arc<AppState>,
+    interaction: &Value,
+    id: &str,
+    token: &str,
+) {
+    let custom_id = interaction
+        .pointer("/data/custom_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if custom_id != "node:add_submit" {
+        return;
+    }
+
+    let raw_host = extract_modal_field(interaction, "host");
+    let raw_port = extract_modal_field(interaction, "port");
+    let raw_password = extract_modal_field(interaction, "password");
+    let raw_secure = extract_modal_field(interaction, "secure");
+    let raw_label = extract_modal_field(interaction, "label");
+
+    let host = raw_host
+        .trim_matches(|c| c == '"' || c == '\'' || c == ' ')
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let port = match raw_port.trim().parse::<u16>() {
+        Ok(p) if p > 0 => p,
+        _ => {
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({
+                    "type": 4,
+                    "data": {
+                        "content": format!("❌ Port `{raw_port}` tidak valid. Masukkan angka 1–65535 (contoh `443` atau `2333`)."),
+                        "flags": 64
+                    }
+                }),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let password = raw_password
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_string();
+
+    if host.is_empty() || password.is_empty() {
+        let _ = send_interaction_callback(
+            http,
+            id,
+            token,
+            json!({
+                "type": 4,
+                "data": {
+                    "content": "❌ Host dan Password tidak boleh kosong.",
+                    "flags": 64
+                }
+            }),
+        )
+        .await;
+        return;
+    }
+
+    let secure = match raw_secure.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "y" | "ssl" | "tls" | "on" => true,
+        "false" | "0" | "no" | "n" | "http" | "off" => false,
+        _ => port == 443,
+    };
+
+    let name = if raw_label.is_empty() {
+        format!("custom-{host}:{port}")
+    } else {
+        raw_label.chars().take(40).collect()
+    };
+
+    let node = LavalinkNodeConfig {
+        name: name.clone(),
+        host: host.clone(),
+        port,
+        password,
+        secure,
+    };
+
+    // Defer ephemeral response while probing the custom Lavalink node
+    let _ = send_interaction_callback(
+        http,
+        id,
+        token,
+        json!({ "type": 5, "data": { "flags": 64 } }),
+    )
+    .await;
+
+    let app_id = match state.application_id.read().ok().and_then(|g| *g) {
+        Some(a) => a,
+        None => return,
+    };
+
+    let ok = music::lavalink::probe_node(http, &node, false).await;
+    if !ok {
+        let _ = edit_original_interaction(
+            http,
+            app_id,
+            token,
+            json!({
+                "content": format!(
+                    "❌ Gagal terhubung ke `{}` (`{}:{}` | SSL: `{}`). Pastikan host, port, password, dan opsi SSL benar (Lavalink v4). Node aktif sebelumnya tetap dipertahankan.",
+                    node.name, node.host, node.port, node.secure
+                )
+            }),
+        )
+        .await;
+        return;
+    }
+
+    state.log(format!(
+        "[Lavalink] Added custom node '{}' ({}:{}, ssl={}) via /node modal.",
+        node.name, node.host, node.port, node.secure
+    ));
+    state.add_custom_lavalink_node(node.clone());
+    state.request_lavalink_node(Some(name.clone()));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let mut panel = build_node_panel(state);
+    panel["content"] = json!(format!(
+        "✅ Custom node **`{}`** (`{}:{}` | SSL: `{}`) berhasil diverifikasi, disimpan ke `.bin/state.json`, dan langsung dipakai!",
+        node.name, node.host, node.port, node.secure
+    ));
+    let _ = edit_original_interaction(http, app_id, token, panel).await;
 }

@@ -65,6 +65,7 @@ pub struct SavedState {
     pub online_status: Option<String>,
     pub activity_type: Option<u8>,
     pub activity_text: Option<String>,
+    pub custom_lavalink_nodes: Vec<LavalinkNodeConfig>,
 }
 
 pub fn load_saved_state() -> SavedState {
@@ -74,6 +75,40 @@ pub fn load_saved_state() -> SavedState {
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
         return SavedState::default();
     };
+
+    let custom_lavalink_nodes = val
+        .get("custom_lavalink_nodes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let host = item.get("host").and_then(Value::as_str)?.trim().to_string();
+                    let port = item.get("port").and_then(Value::as_u64)? as u16;
+                    let password = item.get("password").and_then(Value::as_str)?.to_string();
+                    let secure = item
+                        .get("secure")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(port == 443);
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("custom-{host}:{port}"));
+                    if host.is_empty() || password.is_empty() {
+                        return None;
+                    }
+                    Some(LavalinkNodeConfig {
+                        name,
+                        host,
+                        port,
+                        password,
+                        secure,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     SavedState {
         guild_id: val
             .get("guild_id")
@@ -95,6 +130,7 @@ pub fn load_saved_state() -> SavedState {
             .get("activity_text")
             .and_then(Value::as_str)
             .map(String::from),
+        custom_lavalink_nodes,
     }
 }
 
@@ -104,7 +140,20 @@ pub fn write_saved_state(
     self_mute: bool,
     self_deaf: bool,
     presence: &PresenceConfig,
+    custom_nodes: &[LavalinkNodeConfig],
 ) {
+    let nodes_json: Vec<Value> = custom_nodes
+        .iter()
+        .map(|n| {
+            json!({
+                "name": n.name,
+                "host": n.host,
+                "port": n.port,
+                "password": n.password,
+                "secure": n.secure
+            })
+        })
+        .collect();
     let data = json!({
         "guild_id": guild_id.map(|v| v.to_string()),
         "channel_id": channel_id.map(|v| v.to_string()),
@@ -112,7 +161,8 @@ pub fn write_saved_state(
         "self_deaf": self_deaf,
         "online_status": presence.online_status,
         "activity_type": presence.activity_type,
-        "activity_text": presence.activity_text
+        "activity_text": presence.activity_text,
+        "custom_lavalink_nodes": nodes_json
     });
     if let Some(parent) = Path::new(STATE_FILE).parent() {
         let _ = fs::create_dir_all(parent);
