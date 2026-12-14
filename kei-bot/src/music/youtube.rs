@@ -443,6 +443,7 @@ async fn run_ytdlp_resolve(
     target: &str,
     format_selector: &str,
     cookies: Option<&str>,
+    proxy: Option<&str>,
     js_runtime: Option<&str>,
     extractor_args: Option<&str>,
     timeout_secs: u64,
@@ -473,6 +474,9 @@ async fn run_ytdlp_resolve(
     if let Some(c) = cookies {
         cmd.args(["--cookies", c]);
     }
+    if let Some(p) = proxy {
+        cmd.args(["--proxy", p]);
+    }
     if let Some(ea) = extractor_args {
         cmd.args(["--extractor-args", ea]);
     }
@@ -495,6 +499,31 @@ async fn run_ytdlp_resolve(
 
     serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("Output JSON yt-dlp tidak valid: {e}"))
+}
+
+fn clean_search_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth_paren = 0u32;
+    let mut depth_bracket = 0u32;
+    let mut depth_cjk = 0u32;
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            '【' => depth_cjk += 1,
+            '】' => depth_cjk = depth_cjk.saturating_sub(1),
+            _ if depth_paren == 0 && depth_bracket == 0 && depth_cjk == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.len() >= 3 {
+        cleaned
+    } else {
+        raw.trim().to_string()
+    }
 }
 
 fn decode_basic_html_entities(s: &str) -> String {
@@ -666,11 +695,13 @@ async fn resolve_youtube_with_deno(
         45
     };
 
+    let proxy = state.config.ytdlp_proxy.as_deref();
     let val = match run_ytdlp_resolve(
         ytdlp_bin,
         yt_target,
         YT_FORMAT_SELECTOR,
         cookies,
+        proxy,
         js_runtime.as_deref(),
         None,
         timeout_secs,
@@ -688,6 +719,7 @@ async fn resolve_youtube_with_deno(
                     yt_target,
                     YT_FORMAT_SELECTOR,
                     None,
+                    proxy,
                     js_runtime.as_deref(),
                     None,
                     timeout_secs,
@@ -720,7 +752,8 @@ async fn resolve_soundcloud(
     requested_by: &str,
     requested_by_id: Option<u64>,
 ) -> Result<Track, String> {
-    let val = run_ytdlp_resolve(ytdlp_bin, target, SC_FORMAT_SELECTOR, None, None, None, 35).await?;
+    let val =
+        run_ytdlp_resolve(ytdlp_bin, target, SC_FORMAT_SELECTOR, None, None, None, None, 35).await?;
     value_to_track(
         &val,
         fallback_query,
@@ -839,10 +872,11 @@ pub async fn resolve_ytdlp_track(
                 };
 
                 if let Some(sc_q) = sc_search_query {
+                    let clean_q = clean_search_title(&sc_q);
                     state.log(format!(
-                        "[Music] Fallback ke SoundCloud untuk: '{sc_q}'"
+                        "[Music] Fallback ke SoundCloud untuk: '{clean_q}'"
                     ));
-                    let sc_target = format!("scsearch1:{sc_q}");
+                    let sc_target = format!("scsearch1:{clean_q}");
                     match resolve_soundcloud(
                         &ytdlp_bin,
                         &sc_target,
@@ -854,7 +888,7 @@ pub async fn resolve_ytdlp_track(
                     {
                         Ok(track) => Ok(track),
                         Err(_) => Err(format!(
-                            "YouTube memblokir IP VPS ({yt_err}) dan lagu '{sc_q}' tidak tersedia di SoundCloud. Coba cari judul lain, link Spotify, atau link SoundCloud."
+                            "YouTube memblokir IP VPS ({yt_err}) dan lagu '{clean_q}' tidak tersedia di SoundCloud. Coba cari judul lain, link Spotify, link SoundCloud, atau set YTDLP_PROXY di .env."
                         )),
                     }
                 } else {

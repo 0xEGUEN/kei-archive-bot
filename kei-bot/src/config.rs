@@ -23,6 +23,7 @@ pub struct Config {
     pub web_password: Option<String>,
     pub public_controls: bool,
     pub ytdlp_cookies: Option<String>,
+    pub ytdlp_proxy: Option<String>,
     pub ytdlp_keep_binary: bool,
     pub owner_id: Option<u64>,
     pub default_presence: PresenceConfig,
@@ -182,6 +183,11 @@ pub fn load_config() -> Result<Config, String> {
             }
         });
 
+    let ytdlp_proxy = env::var("YTDLP_PROXY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let owner_id = parse_optional_u64_env("OWNER_ID")?;
     let online_status = env::var("BOT_ONLINE_STATUS")
         .ok()
@@ -209,6 +215,7 @@ pub fn load_config() -> Result<Config, String> {
         web_password,
         public_controls: parse_bool_env("PUBLIC_CONTROLS", false),
         ytdlp_cookies,
+        ytdlp_proxy,
         ytdlp_keep_binary: parse_bool_env("YTDLP_KEEP_BINARY", false),
         owner_id,
         default_presence: PresenceConfig {
