@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::{
     config::{parse_activity_type, PresenceConfig},
-    discord::commands::reset_and_resync_commands,
+    discord::slash_commands::reset_and_resync_commands,
     music,
     state::{format_duration, format_track_duration, AppState, BotCommand, MusicCommand, VoiceStatus},
 };

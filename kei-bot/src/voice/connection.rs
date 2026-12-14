@@ -1,6 +1,3 @@
-mod crypto;
-mod dave;
-
 use std::{
     net::IpAddr,
     num::{NonZeroU16, Wrapping},
@@ -27,9 +24,13 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
-use crate::state::{AppState, VoiceStatus};
-use crypto::{TransportCipher, PREFERRED_MODES, SILENT_FRAME};
-use dave::DaveState;
+use crate::{
+    state::{AppState, VoiceStatus},
+    voice::{
+        dave_e2ee::DaveState,
+        encryption::{TransportCipher, PREFERRED_MODES, SILENT_FRAME},
+    },
+};
 
 pub(crate) type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 

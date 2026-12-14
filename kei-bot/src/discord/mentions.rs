@@ -5,10 +5,12 @@ use serde_json::{json, Value};
 
 use crate::{
     discord::{
-        commands::reset_and_resync_commands,
-        ensure_voice_for_play,
-        panels::{build_music_panel, build_queue_embed, build_voice_panel},
-        send_channel_reply, user_can_control_message, verify_voice_channel,
+        rest::{
+            ensure_voice_for_play, send_channel_reply, user_can_control_message,
+            verify_voice_channel,
+        },
+        slash_commands::reset_and_resync_commands,
+        ui_embeds::{build_music_panel, build_queue_embed, build_voice_panel},
     },
     music,
     state::{format_duration, format_track_duration, AppState, BotCommand, MusicCommand, VoiceStatus},

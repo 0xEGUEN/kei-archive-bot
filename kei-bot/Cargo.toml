@@ -1,8 +1,8 @@
 [package]
-name = "discord-voice-always-on"
+name = "kei-bot"
 version = "0.1.0"
 edition = "2021"
-description = "Ultra-lightweight pure-Rust always-on Discord voice & music bot with Discord & Web UI"
+description = "Kei Archive Bot — lightweight pure-Rust 24/7 Discord voice & music bot with web dashboard"
 
 [dependencies]
 aes-gcm = "0.10"

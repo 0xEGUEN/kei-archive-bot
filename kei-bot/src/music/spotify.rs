@@ -5,7 +5,7 @@ use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::{
-    music::{ytdlp::resolve_ytdlp_track, ResolvedInput},
+    music::{youtube::resolve_ytdlp_track, ResolvedInput},
     state::{AppState, Track},
 };
 

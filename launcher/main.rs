@@ -107,9 +107,9 @@ fn exec_binary(path: &Path) -> ! {
 }
 
 fn fallback_local_cargo() -> ! {
-    println!("[Launcher] Running local source build (bot/Cargo.toml)...");
+    println!("[Launcher] Running local source build (kei-bot/Cargo.toml)...");
     let status = Command::new("cargo")
-        .args(["run", "--release", "--manifest-path", "bot/Cargo.toml"])
+        .args(["run", "--release", "--manifest-path", "kei-bot/Cargo.toml"])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

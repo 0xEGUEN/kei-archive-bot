@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::{discord::store_voice_channels_from_slice, state::AppState};
+use crate::{discord::rest::store_voice_channels_from_slice, state::AppState};
 
 pub fn ingest_guild_create(state: &AppState, d: &Value) -> Option<u64> {
     let guild_id = d.get("id").and_then(Value::as_str)?.parse::<u64>().ok()?;

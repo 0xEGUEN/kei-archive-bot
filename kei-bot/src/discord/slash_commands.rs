@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use reqwest::Client;
 use serde_json::{json, Value};
 
-use crate::{discord::DISCORD_API, state::AppState};
+use crate::{discord::rest::DISCORD_API, state::AppState};
 
 pub fn guild_commands_schema() -> Value {
     json!([

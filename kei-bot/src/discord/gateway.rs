@@ -1,5 +1,3 @@
-mod guild_cache;
-
 use std::{
     env,
     sync::{atomic::Ordering, Arc},
@@ -23,10 +21,11 @@ use tokio_tungstenite::{
 use crate::{
     config::{activity_type_label, PresenceConfig},
     discord::{
-        commands::{clear_global_commands, register_guild_commands},
+        guild_cache,
         interactions::handle_interaction,
         mentions::handle_mention_message,
-        refresh_guild_voice_channels,
+        rest::refresh_guild_voice_channels,
+        slash_commands::{clear_global_commands, register_guild_commands},
     },
     state::{AppState, BotCommand, VoiceStatus},
     voice::{run_voice_session, VoiceConnectionInfo},
@@ -214,8 +213,8 @@ pub async fn run_gateway_session(
             "presence": build_presence_object(&initial_presence),
             "properties": {
                 "os": env::consts::OS,
-                "browser": "discord-voice-always-on",
-                "device": "discord-voice-always-on"
+                "browser": "kei-bot",
+                "device": "kei-bot"
             }
         }
     });

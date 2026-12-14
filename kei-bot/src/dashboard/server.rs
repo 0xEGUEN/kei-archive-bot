@@ -1,5 +1,3 @@
-mod api;
-
 use std::sync::Arc;
 
 use reqwest::Client as HttpClient;
@@ -10,12 +8,12 @@ use tokio::{
     sync::watch,
 };
 
-use crate::state::AppState;
+use crate::{dashboard::routes, state::AppState};
 
-const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const DASHBOARD_HTML: &str = include_str!("index.html");
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 
-pub fn spawn_web_server(
+pub fn spawn_dashboard_server(
     state: Arc<AppState>,
     http: HttpClient,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -141,7 +139,7 @@ async fn handle_client(
             write_response(&mut stream, "200 OK", "text/plain; charset=utf-8", b"ok").await;
         }
         ("GET", "/invite") => {
-            if let Some(url) = api::build_invite_url(&state) {
+            if let Some(url) = routes::build_invite_url(&state) {
                 let header = format!(
                     "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                 );
@@ -158,7 +156,7 @@ async fn handle_client(
             }
         }
         ("GET", "/api/status") => {
-            let payload = api::build_status_json(&state);
+            let payload = routes::build_status_json(&state);
             write_response(
                 &mut stream,
                 "200 OK",
@@ -194,7 +192,7 @@ async fn handle_client(
                 return Ok(());
             };
 
-            match api::handle_action(&state, &http, &req_json) {
+            match routes::handle_action(&state, &http, &req_json) {
                 Ok(msg) => {
                     let ok = json!({ "ok": true, "message": msg });
                     write_response(

@@ -1,8 +1,8 @@
 /target/
-/bot/target/
+/kei-bot/target/
 /.bin/
 .env
 cookies.txt
 Cargo.lock
-bot/Cargo.lock
-upload-pterodactyl.zip
+kei-bot/Cargo.lock
+*.zip

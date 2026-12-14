@@ -1,13 +1,9 @@
-pub mod player;
-pub mod spotify;
-pub mod stream;
-pub mod ytdlp;
-
 use reqwest::Client;
 
-use crate::state::{AppState, Track};
-
-pub use player::spawn_music_player;
+use crate::{
+    music::{spotify, youtube},
+    state::{AppState, Track},
+};
 
 pub enum ResolvedInput {
     Single(Track),
@@ -52,6 +48,7 @@ pub async fn resolve_input(
 
     let normalized = normalize_youtube_music_url(query);
     let track =
-        ytdlp::resolve_ytdlp_track(http, state, &normalized, requested_by, requested_by_id).await?;
+        youtube::resolve_ytdlp_track(http, state, &normalized, requested_by, requested_by_id)
+            .await?;
     Ok(ResolvedInput::Single(track))
 }

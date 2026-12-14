@@ -6,9 +6,11 @@ use serde_json::{json, Value};
 use crate::{
     config::{activity_type_label, parse_activity_type, PresenceConfig},
     discord::{
-        edit_original_interaction, ensure_voice_for_play,
-        panels::{build_music_panel, build_queue_embed, build_voice_panel},
-        send_interaction_callback, user_can_control_interaction, user_is_owner_or_admin,
+        rest::{
+            edit_original_interaction, ensure_voice_for_play, send_interaction_callback,
+            user_can_control_interaction, user_is_owner_or_admin,
+        },
+        ui_embeds::{build_music_panel, build_queue_embed, build_voice_panel},
     },
     music,
     state::{format_track_duration, AppState, BotCommand, MusicCommand},

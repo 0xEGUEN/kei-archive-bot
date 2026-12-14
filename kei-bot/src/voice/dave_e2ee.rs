@@ -15,7 +15,7 @@ use serenity_voice_model::{
 
 use crate::{
     state::AppState,
-    voice::{send_binary, send_json, WsStream},
+    voice::connection::{send_binary, send_json, WsStream},
 };
 
 pub struct DaveState {

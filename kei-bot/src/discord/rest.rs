@@ -1,8 +1,3 @@
-pub mod commands;
-pub mod interactions;
-pub mod mentions;
-pub mod panels;
-
 use std::{sync::Arc, time::Duration};
 
 use reqwest::Client;

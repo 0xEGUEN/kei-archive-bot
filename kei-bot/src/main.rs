@@ -1,10 +1,9 @@
 mod config;
+mod dashboard;
 mod discord;
-mod gateway;
 mod music;
 mod state;
 mod voice;
-mod web;
 
 use std::{process, sync::Arc, time::Duration};
 
@@ -55,7 +54,7 @@ async fn main() {
     let http = discord::build_http_client();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    web::spawn_web_server(Arc::clone(&state), http.clone(), shutdown_rx.clone());
+    dashboard::spawn_dashboard_server(Arc::clone(&state), http.clone(), shutdown_rx.clone());
     music::spawn_music_player(
         Arc::clone(&state),
         http.clone(),
@@ -77,7 +76,7 @@ async fn main() {
             break;
         }
 
-        match gateway::run_gateway_session(
+        match discord::run_gateway_session(
             Arc::clone(&state),
             http.clone(),
             &mut cmd_rx,

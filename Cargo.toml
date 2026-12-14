@@ -1,8 +1,12 @@
 [package]
-name = "kei-archive-launcher"
+name = "kei-launcher"
 version = "0.1.0"
 edition = "2021"
-description = "Zero-dependency fast launcher for prebuilt Discord always-on voice bot"
+description = "Zero-dependency launcher that fetches and runs the prebuilt kei-bot binary"
+
+[[bin]]
+name = "kei-launcher"
+path = "launcher/main.rs"
 
 [dependencies]
 

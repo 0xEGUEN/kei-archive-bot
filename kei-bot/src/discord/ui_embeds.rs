@@ -4,7 +4,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::{
-    discord::DISCORD_API,
+    discord::rest::DISCORD_API,
     state::{format_duration, format_track_duration, AppState, VoiceStatus},
 };
 

@@ -11,10 +11,10 @@ use reqwest::Client;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    discord::panels::sync_music_panel,
+    discord::ui_embeds::sync_music_panel,
     music::{
-        stream::stream_track_opus,
-        ytdlp::{cleanup_local_ytdlp, resolve_ytdlp_track},
+        audio_stream::stream_track_opus,
+        youtube::{cleanup_local_ytdlp, resolve_ytdlp_track},
     },
     state::{AppState, BotCommand, MusicCommand, OpusFrame, Track},
 };
