@@ -1,8 +1,16 @@
+mod discord_ui;
+mod state;
 mod voice;
+mod web;
 
-use std::{env, process, time::Duration};
+use std::{
+    env, process,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
+use reqwest::Client as HttpClient;
 use serde_json::{json, Value};
 use tokio::{
     net::TcpStream,
@@ -15,6 +23,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
+use state::{load_config, AppState, BotCommand, VoiceStatus};
 use voice::{run_voice_session, VoiceConnectionInfo};
 
 const DISCORD_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
@@ -22,60 +31,6 @@ const DISCORD_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json"
 const GATEWAY_INTENTS: u64 = (1 << 0) | (1 << 7);
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-#[derive(Clone)]
-struct Config {
-    token: String,
-    guild_id: u64,
-    voice_channel_id: u64,
-    self_mute: bool,
-    self_deaf: bool,
-}
-
-fn parse_bool_env(name: &str, default: bool) -> bool {
-    match env::var(name) {
-        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" | "y" => true,
-            "false" | "0" | "no" | "n" => false,
-            _ => default,
-        },
-        Err(_) => default,
-    }
-}
-
-fn load_config() -> Result<Config, String> {
-    let token = env::var("DISCORD_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "DISCORD_TOKEN is missing".to_string())?;
-
-    let guild_raw = env::var("GUILD_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "GUILD_ID is missing".to_string())?;
-    let guild_id: u64 = guild_raw
-        .parse()
-        .map_err(|_| format!("GUILD_ID '{guild_raw}' must be a valid integer ID"))?;
-
-    let channel_raw = env::var("VOICE_CHANNEL_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "VOICE_CHANNEL_ID is missing".to_string())?;
-    let voice_channel_id: u64 = channel_raw
-        .parse()
-        .map_err(|_| format!("VOICE_CHANNEL_ID '{channel_raw}' must be a valid integer ID"))?;
-
-    Ok(Config {
-        token,
-        guild_id,
-        voice_channel_id,
-        self_mute: parse_bool_env("SELF_MUTE", true),
-        self_deaf: parse_bool_env("SELF_DEAF", true),
-    })
-}
 
 async fn send_payload(ws: &mut WsStream, value: &Value) -> Result<(), String> {
     ws.send(Message::text(value.to_string()))
@@ -153,11 +108,12 @@ impl PendingVoice {
 fn spawn_voice_task(
     task_id: u64,
     info: VoiceConnectionInfo,
+    state: Arc<AppState>,
     ended_tx: mpsc::UnboundedSender<(u64, Result<(), String>)>,
 ) -> ActiveVoiceTask {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
-        let res = run_voice_session(info, cancel_rx).await;
+        let res = run_voice_session(info, state, cancel_rx).await;
         let _ = ended_tx.send((task_id, res));
     });
     ActiveVoiceTask {
@@ -168,9 +124,15 @@ fn spawn_voice_task(
 }
 
 async fn run_gateway_session(
-    config: &Config,
+    state: Arc<AppState>,
+    http: HttpClient,
+    cmd_rx: &mut mpsc::UnboundedReceiver<BotCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    if !state.is_paused() {
+        state.set_status(VoiceStatus::Connecting);
+    }
+
     let ws_config = WebSocketConfig::default()
         .max_message_size(None)
         .max_frame_size(None);
@@ -212,7 +174,7 @@ async fn run_gateway_session(
     let identify = json!({
         "op": 2,
         "d": {
-            "token": config.token,
+            "token": state.config.token,
             "intents": GATEWAY_INTENTS,
             "properties": {
                 "os": env::consts::OS,
@@ -234,8 +196,8 @@ async fn run_gateway_session(
     let mut rejoin_at: Option<Instant> = None;
     let mut voice_fail_attempts: u32 = 0;
 
-    let guild_id_str = config.guild_id.to_string();
-    let channel_id_str = config.voice_channel_id.to_string();
+    let guild_id = state.config.guild_id;
+    let guild_id_str = guild_id.to_string();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -264,19 +226,84 @@ async fn run_gateway_session(
                 next_heartbeat = Instant::now() + heartbeat_interval;
             }
 
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    BotCommand::JoinOrReconnect => {
+                        state.paused.store(false, Ordering::Relaxed);
+                        state.set_status(VoiceStatus::Connecting);
+                        rejoin_at = None;
+                        if let Some(old) = active_voice.take() {
+                            old.stop().await;
+                        }
+                        pending.session_id = None;
+                        pending.token = None;
+                        pending.endpoint = None;
+                        let ch = state.channel_id();
+                        state.log(format!("[UI] Reconnecting to voice channel {ch}..."));
+                        let _ = send_voice_state(&mut ws, guild_id, None, state.is_muted(), state.is_deafened()).await;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        send_voice_state(&mut ws, guild_id, Some(ch), state.is_muted(), state.is_deafened()).await?;
+                    }
+                    BotCommand::Leave => {
+                        state.paused.store(true, Ordering::Relaxed);
+                        state.set_status(VoiceStatus::Paused);
+                        rejoin_at = None;
+                        if let Some(old) = active_voice.take() {
+                            old.stop().await;
+                        }
+                        pending.session_id = None;
+                        pending.token = None;
+                        pending.endpoint = None;
+                        state.log("[UI] Leaving voice channel (paused).");
+                        send_voice_state(&mut ws, guild_id, None, state.is_muted(), state.is_deafened()).await?;
+                    }
+                    BotCommand::SetChannel(new_ch) => {
+                        state.target_channel_id.store(new_ch, Ordering::Relaxed);
+                        state.paused.store(false, Ordering::Relaxed);
+                        state.set_status(VoiceStatus::Connecting);
+                        rejoin_at = None;
+                        if let Some(old) = active_voice.take() {
+                            old.stop().await;
+                        }
+                        pending.session_id = None;
+                        pending.token = None;
+                        pending.endpoint = None;
+                        state.log(format!("[UI] Switching voice channel to {new_ch}..."));
+                        send_voice_state(&mut ws, guild_id, Some(new_ch), state.is_muted(), state.is_deafened()).await?;
+                    }
+                    BotCommand::ToggleMute => {
+                        let new_val = !state.is_muted();
+                        state.self_mute.store(new_val, Ordering::Relaxed);
+                        state.log(format!("[UI] Mute set to {new_val}."));
+                        if !state.is_paused() {
+                            send_voice_state(&mut ws, guild_id, Some(state.channel_id()), new_val, state.is_deafened()).await?;
+                        }
+                    }
+                    BotCommand::ToggleDeaf => {
+                        let new_val = !state.is_deafened();
+                        state.self_deaf.store(new_val, Ordering::Relaxed);
+                        state.log(format!("[UI] Deafen set to {new_val}."));
+                        if !state.is_paused() {
+                            send_voice_state(&mut ws, guild_id, Some(state.channel_id()), state.is_muted(), new_val).await?;
+                        }
+                    }
+                }
+            }
+
             _ = rejoin_sleep => {
                 rejoin_at = None;
-                println!(
-                    "[Voice] Requesting join to channel {} in guild {}...",
-                    config.voice_channel_id, config.guild_id
-                );
-                send_voice_state(
-                    &mut ws,
-                    config.guild_id,
-                    Some(config.voice_channel_id),
-                    config.self_mute,
-                    config.self_deaf,
-                ).await?;
+                if !state.is_paused() {
+                    let ch = state.channel_id();
+                    state.set_status(VoiceStatus::Connecting);
+                    state.log(format!("[Voice] Requesting join to channel {ch} in guild {guild_id}..."));
+                    send_voice_state(
+                        &mut ws,
+                        guild_id,
+                        Some(ch),
+                        state.is_muted(),
+                        state.is_deafened(),
+                    ).await?;
+                }
             }
 
             Some((task_id, voice_res)) = voice_ended_rx.recv() => {
@@ -284,14 +311,15 @@ async fn run_gateway_session(
                     continue;
                 }
                 active_voice = None;
-                if *shutdown_rx.borrow() {
-                    break;
+                if *shutdown_rx.borrow() || state.is_paused() {
+                    continue;
                 }
                 if let Err(err) = voice_res {
-                    eprintln!("[Voice] Session ended: {err}");
+                    state.set_status(VoiceStatus::Disconnected { reason: err.clone() });
+                    state.log_err(format!("[Voice] Session ended: {err}"));
                     let backoff = (5u64.saturating_mul(1u64 << voice_fail_attempts.min(4))).min(60);
                     voice_fail_attempts = voice_fail_attempts.saturating_add(1);
-                    eprintln!("[Voice] Rejoining in {backoff}s...");
+                    state.log(format!("[Voice] Rejoining in {backoff}s..."));
                     pending.token = None;
                     pending.endpoint = None;
                     rejoin_at = Some(Instant::now() + Duration::from_secs(backoff));
@@ -316,21 +344,59 @@ async fn run_gateway_session(
                                         if let Some(id_str) = d.pointer("/user/id").and_then(Value::as_str) {
                                             if let Ok(uid) = id_str.parse::<u64>() {
                                                 pending.user_id = Some(uid);
+                                                if let Ok(mut g) = state.bot_id.write() {
+                                                    *g = Some(uid);
+                                                }
                                             }
                                         }
                                         let username = d.pointer("/user/username").and_then(Value::as_str).unwrap_or("bot");
-                                        println!("[Bot] Logged in as {username}");
-                                        println!(
-                                            "[Voice] Joining channel {} in guild {}...",
-                                            config.voice_channel_id, config.guild_id
-                                        );
-                                        send_voice_state(
-                                            &mut ws,
-                                            config.guild_id,
-                                            Some(config.voice_channel_id),
-                                            config.self_mute,
-                                            config.self_deaf,
-                                        ).await?;
+                                        if let Ok(mut g) = state.bot_username.write() {
+                                            *g = username.to_string();
+                                        }
+                                        state.log(format!("[Bot] Logged in as {username}"));
+
+                                        if let Some(app_str) = d.pointer("/application/id").and_then(Value::as_str) {
+                                            if let Ok(app_id) = app_str.parse::<u64>() {
+                                                if let Ok(mut g) = state.application_id.write() {
+                                                    *g = Some(app_id);
+                                                }
+                                                let http_c = http.clone();
+                                                let st_c = Arc::clone(&state);
+                                                tokio::spawn(async move {
+                                                    discord_ui::register_guild_commands(&http_c, &st_c, app_id).await;
+                                                    discord_ui::refresh_guild_voice_channels(&http_c, &st_c).await;
+                                                });
+                                            }
+                                        }
+
+                                        if !state.is_paused() {
+                                            let ch = state.channel_id();
+                                            state.log(format!("[Voice] Joining channel {ch} in guild {guild_id}..."));
+                                            send_voice_state(
+                                                &mut ws,
+                                                guild_id,
+                                                Some(ch),
+                                                state.is_muted(),
+                                                state.is_deafened(),
+                                            ).await?;
+                                        }
+                                    }
+                                    "INTERACTION_CREATE" => {
+                                        let http_c = http.clone();
+                                        let st_c = Arc::clone(&state);
+                                        let interaction = d.clone();
+                                        tokio::spawn(async move {
+                                            discord_ui::handle_interaction(http_c, st_c, interaction).await;
+                                        });
+                                    }
+                                    "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "CHANNEL_DELETE" => {
+                                        if d.get("guild_id").and_then(Value::as_str) == Some(guild_id_str.as_str()) {
+                                            let http_c = http.clone();
+                                            let st_c = Arc::clone(&state);
+                                            tokio::spawn(async move {
+                                                discord_ui::refresh_guild_voice_channels(&http_c, &st_c).await;
+                                            });
+                                        }
                                     }
                                     "VOICE_STATE_UPDATE" => {
                                         let uid = d.get("user_id").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
@@ -338,20 +404,35 @@ async fn run_gateway_session(
                                         if uid != pending.user_id || gid != Some(guild_id_str.as_str()) {
                                             continue;
                                         }
+                                        let target_ch = state.channel_id();
+                                        let target_ch_str = target_ch.to_string();
                                         let ch = d.get("channel_id").and_then(Value::as_str);
-                                        if ch == Some(channel_id_str.as_str()) {
+
+                                        if state.is_paused() {
+                                            if ch.is_none() {
+                                                state.set_status(VoiceStatus::Paused);
+                                            }
+                                            continue;
+                                        }
+
+                                        if ch == Some(target_ch_str.as_str()) {
                                             if let Some(sid) = d.get("session_id").and_then(Value::as_str) {
                                                 let changed = pending.session_id.as_deref() != Some(sid);
                                                 pending.session_id = Some(sid.to_string());
                                                 if changed {
-                                                    if let Some(info) = pending.build_info(config.guild_id, config.voice_channel_id) {
+                                                    if let Some(info) = pending.build_info(guild_id, target_ch) {
                                                         if let Some(old) = active_voice.take() {
                                                             old.stop().await;
                                                         }
                                                         voice_fail_attempts = 0;
                                                         let task_id = next_voice_gen;
                                                         next_voice_gen += 1;
-                                                        active_voice = Some(spawn_voice_task(task_id, info, voice_ended_tx.clone()));
+                                                        active_voice = Some(spawn_voice_task(
+                                                            task_id,
+                                                            info,
+                                                            Arc::clone(&state),
+                                                            voice_ended_tx.clone(),
+                                                        ));
                                                     }
                                                 }
                                             }
@@ -361,7 +442,8 @@ async fn run_gateway_session(
                                             } else {
                                                 "Bot was moved to another channel"
                                             };
-                                            eprintln!("[Voice] {reason}. Rejoining in 2s...");
+                                            state.set_status(VoiceStatus::Disconnected { reason: reason.to_string() });
+                                            state.log_err(format!("[Voice] {reason}. Rejoining in 2s..."));
                                             if let Some(old) = active_voice.take() {
                                                 old.stop().await;
                                             }
@@ -373,13 +455,14 @@ async fn run_gateway_session(
                                     }
                                     "VOICE_SERVER_UPDATE" => {
                                         let gid = d.get("guild_id").and_then(Value::as_str);
-                                        if gid != Some(guild_id_str.as_str()) {
+                                        if gid != Some(guild_id_str.as_str()) || state.is_paused() {
                                             continue;
                                         }
                                         pending.token = d.get("token").and_then(Value::as_str).map(String::from);
                                         pending.endpoint = d.get("endpoint").and_then(Value::as_str).map(String::from);
 
-                                        if let Some(info) = pending.build_info(config.guild_id, config.voice_channel_id) {
+                                        let target_ch = state.channel_id();
+                                        if let Some(info) = pending.build_info(guild_id, target_ch) {
                                             if let Some(old) = active_voice.take() {
                                                 old.stop().await;
                                             }
@@ -387,7 +470,12 @@ async fn run_gateway_session(
                                             rejoin_at = None;
                                             let task_id = next_voice_gen;
                                             next_voice_gen += 1;
-                                            active_voice = Some(spawn_voice_task(task_id, info, voice_ended_tx.clone()));
+                                            active_voice = Some(spawn_voice_task(
+                                                task_id,
+                                                info,
+                                                Arc::clone(&state),
+                                                voice_ended_tx.clone(),
+                                            ));
                                         }
                                     }
                                     _ => {}
@@ -436,11 +524,10 @@ async fn run_gateway_session(
         }
     }
 
-    // Clean shutdown: leave voice and close gateway
     if let Some(old) = active_voice.take() {
         old.stop().await;
     }
-    let _ = send_voice_state(&mut ws, config.guild_id, None, false, false).await;
+    let _ = send_voice_state(&mut ws, guild_id, None, false, false).await;
     let _ = ws.close(None).await;
     Ok(())
 }
@@ -480,10 +567,17 @@ async fn main() {
         }
     };
 
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let state = Arc::new(AppState::new(config, cmd_tx));
+    let http = discord_ui::build_http_client();
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    web::spawn_web_server(Arc::clone(&state), shutdown_rx.clone());
+
+    let shutdown_state = Arc::clone(&state);
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
-        println!("\n[Bot] Shutdown signal received, leaving voice cleanly...");
+        shutdown_state.log("[Bot] Shutdown signal received, leaving voice cleanly...");
         let _ = shutdown_tx.send(true);
     });
 
@@ -493,13 +587,16 @@ async fn main() {
             break;
         }
 
-        match run_gateway_session(&config, shutdown_rx.clone()).await {
+        match run_gateway_session(Arc::clone(&state), http.clone(), &mut cmd_rx, shutdown_rx.clone()).await {
             Ok(()) => break,
             Err(err) => {
-                eprintln!("[Gateway] Disconnected: {err}");
+                if !state.is_paused() {
+                    state.set_status(VoiceStatus::Disconnected { reason: err.clone() });
+                }
+                state.log_err(format!("[Gateway] Disconnected: {err}"));
                 let backoff = (5u64.saturating_mul(1u64 << attempt.min(4))).min(60);
                 attempt = attempt.saturating_add(1);
-                eprintln!("[Gateway] Reconnecting in {backoff}s...");
+                state.log(format!("[Gateway] Reconnecting in {backoff}s..."));
 
                 let mut wait_rx = shutdown_rx.clone();
                 tokio::select! {

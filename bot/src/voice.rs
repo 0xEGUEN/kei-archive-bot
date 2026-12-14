@@ -3,6 +3,7 @@ use std::{
     net::IpAddr,
     num::NonZeroU16,
     str::FromStr,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -26,6 +27,8 @@ use tokio_tungstenite::{
     tungstenite::{protocol::WebSocketConfig, Message},
     MaybeTlsStream, WebSocketStream,
 };
+
+use crate::state::{AppState, VoiceStatus};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -117,6 +120,7 @@ struct DaveState {
     protocol_version: u16,
     pending_transitions: HashMap<u16, u16>,
     recognized_user_ids: HashSet<VoiceUserId>,
+    state: Arc<AppState>,
 }
 
 impl DaveState {
@@ -125,6 +129,7 @@ impl DaveState {
         channel_id: u64,
         protocol_version: u16,
         session: Option<davey::DaveSession>,
+        state: Arc<AppState>,
     ) -> Self {
         let mut recognized_user_ids = HashSet::new();
         recognized_user_ids.insert(VoiceUserId(user_id));
@@ -136,6 +141,7 @@ impl DaveState {
             protocol_version,
             pending_transitions: HashMap::new(),
             recognized_user_ids,
+            state,
         }
     }
 
@@ -220,13 +226,15 @@ impl DaveState {
             VoiceEvent::DavePrepareEpoch(ev) if ev.epoch == 1 => {
                 self.protocol_version = ev.protocol_version;
                 if let Err(err) = self.reinit(ws).await {
-                    eprintln!("[Voice] Warning during DAVE epoch reinit: {err}");
+                    self.state
+                        .log_err(format!("[Voice] Warning during DAVE epoch reinit: {err}"));
                 }
             }
             VoiceEvent::DaveMlsExternalSender(ev) => {
                 if let Some(ref mut session) = self.session {
                     if let Err(e) = session.set_external_sender(&ev.external_sender) {
-                        eprintln!("[Voice] Warning setting MLS external sender: {e:?}");
+                        self.state
+                            .log_err(format!("[Voice] Warning setting MLS external sender: {e:?}"));
                     }
                 }
             }
@@ -240,7 +248,8 @@ impl DaveState {
                     match session.process_proposals(op, &ev.proposals, Some(&recognized)) {
                         Ok(res) => res,
                         Err(e) => {
-                            eprintln!("[Voice] Warning processing MLS proposals: {e:?}");
+                            self.state
+                                .log_err(format!("[Voice] Warning processing MLS proposals: {e:?}"));
                             None
                         }
                     }
@@ -278,7 +287,9 @@ impl DaveState {
                         .await?;
                     }
                     Some(Err(e)) => {
-                        eprintln!("[Voice] MLS commit error: {e:?}; resetting DAVE session");
+                        self.state.log_err(format!(
+                            "[Voice] MLS commit error: {e:?}; resetting DAVE session"
+                        ));
                         send_json(
                             ws,
                             &VoiceEvent::from(DaveMlsInvalidCommitWelcome {
@@ -307,7 +318,9 @@ impl DaveState {
                         .await?;
                     }
                     Some(Err(e)) => {
-                        eprintln!("[Voice] MLS welcome error: {e:?}; resetting DAVE session");
+                        self.state.log_err(format!(
+                            "[Voice] MLS welcome error: {e:?}; resetting DAVE session"
+                        ));
                         send_json(
                             ws,
                             &VoiceEvent::from(DaveMlsInvalidCommitWelcome {
@@ -329,8 +342,11 @@ impl DaveState {
 
 pub async fn run_voice_session(
     info: VoiceConnectionInfo,
+    state: Arc<AppState>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    state.set_status(VoiceStatus::Connecting);
+
     let url = format!("wss://{}/?v={GATEWAY_VERSION}", info.endpoint);
     let ws_config = WebSocketConfig::default()
         .max_message_size(None)
@@ -444,16 +460,21 @@ pub async fn run_voice_session(
         info.channel_id,
         session_desc.dave_protocol_version,
         dave_session,
+        Arc::clone(&state),
     );
 
     for ev in queued_events {
         dave.handle_event(&mut ws, ev).await?;
     }
 
-    println!(
+    state.set_status(VoiceStatus::Connected {
+        endpoint: info.endpoint.clone(),
+        dave_version: session_desc.dave_protocol_version,
+    });
+    state.log(format!(
         "[Voice] Connected and staying always-on in channel {} (endpoint: {}, DAVE v{}).",
         info.channel_id, info.endpoint, session_desc.dave_protocol_version
-    );
+    ));
 
     let heartbeat_interval = Duration::from_secs_f64((hello.heartbeat_interval / 1000.0).max(1.0));
     let mut next_heartbeat = Instant::now() + heartbeat_interval;

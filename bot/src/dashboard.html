@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Always-On Voice Bot Dashboard</title>
+  <style>
+    :root {
+      --bg: #0e1117;
+      --surface: #161b22;
+      --surface-2: #1f2630;
+      --border: #2c3543;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #5865f2;
+      --accent-hover: #4752c4;
+      --green: #2ecc71;
+      --yellow: #f1c40f;
+      --red: #e74c3c;
+      --gray: #8b949e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top right, #171d2c 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 20px;
+      line-height: 1.5;
+    }
+    .container { max-width: 880px; margin: 0 auto; display: grid; gap: 16px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .title-group h1 { font-size: 1.25rem; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .subtitle { color: var(--muted); font-size: 0.85rem; margin-top: 2px; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--yellow);
+      box-shadow: 0 0 8px currentColor;
+    }
+    .dot.connected { background: var(--green); color: var(--green); }
+    .dot.connecting { background: var(--yellow); color: var(--yellow); }
+    .dot.paused { background: var(--gray); color: var(--gray); }
+    .dot.disconnected { background: var(--red); color: var(--red); }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-top: 16px;
+    }
+    .stat {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .stat-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-value { font-size: 0.98rem; font-weight: 600; margin-top: 4px; word-break: break-word; }
+
+    h2 { font-size: 0.95rem; font-weight: 600; margin-bottom: 12px; color: var(--text); }
+    .btn-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+    button:hover:not(:disabled) { background: #293241; border-color: #414e63; }
+    button:active:not(:disabled) { transform: scale(0.98); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    button.success { background: #1f7a46; border-color: #2ecc71; color: #fff; }
+    button.danger { background: #8f2820; border-color: #e74c3c; color: #fff; }
+
+    .channel-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 14px;
+    }
+    select, input {
+      flex: 1 1 220px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 0.9rem;
+      outline: none;
+    }
+    select:focus, input:focus { border-color: var(--accent); }
+
+    .auth-bar {
+      display: none;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(88, 101, 242, 0.12);
+      border: 1px solid rgba(88, 101, 242, 0.35);
+    }
+    .auth-bar.visible { display: flex; flex-wrap: wrap; }
+
+    .toast {
+      font-size: 0.84rem;
+      color: var(--muted);
+      margin-top: 10px;
+      min-height: 1.2em;
+    }
+    .toast.err { color: #ff7b72; }
+    .toast.ok { color: #56d364; }
+
+    .log-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .logs {
+      background: #090c10;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      height: 250px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.8rem;
+      color: #c9d1d9;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <div class="header">
+        <div class="title-group">
+          <h1>🎧 <span id="botName">Always-On Voice Bot</span></h1>
+          <div class="subtitle" id="guildInfo">Guild ID: -</div>
+        </div>
+        <div class="badge">
+          <span class="dot connecting" id="statusDot"></span>
+          <span id="statusText">Connecting...</span>
+        </div>
+      </div>
+
+      <div class="stats">
+        <div class="stat">
+          <div class="stat-label">Voice Channel</div>
+          <div class="stat-value" id="channelDisplay">-</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Audio State</div>
+          <div class="stat-value" id="audioDisplay">-</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">DAVE E2EE</div>
+          <div class="stat-value" id="daveDisplay">-</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Uptime</div>
+          <div class="stat-value" id="uptimeDisplay">-</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Kontrol Bot</h2>
+      <div class="auth-bar" id="authBar">
+        <input type="password" id="passwordInput" placeholder="Masukkan WEB_PASSWORD untuk kontrol..." />
+        <button onclick="savePassword()">Simpan Password</button>
+      </div>
+
+      <div class="btn-grid">
+        <button class="primary" id="btnJoin" onclick="sendAction('join')">🔄 Reconnect</button>
+        <button class="danger" id="btnLeave" onclick="sendAction('leave')">⏹️ Leave</button>
+        <button id="btnMute" onclick="sendAction('mute')">🔇 Mute</button>
+        <button id="btnDeaf" onclick="sendAction('deaf')">🎧 Deafen</button>
+      </div>
+
+      <div class="channel-row">
+        <select id="channelSelect" onchange="onSelectChannel()">
+          <option value="">-- Pilih Voice Channel --</option>
+        </select>
+        <input type="text" id="channelInput" placeholder="Atau masukkan Voice Channel ID..." />
+        <button class="primary" onclick="switchChannel()">Pindah Channel</button>
+      </div>
+      <div class="toast" id="toast"></div>
+    </div>
+
+    <div class="card">
+      <div class="log-header">
+        <h2 style="margin:0;">Live Console Log</h2>
+        <button style="padding:6px 10px;font-size:0.8rem;" onclick="refreshStatus()">Refresh</button>
+      </div>
+      <div class="logs" id="logBox">Memuat status...</div>
+    </div>
+  </div>
+
+  <script>
+    let savedPassword = localStorage.getItem("kei_web_pw") || "";
+    const pwInput = document.getElementById("passwordInput");
+    if (savedPassword) pwInput.value = savedPassword;
+
+    function savePassword() {
+      savedPassword = pwInput.value.trim();
+      localStorage.setItem("kei_web_pw", savedPassword);
+      setToast("Password disimpan di browser.", "ok");
+    }
+
+    function setToast(msg, cls = "") {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.className = "toast " + cls;
+    }
+
+    function onSelectChannel() {
+      const val = document.getElementById("channelSelect").value;
+      if (val) document.getElementById("channelInput").value = val;
+    }
+
+    async function sendAction(action, extra = {}) {
+      setToast("Mengirim perintah...");
+      try {
+        const headers = { "Content-Type": "application/json" };
+        if (savedPassword) headers["X-Dashboard-Password"] = savedPassword;
+
+        const res = await fetch("/api/action", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ action, ...extra })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setToast(data.error || ("Gagal (" + res.status + ")"), "err");
+          return;
+        }
+        setToast(data.message || "Perintah berhasil dikirim.", "ok");
+        setTimeout(refreshStatus, 250);
+      } catch (e) {
+        setToast("Gagal terhubung ke server: " + e.message, "err");
+      }
+    }
+
+    function switchChannel() {
+      const val = document.getElementById("channelInput").value.trim();
+      if (!/^\d+$/.test(val)) {
+        setToast("Voice Channel ID harus berupa angka.", "err");
+        return;
+      }
+      sendAction("channel", { channel_id: val });
+    }
+
+    let lastChannelSignature = "";
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch("/api/status");
+        if (!res.ok) return;
+        const s = await res.json();
+
+        document.getElementById("botName").textContent = s.bot_username || "Always-On Voice Bot";
+        document.getElementById("guildInfo").textContent = "Guild ID: " + s.guild_id + (s.endpoint ? " • " + s.endpoint : "");
+
+        const dot = document.getElementById("statusDot");
+        dot.className = "dot " + s.status_kind;
+        document.getElementById("statusText").textContent = s.status_label;
+
+        const chLabel = s.channel_name ? ("🔊 " + s.channel_name + " (" + s.channel_id + ")") : s.channel_id;
+        document.getElementById("channelDisplay").textContent = chLabel;
+        document.getElementById("audioDisplay").textContent =
+          (s.self_mute ? "🔇 Muted" : "🎙️ Unmuted") + " • " + (s.self_deaf ? "🎧 Deafened" : "🔊 Undeafened");
+        document.getElementById("daveDisplay").textContent =
+          s.dave_version !== null ? ("DAVE v" + s.dave_version) : "-";
+        document.getElementById("uptimeDisplay").textContent = s.uptime;
+
+        const btnJoin = document.getElementById("btnJoin");
+        btnJoin.textContent = s.paused ? "▶️ Join Voice" : "🔄 Reconnect";
+        btnJoin.className = s.paused ? "success" : "primary";
+
+        document.getElementById("btnLeave").disabled = s.paused;
+        document.getElementById("btnMute").textContent = s.self_mute ? "🎙️ Unmute" : "🔇 Mute";
+        document.getElementById("btnDeaf").textContent = s.self_deaf ? "🔊 Undeafen" : "🎧 Deafen";
+
+        document.getElementById("authBar").className = "auth-bar" + (s.auth_required ? " visible" : "");
+
+        const channels = s.voice_channels || [];
+        const sig = channels.map(c => c.id + ":" + c.name).join("|") + "::" + s.channel_id;
+        if (sig !== lastChannelSignature) {
+          lastChannelSignature = sig;
+          const sel = document.getElementById("channelSelect");
+          sel.innerHTML = '<option value="">-- Pilih Voice Channel (' + channels.length + ') --</option>';
+          for (const c of channels) {
+            const opt = document.createElement("option");
+            opt.value = c.id;
+            opt.textContent = (c.kind === 13 ? "🎭 " : "🔊 ") + c.name;
+            if (c.id === s.channel_id) opt.selected = true;
+            sel.appendChild(opt);
+          }
+        }
+
+        const logBox = document.getElementById("logBox");
+        const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 40;
+        logBox.textContent = (s.logs || []).join("\n") || "Belum ada log.";
+        if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+      } catch (_) {}
+    }
+
+    refreshStatus();
+    setInterval(refreshStatus, 2500);
+  </script>
+</body>
+</html>
