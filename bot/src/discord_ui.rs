@@ -100,15 +100,46 @@ pub fn guild_commands_schema() -> Value {
     ])
 }
 
-pub async fn clear_global_commands(http: &Client, state: &Arc<AppState>, app_id: u64) -> Result<(), String> {
+async fn put_json_with_retry(
+    http: &Client,
+    token: &str,
+    url: &str,
+    body: &Value,
+) -> Result<reqwest::Response, String> {
+    for attempt in 0..3 {
+        let resp = http
+            .put(url)
+            .header("Authorization", format!("Bot {token}"))
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP error: {e}"))?;
+
+        if resp.status().as_u16() == 429 && attempt < 2 {
+            let wait_secs = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("retry_after").and_then(Value::as_f64))
+                .unwrap_or(2.0)
+                .clamp(0.5, 10.0);
+            tokio::time::sleep(Duration::from_secs_f64(wait_secs + 0.2)).await;
+            continue;
+        }
+
+        return Ok(resp);
+    }
+
+    Err("Rate limited after retries".to_string())
+}
+
+pub async fn clear_global_commands(
+    http: &Client,
+    state: &Arc<AppState>,
+    app_id: u64,
+) -> Result<(), String> {
     let url = format!("{DISCORD_API}/applications/{app_id}/commands");
-    let resp = http
-        .put(&url)
-        .header("Authorization", format!("Bot {}", state.config.token))
-        .json(&json!([]))
-        .send()
-        .await
-        .map_err(|e| format!("Failed clearing global commands: {e}"))?;
+    let resp = put_json_with_retry(http, &state.config.token, &url, &json!([])).await?;
 
     if resp.status().is_success() {
         state.log("[Discord UI] Cleared stale global slash commands.");
@@ -129,13 +160,7 @@ pub async fn register_guild_commands(
     let url = format!("{DISCORD_API}/applications/{app_id}/guilds/{guild_id}/commands");
     let body = guild_commands_schema();
 
-    match http
-        .put(&url)
-        .header("Authorization", format!("Bot {}", state.config.token))
-        .json(&body)
-        .send()
-        .await
-    {
+    match put_json_with_retry(http, &state.config.token, &url, &body).await {
         Ok(resp) if resp.status().is_success() => {
             state.log(format!(
                 "[Discord UI] Slash commands (/voice, /play, /skip, /stop, /queue, /status) synced on guild {guild_id}."
@@ -179,44 +204,44 @@ pub async fn reset_and_resync_commands(
             .unwrap_or_default(),
     };
 
+    if guild_ids.is_empty() {
+        return Err("Bot belum terdeteksi di server manapun.".to_string());
+    }
+
+    // Discord PUT /guilds/{id}/commands is ALREADY an atomic bulk overwrite:
+    // it removes any old/deleted commands and registers the exact latest list in one call
+    // without leaving the guild empty or hitting a 429 rate limit on a 2nd PUT.
     let body = guild_commands_schema();
     let mut synced = 0usize;
+    let mut last_err: Option<String> = None;
 
     for gid in guild_ids {
         let url = format!("{DISCORD_API}/applications/{app_id}/guilds/{gid}/commands");
-        // Clear first to force clean slate, then re-register latest schema
-        let _ = http
-            .put(&url)
-            .header("Authorization", format!("Bot {}", state.config.token))
-            .json(&json!([]))
-            .send()
-            .await;
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
-
-        match http
-            .put(&url)
-            .header("Authorization", format!("Bot {}", state.config.token))
-            .json(&body)
-            .send()
-            .await
-        {
+        match put_json_with_retry(http, &state.config.token, &url, &body).await {
             Ok(resp) if resp.status().is_success() => {
                 synced += 1;
                 state.log(format!(
-                    "[Discord UI] Reset & re-synced all slash commands on guild {gid}."
+                    "[Discord UI] Atomic bulk-synced all slash commands on guild {gid}."
                 ));
             }
             Ok(resp) => {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
-                state.log_err(format!(
-                    "[Discord UI] Reset failed on guild {gid} ({status}): {text}"
-                ));
+                let msg = format!("Guild {gid} gagal ({status}): {text}");
+                state.log_err(format!("[Discord UI] {msg}"));
+                last_err = Some(msg);
             }
             Err(err) => {
-                state.log_err(format!("[Discord UI] Reset error on guild {gid}: {err}"));
+                let msg = format!("Guild {gid} error: {err}");
+                state.log_err(format!("[Discord UI] {msg}"));
+                last_err = Some(msg);
             }
+        }
+    }
+
+    if synced == 0 {
+        if let Some(err) = last_err {
+            return Err(err);
         }
     }
 
