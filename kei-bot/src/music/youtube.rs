@@ -507,7 +507,8 @@ fn decode_basic_html_entities(s: &str) -> String {
 }
 
 async fn fetch_youtube_title_fallback(http: &Client, url: &str) -> Option<String> {
-    // 1. Try YouTube oEmbed API (fast, no cookies needed)
+    // 1. Try YouTube oEmbed API (fast, no cookies needed) — return clean title ONLY
+    // (avoid appending random YouTube uploader channel names that break SoundCloud search)
     let oembed_url = format!("https://www.youtube.com/oembed?url={url}&format=json");
     if let Ok(Ok(resp)) = timeout(Duration::from_secs(8), http.get(&oembed_url).send()).await {
         if resp.status().is_success() {
@@ -515,16 +516,6 @@ async fn fetch_youtube_title_fallback(http: &Client, url: &str) -> Option<String
                 if let Some(title) = json.get("title").and_then(Value::as_str) {
                     let clean = title.trim();
                     if !clean.is_empty() {
-                        let author = json
-                            .get("author_name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        if !author.is_empty()
-                            && !clean.to_ascii_lowercase().contains(&author.to_ascii_lowercase())
-                        {
-                            return Some(format!("{clean} {author}"));
-                        }
                         return Some(clean.to_string());
                     }
                 }
@@ -635,6 +626,110 @@ fn value_to_track(
     })
 }
 
+async fn verify_stream_accessible(http: &Client, track: &Track) -> Result<(), String> {
+    let mut req = http.get(&track.stream_url).header("Range", "bytes=0-1");
+    if let Some(ref ua) = track.user_agent {
+        req = req.header("User-Agent", ua);
+    }
+    match timeout(Duration::from_secs(8), req.send()).await {
+        Ok(Ok(resp)) => {
+            let status = resp.status();
+            if status.is_success() || status.as_u16() == 206 {
+                Ok(())
+            } else {
+                Err(format!("Stream URL mengembalikan HTTP {status}"))
+            }
+        }
+        Ok(Err(e)) => Err(format!("Gagal cek stream URL: {e}")),
+        Err(_) => Err("Timeout saat cek stream URL".to_string()),
+    }
+}
+
+async fn resolve_youtube_with_deno(
+    http: &Client,
+    state: &AppState,
+    ytdlp_bin: &Path,
+    yt_target: &str,
+    cookies: Option<&str>,
+    fallback_query: &str,
+    requested_by: &str,
+    requested_by_id: Option<u64>,
+) -> Result<Track, String> {
+    let js_runtime = ensure_js_runtime(http, state).await;
+    let timeout_secs = if js_runtime
+        .as_deref()
+        .map(|r| r.starts_with("quickjs"))
+        .unwrap_or(false)
+    {
+        80
+    } else {
+        45
+    };
+
+    let val = match run_ytdlp_resolve(
+        ytdlp_bin,
+        yt_target,
+        YT_FORMAT_SELECTOR,
+        cookies,
+        js_runtime.as_deref(),
+        None,
+        timeout_secs,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(first_err) => {
+            if cookies.is_some() {
+                state.log_err(format!(
+                    "[Music] YouTube with cookies failed ({first_err}), retrying without cookies..."
+                ));
+                run_ytdlp_resolve(
+                    ytdlp_bin,
+                    yt_target,
+                    YT_FORMAT_SELECTOR,
+                    None,
+                    js_runtime.as_deref(),
+                    None,
+                    timeout_secs,
+                )
+                .await
+                .map_err(|_| first_err)?
+            } else {
+                return Err(first_err);
+            }
+        }
+    };
+
+    let track = value_to_track(
+        &val,
+        fallback_query,
+        requested_by.to_string(),
+        requested_by_id,
+        None,
+    )?;
+
+    // Ensure googlevideo URL is actually playable (not HTTP 403 Forbidden)
+    verify_stream_accessible(http, &track).await?;
+    Ok(track)
+}
+
+async fn resolve_soundcloud(
+    ytdlp_bin: &Path,
+    target: &str,
+    fallback_query: &str,
+    requested_by: &str,
+    requested_by_id: Option<u64>,
+) -> Result<Track, String> {
+    let val = run_ytdlp_resolve(ytdlp_bin, target, SC_FORMAT_SELECTOR, None, None, None, 35).await?;
+    value_to_track(
+        &val,
+        fallback_query,
+        requested_by.to_string(),
+        requested_by_id,
+        Some("SoundCloud"),
+    )
+}
+
 pub async fn resolve_ytdlp_track(
     http: &Client,
     state: &AppState,
@@ -674,96 +769,70 @@ pub async fn resolve_ytdlp_track(
     let (ytdlp_bin, is_local_temp) = ensure_ytdlp(http, state).await?;
 
     let is_url = query.starts_with("http://") || query.starts_with("https://");
-    let resolve_res: Result<(Value, Option<&'static str>), String> = if is_soundcloud_url(query) {
-        // SoundCloud URL directly — fast, zero cookies, zero JS runtime!
-        run_ytdlp_resolve(&ytdlp_bin, query, SC_FORMAT_SELECTOR, None, None, None, 35)
-            .await
-            .map(|v| (v, Some("SoundCloud")))
-    } else {
-        let cookies_owned = find_cookies_file(state);
-        let cookies = cookies_owned.as_deref();
-        if let Some(c) = cookies {
-            inspect_cookies_file(c, state);
-        }
+    let cookies_owned = find_cookies_file(state);
+    let cookies = cookies_owned.as_deref();
+    if let Some(c) = cookies {
+        inspect_cookies_file(c, state);
+    }
 
+    let track_res: Result<Track, String> = if is_soundcloud_url(query) {
+        // 1. Direct SoundCloud URL — instant, zero cookies, zero Deno
+        resolve_soundcloud(&ytdlp_bin, query, query, &requested_by, requested_by_id).await
+    } else if !is_url && cookies.is_none() {
+        // 2. Text search / Spotify track WITHOUT cookies:
+        //    Try SoundCloud FIRST (zero cookies, zero Deno download, never blocked on VPS IPs!),
+        //    then fall back to YouTube + Deno if not found on SoundCloud.
+        let sc_target = format!("scsearch1:{query}");
+        match resolve_soundcloud(&ytdlp_bin, &sc_target, query, &requested_by, requested_by_id)
+            .await
+        {
+            Ok(track) => Ok(track),
+            Err(sc_err) => {
+                state.log(format!(
+                    "[Music] SoundCloud tidak menemukan '{query}' ({sc_err}), mencoba YouTube..."
+                ));
+                let yt_target = format!("ytsearch1:{query}");
+                resolve_youtube_with_deno(
+                    http,
+                    state,
+                    &ytdlp_bin,
+                    &yt_target,
+                    None,
+                    query,
+                    &requested_by,
+                    requested_by_id,
+                )
+                .await
+            }
+        }
+    } else {
+        // 3. YouTube / YT Music URL (or text search WITH cookies.txt):
+        //    Try YouTube default client + Deno (+ cookies if present) with HTTP 200 verification,
+        //    then automatically fall back to SoundCloud if YouTube blocks the VPS IP.
         let yt_target = if is_url {
             query.to_string()
         } else {
             format!("ytsearch1:{query}")
         };
 
-        // 1. Try YouTube (with flexible format selector including 251/140/18/HLS)
-        let yt_res = if let Some(cookie_path) = cookies {
-            let js_runtime = ensure_js_runtime(http, state).await;
-            let timeout_secs = if js_runtime
-                .as_deref()
-                .map(|r| r.starts_with("quickjs"))
-                .unwrap_or(false)
-            {
-                80
-            } else {
-                40
-            };
-
-            match run_ytdlp_resolve(
-                &ytdlp_bin,
-                &yt_target,
-                YT_FORMAT_SELECTOR,
-                Some(cookie_path),
-                js_runtime.as_deref(),
-                None,
-                timeout_secs,
-            )
-            .await
-            {
-                Ok(v) => Ok(v),
-                Err(first_err) => {
-                    state.log_err(format!(
-                        "[Music] YouTube with cookies failed ({first_err}), trying android_vr without cookies..."
-                    ));
-                    run_ytdlp_resolve(
-                        &ytdlp_bin,
-                        &yt_target,
-                        YT_FORMAT_SELECTOR,
-                        None,
-                        None,
-                        Some("youtube:player_client=android_vr"),
-                        25,
-                    )
-                    .await
-                }
-            }
-        } else {
-            // Without cookies: try fast android_vr first (zero Deno download needed)
-            match run_ytdlp_resolve(
-                &ytdlp_bin,
-                &yt_target,
-                YT_FORMAT_SELECTOR,
-                None,
-                None,
-                Some("youtube:player_client=android_vr"),
-                25,
-            )
-            .await
-            {
-                Ok(v) => Ok(v),
-                Err(first_err) => {
-                    state.log_err(format!(
-                        "[Music] Fast YouTube android_vr failed ({first_err})."
-                    ));
-                    Err(first_err)
-                }
-            }
-        };
-
-        match yt_res {
-            Ok(v) => Ok((v, None)),
+        match resolve_youtube_with_deno(
+            http,
+            state,
+            &ytdlp_bin,
+            &yt_target,
+            cookies,
+            query,
+            &requested_by,
+            requested_by_id,
+        )
+        .await
+        {
+            Ok(track) => Ok(track),
             Err(yt_err) => {
-                // 2. Automatic zero-cookie SoundCloud fallback!
                 let sc_search_query = if !is_url {
                     Some(query.to_string())
                 } else if is_youtube_url(query) {
-                    state.log("[Music] Fetching YouTube title to fall back to SoundCloud...");
+                    state.log("[Music] YouTube gagal/diblokir, mengambil judul untuk fallback SoundCloud...");
                     fetch_youtube_title_fallback(http, query).await
                 } else {
                     None
@@ -771,25 +840,23 @@ pub async fn resolve_ytdlp_track(
 
                 if let Some(sc_q) = sc_search_query {
                     state.log(format!(
-                        "[Music] YouTube diblokir/gagal, otomatis pindah ke SoundCloud: '{sc_q}'"
+                        "[Music] Fallback ke SoundCloud untuk: '{sc_q}'"
                     ));
                     let sc_target = format!("scsearch1:{sc_q}");
-                    run_ytdlp_resolve(
+                    match resolve_soundcloud(
                         &ytdlp_bin,
                         &sc_target,
-                        SC_FORMAT_SELECTOR,
-                        None,
-                        None,
-                        None,
-                        35,
+                        query,
+                        &requested_by,
+                        requested_by_id,
                     )
                     .await
-                    .map(|v| (v, Some("SoundCloud")))
-                    .map_err(|sc_err| {
-                        format!(
-                            "YouTube gagal ({yt_err}) dan fallback SoundCloud juga gagal ({sc_err})."
-                        )
-                    })
+                    {
+                        Ok(track) => Ok(track),
+                        Err(_) => Err(format!(
+                            "YouTube memblokir IP VPS ({yt_err}) dan lagu '{sc_q}' tidak tersedia di SoundCloud. Coba cari judul lain, link Spotify, atau link SoundCloud."
+                        )),
+                    }
                 } else {
                     Err(format!("Gagal memutar URL ini: {yt_err}"))
                 }
@@ -801,6 +868,5 @@ pub async fn resolve_ytdlp_track(
         cleanup_local_ytdlp(state);
     }
 
-    let (val, source_tag) = resolve_res?;
-    value_to_track(&val, query, requested_by, requested_by_id, source_tag)
+    track_res
 }

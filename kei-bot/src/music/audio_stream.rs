@@ -451,18 +451,30 @@ pub async fn stream_track_opus(
 
         let mut format = probed.format;
 
-        // Prefer native Opus track if present (zero-CPU passthrough), otherwise any supported audio track
+        // Prefer native Opus track if present (zero-CPU passthrough), otherwise pick a decodable AUDIO track (skip video tracks like H.264 in MP4 format 18!)
+        let codecs = symphonia::default::get_codecs();
         let selected_track = format
             .tracks()
             .iter()
             .find(|t| t.codec_params.codec == CODEC_TYPE_OPUS)
             .or_else(|| {
-                format
-                    .tracks()
-                    .iter()
-                    .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+                format.tracks().iter().find(|t| {
+                    t.codec_params.codec != CODEC_TYPE_NULL
+                        && t.codec_params.sample_rate.is_some()
+                        && codecs
+                            .make(&t.codec_params, &DecoderOptions::default())
+                            .is_ok()
+                })
             })
-            .ok_or_else(|| "Stream tidak mengandung track audio.".to_string())?;
+            .or_else(|| {
+                format.tracks().iter().find(|t| {
+                    t.codec_params.codec != CODEC_TYPE_NULL
+                        && codecs
+                            .make(&t.codec_params, &DecoderOptions::default())
+                            .is_ok()
+                })
+            })
+            .ok_or_else(|| "Stream tidak mengandung track audio yang didukung.".to_string())?;
 
         let track_id = selected_track.id;
         let codec_params = selected_track.codec_params.clone();
@@ -606,4 +618,50 @@ pub async fn stream_track_opus(
     cancel_flag.store(true, Ordering::Relaxed);
     download_task.abort();
     demux_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn smoke_stream_from_env() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let url = std::env::var("TEST_STREAM_URL").expect("set TEST_STREAM_URL");
+        let ext = std::env::var("TEST_STREAM_EXT").unwrap_or_else(|_| "mp4".to_string());
+        let ua = std::env::var("TEST_STREAM_UA").ok();
+        let http = Client::builder().build().unwrap();
+        let track = Track {
+            title: "Test".into(),
+            author: "Test".into(),
+            thumbnail: None,
+            webpage_url: url.clone(),
+            stream_url: url,
+            lazy_query: None,
+            ext,
+            duration_secs: None,
+            requested_by: "test".into(),
+            requested_by_id: None,
+            user_agent: ua,
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = Arc::clone(&cancel);
+        let handle = tokio::spawn(async move { stream_track_opus(&http, &track, &tx, c2).await });
+        let mut count = 0usize;
+        let mut total_bytes = 0usize;
+        while let Ok(Some(frame)) = timeout(Duration::from_secs(15), rx.recv()).await {
+            count += 1;
+            total_bytes += frame.data.len();
+            if count >= 25 {
+                cancel.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+        let res = handle.await.unwrap();
+        println!("OPUS_FRAMES={count} TOTAL_BYTES={total_bytes} RES={res:?}");
+        assert!(count >= 25, "expected >=25 opus frames, got {count}, res={res:?}");
+    }
 }
