@@ -1,6 +1,7 @@
 use std::{
-    collections::VecDeque,
-    env,
+    collections::{HashMap, VecDeque},
+    env, fs,
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         RwLock,
@@ -8,15 +9,17 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 const MAX_LOG_LINES: usize = 80;
+const STATE_FILE: &str = ".bin/state.json";
 
 #[derive(Clone)]
 pub struct Config {
     pub token: String,
-    pub guild_id: u64,
-    pub voice_channel_id: u64,
+    pub guild_id: Option<u64>,
+    pub voice_channel_id: Option<u64>,
     pub self_mute: bool,
     pub self_deaf: bool,
     pub web_enabled: bool,
@@ -29,13 +32,14 @@ pub struct Config {
 pub enum BotCommand {
     JoinOrReconnect,
     Leave,
-    SetChannel(u64),
+    SetTarget { guild_id: u64, channel_id: u64 },
     ToggleMute,
     ToggleDeaf,
 }
 
 #[derive(Clone, Debug)]
 pub struct VoiceChannelEntry {
+    pub guild_id: u64,
     pub id: u64,
     pub name: String,
     pub kind: u8,
@@ -43,6 +47,7 @@ pub struct VoiceChannelEntry {
 
 #[derive(Clone, Debug)]
 pub enum VoiceStatus {
+    Idle,
     Connecting,
     Connected {
         endpoint: String,
@@ -54,44 +59,105 @@ pub enum VoiceStatus {
     },
 }
 
+#[derive(Default)]
+struct SavedState {
+    guild_id: Option<u64>,
+    channel_id: Option<u64>,
+    self_mute: Option<bool>,
+    self_deaf: Option<bool>,
+}
+
+fn load_saved_state() -> SavedState {
+    let Ok(raw) = fs::read_to_string(STATE_FILE) else {
+        return SavedState::default();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return SavedState::default();
+    };
+    SavedState {
+        guild_id: val
+            .get("guild_id")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
+        channel_id: val
+            .get("channel_id")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
+        self_mute: val.get("self_mute").and_then(Value::as_bool),
+        self_deaf: val.get("self_deaf").and_then(Value::as_bool),
+    }
+}
+
 pub struct AppState {
     pub config: Config,
     pub started_at: Instant,
     pub bot_username: RwLock<String>,
     pub bot_id: RwLock<Option<u64>>,
     pub application_id: RwLock<Option<u64>>,
+    pub target_guild_id: AtomicU64,
     pub target_channel_id: AtomicU64,
     pub self_mute: AtomicBool,
     pub self_deaf: AtomicBool,
     pub paused: AtomicBool,
     pub gateway_ping_ms: AtomicU64,
     pub voice_status: RwLock<VoiceStatus>,
-    pub voice_channels: RwLock<Vec<VoiceChannelEntry>>,
+    pub voice_channels: RwLock<HashMap<u64, Vec<VoiceChannelEntry>>>,
+    pub guild_names: RwLock<HashMap<u64, String>>,
+    pub guild_owners: RwLock<HashMap<u64, u64>>,
+    pub guild_roles: RwLock<HashMap<u64, HashMap<u64, u64>>>,
+    pub user_voice_channels: RwLock<HashMap<(u64, u64), u64>>,
     pub logs: RwLock<VecDeque<String>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCommand>,
 }
 
 impl AppState {
     pub fn new(config: Config, cmd_tx: mpsc::UnboundedSender<BotCommand>) -> Self {
-        let ch = config.voice_channel_id;
-        let mute = config.self_mute;
-        let deaf = config.self_deaf;
+        let saved = load_saved_state();
+        let guild_id = saved.guild_id.or(config.guild_id).unwrap_or(0);
+        let channel_id = saved.channel_id.or(config.voice_channel_id).unwrap_or(0);
+        let mute = saved.self_mute.unwrap_or(config.self_mute);
+        let deaf = saved.self_deaf.unwrap_or(config.self_deaf);
+
+        let initial_status = if guild_id != 0 && channel_id != 0 {
+            VoiceStatus::Connecting
+        } else {
+            VoiceStatus::Idle
+        };
+
         Self {
             config,
             started_at: Instant::now(),
             bot_username: RwLock::new("Starting...".to_string()),
             bot_id: RwLock::new(None),
             application_id: RwLock::new(None),
-            target_channel_id: AtomicU64::new(ch),
+            target_guild_id: AtomicU64::new(guild_id),
+            target_channel_id: AtomicU64::new(channel_id),
             self_mute: AtomicBool::new(mute),
             self_deaf: AtomicBool::new(deaf),
             paused: AtomicBool::new(false),
             gateway_ping_ms: AtomicU64::new(0),
-            voice_status: RwLock::new(VoiceStatus::Connecting),
-            voice_channels: RwLock::new(Vec::new()),
+            voice_status: RwLock::new(initial_status),
+            voice_channels: RwLock::new(HashMap::new()),
+            guild_names: RwLock::new(HashMap::new()),
+            guild_owners: RwLock::new(HashMap::new()),
+            guild_roles: RwLock::new(HashMap::new()),
+            user_voice_channels: RwLock::new(HashMap::new()),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             cmd_tx,
         }
+    }
+
+    pub fn persist_state(&self) {
+        let gid = self.guild_id();
+        let cid = self.channel_id();
+        let data = json!({
+            "guild_id": gid.map(|v| v.to_string()),
+            "channel_id": cid.map(|v| v.to_string()),
+            "self_mute": self.is_muted(),
+            "self_deaf": self.is_deafened()
+        });
+        if let Some(parent) = Path::new(STATE_FILE).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(STATE_FILE, data.to_string());
     }
 
     pub fn log(&self, line: impl Into<String>) {
@@ -130,11 +196,21 @@ impl AppState {
         self.voice_status
             .read()
             .map(|s| s.clone())
-            .unwrap_or(VoiceStatus::Connecting)
+            .unwrap_or(VoiceStatus::Idle)
     }
 
-    pub fn channel_id(&self) -> u64 {
-        self.target_channel_id.load(Ordering::Relaxed)
+    pub fn guild_id(&self) -> Option<u64> {
+        let v = self.target_guild_id.load(Ordering::Relaxed);
+        if v == 0 { None } else { Some(v) }
+    }
+
+    pub fn channel_id(&self) -> Option<u64> {
+        let v = self.target_channel_id.load(Ordering::Relaxed);
+        if v == 0 { None } else { Some(v) }
+    }
+
+    pub fn target(&self) -> Option<(u64, u64)> {
+        Some((self.guild_id()?, self.channel_id()?))
     }
 
     pub fn is_muted(&self) -> bool {
@@ -162,13 +238,50 @@ impl AppState {
         if v == 0 { None } else { Some(v) }
     }
 
-    pub fn channel_name(&self, id: u64) -> Option<String> {
+    pub fn channel_name(&self, guild_id: u64, channel_id: u64) -> Option<String> {
         self.voice_channels
             .read()
             .ok()?
+            .get(&guild_id)?
             .iter()
-            .find(|c| c.id == id)
+            .find(|c| c.id == channel_id)
             .map(|c| c.name.clone())
+    }
+
+    pub fn all_voice_channels(&self) -> Vec<(String, VoiceChannelEntry)> {
+        let names = self.guild_names.read().ok();
+        let Ok(map) = self.voice_channels.read() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (gid, list) in map.iter() {
+            let gname = names
+                .as_ref()
+                .and_then(|m| m.get(gid).cloned())
+                .unwrap_or_else(|| gid.to_string());
+            for ch in list {
+                out.push((gname.clone(), ch.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn find_voice_channel_guild(&self, channel_id: u64) -> Option<u64> {
+        let map = self.voice_channels.read().ok()?;
+        for (gid, list) in map.iter() {
+            if list.iter().any(|c| c.id == channel_id) {
+                return Some(*gid);
+            }
+        }
+        None
+    }
+
+    pub fn user_voice_channel(&self, guild_id: u64, user_id: u64) -> Option<u64> {
+        self.user_voice_channels
+            .read()
+            .ok()?
+            .get(&(guild_id, user_id))
+            .copied()
     }
 
     pub fn send_cmd(&self, cmd: BotCommand) {
@@ -214,6 +327,23 @@ fn parse_bool_env(name: &str, default: bool) -> bool {
     }
 }
 
+fn parse_optional_u64_env(name: &str) -> Result<Option<u64>, String> {
+    match env::var(name) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .map(Some)
+                    .map_err(|_| format!("{name} '{trimmed}' must be a valid integer ID"))
+            }
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 fn parse_port_env() -> u16 {
     for key in ["SERVER_PORT", "PORT", "WEB_PORT"] {
         if let Ok(raw) = env::var(key) {
@@ -234,23 +364,8 @@ pub fn load_config() -> Result<Config, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "DISCORD_TOKEN is missing".to_string())?;
 
-    let guild_raw = env::var("GUILD_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "GUILD_ID is missing".to_string())?;
-    let guild_id: u64 = guild_raw
-        .parse()
-        .map_err(|_| format!("GUILD_ID '{guild_raw}' must be a valid integer ID"))?;
-
-    let channel_raw = env::var("VOICE_CHANNEL_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "VOICE_CHANNEL_ID is missing".to_string())?;
-    let voice_channel_id: u64 = channel_raw
-        .parse()
-        .map_err(|_| format!("VOICE_CHANNEL_ID '{channel_raw}' must be a valid integer ID"))?;
+    let guild_id = parse_optional_u64_env("GUILD_ID")?;
+    let voice_channel_id = parse_optional_u64_env("VOICE_CHANNEL_ID")?;
 
     let web_password = env::var("WEB_PASSWORD")
         .ok()

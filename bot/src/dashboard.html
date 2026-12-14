@@ -282,12 +282,15 @@
     }
 
     function switchChannel() {
+      const sel = document.getElementById("channelSelect");
       const val = document.getElementById("channelInput").value.trim();
       if (!/^\d+$/.test(val)) {
         setToast("Voice Channel ID harus berupa angka.", "err");
         return;
       }
-      sendAction("channel", { channel_id: val });
+      const selectedOpt = sel.options[sel.selectedIndex];
+      const guildId = selectedOpt && selectedOpt.value === val ? selectedOpt.dataset.guildId : undefined;
+      sendAction("channel", guildId ? { guild_id: guildId, channel_id: val } : { channel_id: val });
     }
 
     let lastChannelSignature = "";
@@ -299,13 +302,17 @@
         const s = await res.json();
 
         document.getElementById("botName").textContent = s.bot_username || "Always-On Voice Bot";
-        document.getElementById("guildInfo").textContent = "Guild ID: " + s.guild_id + (s.endpoint ? " • " + s.endpoint : "");
+        document.getElementById("guildInfo").textContent =
+          (s.guild_id ? ("Guild ID: " + s.guild_id) : "Standby — pilih channel di bawah atau tag @Bot #nama-voice") +
+          (s.endpoint ? " • " + s.endpoint : "");
 
         const dot = document.getElementById("statusDot");
         dot.className = "dot " + s.status_kind;
         document.getElementById("statusText").textContent = s.status_label;
 
-        const chLabel = s.channel_name ? ("🔊 " + s.channel_name + " (" + s.channel_id + ")") : s.channel_id;
+        const chLabel = !s.channel_id
+          ? "Belum dipilih"
+          : (s.channel_name ? ("🔊 " + s.channel_name + " (" + s.channel_id + ")") : s.channel_id);
         document.getElementById("channelDisplay").textContent = chLabel;
         document.getElementById("audioDisplay").textContent =
           (s.self_mute ? "🔇 Muted" : "🎙️ Unmuted") + " • " + (s.self_deaf ? "🎧 Deafened" : "🔊 Undeafened");
@@ -315,25 +322,28 @@
           s.uptime + (s.ping_ms ? (" • " + s.ping_ms + " ms") : "");
 
         const btnJoin = document.getElementById("btnJoin");
-        btnJoin.textContent = s.paused ? "▶️ Join Voice" : "🔄 Reconnect";
-        btnJoin.className = s.paused ? "success" : "primary";
+        btnJoin.textContent = (s.paused || !s.has_target) ? "▶️ Join Voice" : "🔄 Reconnect";
+        btnJoin.className = (s.paused || !s.has_target) ? "success" : "primary";
+        btnJoin.disabled = !s.has_target;
 
-        document.getElementById("btnLeave").disabled = s.paused;
+        document.getElementById("btnLeave").disabled = s.paused || !s.has_target;
         document.getElementById("btnMute").textContent = s.self_mute ? "🎙️ Unmute" : "🔇 Mute";
         document.getElementById("btnDeaf").textContent = s.self_deaf ? "🔊 Undeafen" : "🎧 Deafen";
 
         document.getElementById("authBar").className = "auth-bar" + (s.auth_required ? " visible" : "");
 
         const channels = s.voice_channels || [];
-        const sig = channels.map(c => c.id + ":" + c.name).join("|") + "::" + s.channel_id;
+        const sig = channels.map(c => c.guild_id + ":" + c.id + ":" + c.name).join("|") + "::" + (s.channel_id || "");
         if (sig !== lastChannelSignature) {
           lastChannelSignature = sig;
           const sel = document.getElementById("channelSelect");
           sel.innerHTML = '<option value="">-- Pilih Voice Channel (' + channels.length + ') --</option>';
+          const multiGuild = new Set(channels.map(c => c.guild_id)).size > 1;
           for (const c of channels) {
             const opt = document.createElement("option");
             opt.value = c.id;
-            opt.textContent = (c.kind === 13 ? "🎭 " : "🔊 ") + c.name;
+            opt.dataset.guildId = c.guild_id;
+            opt.textContent = (c.kind === 13 ? "🎭 " : "🔊 ") + c.name + (multiGuild ? (" [" + c.guild_name + "]") : "");
             if (c.id === s.channel_id) opt.selected = true;
             sel.appendChild(opt);
           }

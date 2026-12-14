@@ -188,12 +188,22 @@ async fn handle_client(mut stream: TcpStream, state: Arc<AppState>) -> Result<()
                         .get("channel_id")
                         .and_then(Value::as_str)
                         .and_then(|s| s.trim().parse::<u64>().ok());
-                    match ch_opt {
-                        Some(ch_id) => {
-                            state.send_cmd(BotCommand::SetChannel(ch_id));
+                    let gid_opt = req_json
+                        .get("guild_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .or_else(|| ch_opt.and_then(|cid| state.find_voice_channel_guild(cid)))
+                        .or_else(|| state.guild_id());
+                    match (gid_opt, ch_opt) {
+                        (Some(gid), Some(ch_id)) => {
+                            state.send_cmd(BotCommand::SetTarget {
+                                guild_id: gid,
+                                channel_id: ch_id,
+                            });
                             Ok("Berpindah voice channel...")
                         }
-                        None => Err("channel_id harus berupa angka valid."),
+                        (None, Some(_)) => Err("Server (Guild) untuk channel tersebut tidak ditemukan."),
+                        _ => Err("channel_id harus berupa angka valid."),
                     }
                 }
                 _ => Err("Aksi tidak dikenal."),
@@ -232,6 +242,7 @@ async fn handle_client(mut stream: TcpStream, state: Arc<AppState>) -> Result<()
 }
 
 fn build_status_json(state: &AppState) -> Value {
+    let guild_id = state.guild_id();
     let channel_id = state.channel_id();
     let bot_username = state
         .bot_username
@@ -240,6 +251,12 @@ fn build_status_json(state: &AppState) -> Value {
         .unwrap_or_else(|_| "bot".to_string());
 
     let (status_kind, status_label, endpoint, dave_version) = match state.get_status() {
+        VoiceStatus::Idle => (
+            "paused",
+            "Standby (Belum Pilih Channel)".to_string(),
+            None,
+            None,
+        ),
         VoiceStatus::Connected {
             endpoint,
             dave_version,
@@ -257,20 +274,18 @@ fn build_status_json(state: &AppState) -> Value {
     };
 
     let channels: Vec<Value> = state
-        .voice_channels
-        .read()
-        .map(|list| {
-            list.iter()
-                .map(|c| {
-                    json!({
-                        "id": c.id.to_string(),
-                        "name": c.name,
-                        "kind": c.kind
-                    })
-                })
-                .collect()
+        .all_voice_channels()
+        .into_iter()
+        .map(|(gname, c)| {
+            json!({
+                "guild_id": c.guild_id.to_string(),
+                "guild_name": gname,
+                "id": c.id.to_string(),
+                "name": c.name,
+                "kind": c.kind
+            })
         })
-        .unwrap_or_default();
+        .collect();
 
     let logs: Vec<String> = state
         .logs
@@ -278,11 +293,17 @@ fn build_status_json(state: &AppState) -> Value {
         .map(|q| q.iter().cloned().collect())
         .unwrap_or_default();
 
+    let channel_name = match (guild_id, channel_id) {
+        (Some(g), Some(c)) => state.channel_name(g, c),
+        _ => None,
+    };
+
     json!({
         "bot_username": bot_username,
-        "guild_id": state.config.guild_id.to_string(),
-        "channel_id": channel_id.to_string(),
-        "channel_name": state.channel_name(channel_id),
+        "guild_id": guild_id.map(|v| v.to_string()),
+        "channel_id": channel_id.map(|v| v.to_string()),
+        "channel_name": channel_name,
+        "has_target": state.target().is_some(),
         "status_kind": status_kind,
         "status_label": status_label,
         "endpoint": endpoint,
