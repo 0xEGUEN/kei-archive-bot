@@ -335,7 +335,19 @@ async fn run_node_session(
                                         .pointer("/state/connected")
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false);
+                                    let was_connected = state.is_lavalink_voice_connected();
+                                    state.set_lavalink_voice_connected(connected);
                                     if connected {
+                                        if !was_connected {
+                                            let ping = val
+                                                .pointer("/state/ping")
+                                                .and_then(Value::as_i64)
+                                                .unwrap_or(-1);
+                                            state.log(format!(
+                                                "[Lavalink] Voice connected on {} (ping={}ms).",
+                                                node.name, ping
+                                            ));
+                                        }
                                         state.set_status(VoiceStatus::Connected {
                                             endpoint: format!("Lavalink: {}", node.name),
                                             dave_version: 1,
@@ -347,6 +359,11 @@ async fn run_node_session(
                                 let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                                 match ev_type {
                                     "TrackStartEvent" => {
+                                        let title = val
+                                            .pointer("/track/info/title")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("unknown");
+                                        state.log(format!("[Lavalink] Track started: {title}"));
                                         let _ = event_tx.send(LavalinkEvent::TrackStart);
                                     }
                                     "TrackEndEvent" => {
@@ -355,6 +372,7 @@ async fn run_node_session(
                                             .and_then(Value::as_str)
                                             .unwrap_or("finished")
                                             .to_string();
+                                        state.log(format!("[Lavalink] Track ended (reason={reason})."));
                                         let _ = event_tx.send(LavalinkEvent::TrackEnd { reason });
                                     }
                                     "TrackExceptionEvent" => {
@@ -363,6 +381,7 @@ async fn run_node_session(
                                             .and_then(Value::as_str)
                                             .unwrap_or("Track playback failed")
                                             .to_string();
+                                        state.log_err(format!("[Lavalink] Track exception: {message}"));
                                         let _ = event_tx.send(LavalinkEvent::TrackException { message });
                                     }
                                     "WebSocketClosedEvent" => {
@@ -375,9 +394,16 @@ async fn run_node_session(
                                             .get("byRemote")
                                             .and_then(Value::as_bool)
                                             .unwrap_or(false);
+                                        state.set_lavalink_voice_connected(false);
                                         state.log_err(format!(
                                             "[Lavalink] Discord voice socket closed (code {code}, remote={by_remote}): {reason}"
                                         ));
+                                        if code == 4017 {
+                                            return Err(
+                                                "Node does not support Discord DAVE E2EE (code 4017), switching node..."
+                                                    .to_string(),
+                                            );
+                                        }
                                         if by_remote && !state.is_paused() && state.target().is_some() {
                                             state.send_cmd(BotCommand::JoinOrReconnect);
                                         }
@@ -661,7 +687,13 @@ pub async fn update_player_voice(
             }
         }),
     )
-    .await
+    .await?;
+
+    state.log(format!(
+        "[Lavalink] Sent voice credentials to {} (guild={}, ch={}, ep={}).",
+        session.name, guild_id, channel_id, clean_endpoint
+    ));
+    Ok(())
 }
 
 pub async fn play_track(

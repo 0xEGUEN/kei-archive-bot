@@ -124,6 +124,7 @@ pub struct AppState {
     pub music_panel_channel_id: AtomicU64,
     pub music_panel_message_id: AtomicU64,
     pub lavalink: RwLock<Option<LavalinkSession>>,
+    pub lavalink_voice_connected: AtomicBool,
     pub presence: RwLock<PresenceConfig>,
     pub logs: RwLock<VecDeque<String>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCommand>,
@@ -190,6 +191,7 @@ impl AppState {
             music_panel_channel_id: AtomicU64::new(0),
             music_panel_message_id: AtomicU64::new(0),
             lavalink: RwLock::new(None),
+            lavalink_voice_connected: AtomicBool::new(false),
             presence: RwLock::new(presence),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             cmd_tx,
@@ -405,9 +407,21 @@ impl AppState {
     }
 
     pub fn set_lavalink(&self, session: Option<LavalinkSession>) {
+        if session.is_none() {
+            self.lavalink_voice_connected.store(false, Ordering::Relaxed);
+        }
         if let Ok(mut guard) = self.lavalink.write() {
             *guard = session;
         }
+    }
+
+    pub fn is_lavalink_voice_connected(&self) -> bool {
+        self.lavalink_voice_connected.load(Ordering::Relaxed)
+    }
+
+    pub fn set_lavalink_voice_connected(&self, connected: bool) {
+        self.lavalink_voice_connected
+            .store(connected, Ordering::Relaxed);
     }
 
     pub fn volume_percent(&self) -> u16 {

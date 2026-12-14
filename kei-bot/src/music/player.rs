@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     discord::ui_embeds::sync_music_panel,
     music::{lavalink, ResolvedInput},
-    state::{AppState, BotCommand, LavalinkEvent, MusicCommand, Track, VoiceStatus},
+    state::{AppState, BotCommand, LavalinkEvent, MusicCommand, Track},
 };
 
 fn shuffle_queue(queue: &mut VecDeque<Track>) {
@@ -238,11 +238,19 @@ pub fn spawn_music_player(
                 }
             }
 
-            // Wait briefly for target guild_id, Lavalink session, and voice connection so intro isn't clipped
+            // Ensure Lavalink actually owns the Discord voice session before playing audio
             let mut guild_id_opt = state.guild_id();
-            for _ in 0..12 {
-                let voice_ready = matches!(state.get_status(), VoiceStatus::Connected { .. });
-                if guild_id_opt.is_some() && state.active_lavalink().is_some() && voice_ready {
+            if guild_id_opt.is_some()
+                && state.active_lavalink().is_some()
+                && !state.is_lavalink_voice_connected()
+            {
+                state.send_cmd(BotCommand::LavalinkReady);
+            }
+            for _ in 0..16 {
+                if guild_id_opt.is_some()
+                    && state.active_lavalink().is_some()
+                    && state.is_lavalink_voice_connected()
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;

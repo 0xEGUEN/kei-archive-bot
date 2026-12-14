@@ -231,6 +231,7 @@ pub async fn run_gateway_session(
     let mut next_voice_gen: u64 = 1;
     let (voice_ended_tx, mut voice_ended_rx) = mpsc::unbounded_channel::<(u64, Result<(), String>)>();
     let mut rejoin_at: Option<Instant> = None;
+    let mut ignore_null_voice_until: Option<Instant> = None;
     let mut voice_fail_attempts: u32 = 0;
 
     loop {
@@ -276,6 +277,8 @@ pub async fn run_gateway_session(
                         pending.token = None;
                         pending.endpoint = None;
                         state.log(format!("[UI] Reconnecting to voice channel {ch} in guild {gid}..."));
+                        state.set_lavalink_voice_connected(false);
+                        ignore_null_voice_until = Some(Instant::now() + Duration::from_secs(3));
                         let _ = send_voice_state(&mut ws, gid, None, state.is_muted(), state.is_deafened()).await;
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         send_voice_state(&mut ws, gid, Some(ch), state.is_muted(), state.is_deafened()).await?;
@@ -291,6 +294,7 @@ pub async fn run_gateway_session(
                         pending.token = None;
                         pending.endpoint = None;
                         state.log("[UI] Leaving voice channel (paused).");
+                        state.set_lavalink_voice_connected(false);
                         if let Some(gid) = state.guild_id() {
                             lavalink::destroy_player(&http, &state, gid).await;
                             send_voice_state(&mut ws, gid, None, state.is_muted(), state.is_deafened()).await?;
@@ -376,6 +380,8 @@ pub async fn run_gateway_session(
                                 state.log(format!(
                                     "[Lavalink] Handing over voice channel {ch} in guild {gid} to Lavalink..."
                                 ));
+                                state.set_lavalink_voice_connected(false);
+                                ignore_null_voice_until = Some(Instant::now() + Duration::from_secs(3));
                                 let _ = send_voice_state(&mut ws, gid, None, state.is_muted(), state.is_deafened()).await;
                                 tokio::time::sleep(Duration::from_millis(250)).await;
                                 send_voice_state(&mut ws, gid, Some(ch), state.is_muted(), state.is_deafened()).await?;
@@ -545,6 +551,7 @@ pub async fn run_gateway_session(
                                         }
 
                                         if ch_opt == Some(target_ch) {
+                                            ignore_null_voice_until = None;
                                             if let Some(sid) = d.get("session_id").and_then(Value::as_str) {
                                                 let changed = pending.session_id.as_deref() != Some(sid);
                                                 pending.session_id = Some(sid.to_string());
@@ -586,6 +593,14 @@ pub async fn run_gateway_session(
                                                 }
                                             }
                                         } else {
+                                            if ch_opt.is_none()
+                                                && ignore_null_voice_until
+                                                    .map(|until| Instant::now() < until)
+                                                    .unwrap_or(false)
+                                            {
+                                                continue;
+                                            }
+                                            state.set_lavalink_voice_connected(false);
                                             let reason = if ch_opt.is_none() {
                                                 "Bot was disconnected from voice"
                                             } else {
