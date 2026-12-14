@@ -9,6 +9,231 @@ use crate::{
     state::{format_duration, format_track_duration, AppState, VoiceStatus},
 };
 
+pub const MENU_HUB_TOTAL_PAGES: usize = 4;
+
+pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
+    let page = raw_page.min(MENU_HUB_TOTAL_PAGES - 1);
+    let bot_name = state
+        .bot_username
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "Bot".to_string());
+    let bot_icon = state.bot_avatar_url.read().ok().and_then(|g| g.clone());
+    let ping_text = state
+        .ping_ms()
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| "...".to_string());
+    let uptime = format_duration(state.uptime_secs());
+    let voice_ch = state
+        .channel_id()
+        .map(|id| format!("<#{id}>"))
+        .unwrap_or_else(|| "*Belum dipilih*".to_string());
+    let node_name = state
+        .active_lavalink()
+        .map(|s| format!("`{}`", s.name))
+        .unwrap_or_else(|| "*Menghubungkan...*".to_string());
+    let status_short = match state.get_status() {
+        VoiceStatus::Idle => "⚪ Standby".to_string(),
+        VoiceStatus::Connected { dave_version, .. } => {
+            format!("🟢 Connected (DAVE v{dave_version})")
+        }
+        VoiceStatus::Connecting => "🟡 Connecting...".to_string(),
+        VoiceStatus::Paused => "⏸️ Paused".to_string(),
+        VoiceStatus::Disconnected { .. } => "🔴 Reconnecting...".to_string(),
+    };
+
+    let mut author_obj = json!({ "name": format!("{bot_name} • Daftar Semua Menu") });
+    if let Some(icon) = bot_icon {
+        author_obj["icon_url"] = json!(icon);
+    }
+
+    let (title, color, description, fields) = match page {
+        0 => (
+            "🏠 Halaman 1/4 — Ringkasan & Navigasi",
+            0x5865F2u32,
+            format!(
+                "Selamat datang di menu interaktif **{bot_name}**!\nGunakan tombol **◀️ Prev / Next ▶️** di bawah untuk melihat semua halaman menu, atau langsung klik shortcut panel di baris ke-2."
+            ),
+            json!([
+                { "name": "Status Voice", "value": status_short, "inline": true },
+                { "name": "Channel Aktif", "value": voice_ch, "inline": true },
+                { "name": "Ping & Uptime", "value": format!("`{ping_text}` • `{uptime}`"), "inline": true },
+                { "name": "Node Lavalink", "value": format!("{node_name} • Vol `{}%`", state.volume_percent()), "inline": false },
+                {
+                    "name": "📑 Daftar Isi Halaman",
+                    "value": "• **Hal 1:** 🏠 Ringkasan & Status Bot\n• **Hal 2:** 🎧 Menu Voice (Always-On 24/7)\n• **Hal 3:** 🎵 Menu Music Player (YouTube / Spotify / SoundCloud)\n• **Hal 4:** 🌐 Menu Lavalink Node, Admin & Web Panel",
+                    "inline": false
+                }
+            ]),
+        ),
+        1 => (
+            "🎧 Halaman 2/4 — Menu Voice (Always-On 24/7)",
+            0x2ECC71u32,
+            "Kontrol bot agar tetap standby 24/7 di voice channel pilihanmu (auto-reconnect & DAVE E2EE).".to_string(),
+            json!([
+                {
+                    "name": "Slash Commands",
+                    "value": "• `/voice` — Buka Voice Control Panel (tombol Join, Leave, Mute, Deafen & dropdown pindah channel)",
+                    "inline": false
+                },
+                {
+                    "name": "Shortcut Tag Bot",
+                    "value": format!(
+                        "• `@{bot_name} #nama-voice` — Langsung pindah & stay di voice channel tersebut\n• `@{bot_name} join` — Ikut masuk ke voice channel tempat kamu berada\n• `@{bot_name} voice` — Buka Voice Panel cepat\n• `@{bot_name} ping` — Cek latensi & status bot"
+                    ),
+                    "inline": false
+                },
+                {
+                    "name": "Tips",
+                    "value": "Channel terakhir otomatis tersimpan di `.bin/state.json`, jadi setelah restart bot otomatis balik ke channel yang sama.",
+                    "inline": false
+                }
+            ]),
+        ),
+        2 => (
+            "🎵 Halaman 3/4 — Menu Music Player (Lavalink)",
+            0x9B59B6u32,
+            "Putar musik dari **YouTube, YouTube Music, Spotify (track/album/playlist), SoundCloud, Deezer**, atau pencarian judul langsung.".to_string(),
+            json!([
+                {
+                    "name": "Slash Commands",
+                    "value": "• `/play <judul / link>` — Putar lagu atau tambahkan ke antrean\n• `/skip` — Lewati lagu yang sedang diputar\n• `/stop` — Hentikan musik & kosongkan antrean (tetap stay di voice)\n• `/queue` — Lihat lagu yang sedang diputar & daftar antrean",
+                    "inline": false
+                },
+                {
+                    "name": "Shortcut Tag Bot",
+                    "value": format!(
+                        "• `@{bot_name} play <judul / link>` (atau `p <judul>`)\n• `@{bot_name} skip` • `back` • `pause` • `stop` • `queue` • `np`"
+                    ),
+                    "inline": false
+                },
+                {
+                    "name": "Tombol Interaktif MUSIC PANEL",
+                    "value": "Baris 1: `🔉 Down` `⏮️ Back` `⏸️ Pause` `⏭️ Skip` `🔊 Up`\nBaris 2: `🔀 Shuffle` `🔁 Loop` `⏹️ Stop` `♾️ AutoPlay` `📜 Playlist`",
+                    "inline": false
+                }
+            ]),
+        ),
+        _ => (
+            "🌐 Halaman 4/4 — Lavalink Node, Admin & Web Panel",
+            0xE67E22u32,
+            "Atur server audio Lavalink, custom status bot, sinkronisasi slash command, dan kontrol via Web Dashboard.".to_string(),
+            json!([
+                {
+                    "name": "Server Audio Lavalink",
+                    "value": format!(
+                        "• `/node` atau `@{bot_name} node` — Buka panel Node Lavalink\n• Klik **`➕ Tambah Node`** untuk input server Lavalink sendiri (Host, Port, Password, SSL — otomatis dites & disimpan!)\n• Klik **`🔄 Pindah Node`** atau pilih lewat dropdown kalau audio terasa lag"
+                    ),
+                    "inline": false
+                },
+                {
+                    "name": "Khusus Admin / Owner",
+                    "value": format!(
+                        "• `/status <text> [type] [online]` — Ubah status bot (*Listening to / Playing / Watching / Competing*)\n• `@{bot_name} resetcmd` — Reset & sinkronisasi ulang semua slash command di server"
+                    ),
+                    "inline": false
+                },
+                {
+                    "name": "Web Dashboard",
+                    "value": "Buka alamat IP:PORT server Pterodactyl di browser untuk kontrol Voice, Music, Invite Bot, Admin Presence, & Live Console Log.",
+                    "inline": false
+                }
+            ]),
+        ),
+    };
+
+    let prev_page = page.saturating_sub(1);
+    let next_page = (page + 1).min(MENU_HUB_TOTAL_PAGES - 1);
+    let is_first = page == 0;
+    let is_last = page + 1 >= MENU_HUB_TOTAL_PAGES;
+
+    json!({
+        "embeds": [
+            {
+                "author": author_obj,
+                "title": title,
+                "color": color,
+                "description": description,
+                "fields": fields,
+                "footer": {
+                    "text": format!("Halaman {} dari {} • Ketik /help atau tag @{} kapan saja", page + 1, MENU_HUB_TOTAL_PAGES, bot_name)
+                }
+            }
+        ],
+        "components": [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "⏮️",
+                        "custom_id": "menu:page:0",
+                        "disabled": is_first
+                    },
+                    {
+                        "type": 2,
+                        "style": 1,
+                        "label": "◀️ Prev",
+                        "custom_id": format!("menu:page:{prev_page}"),
+                        "disabled": is_first
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": format!("📄 {}/{}", page + 1, MENU_HUB_TOTAL_PAGES),
+                        "custom_id": "menu:noop",
+                        "disabled": true
+                    },
+                    {
+                        "type": 2,
+                        "style": 1,
+                        "label": "Next ▶️",
+                        "custom_id": format!("menu:page:{next_page}"),
+                        "disabled": is_last
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "⏭️",
+                        "custom_id": format!("menu:page:{}", MENU_HUB_TOTAL_PAGES - 1),
+                        "disabled": is_last
+                    }
+                ]
+            },
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🎛️ Voice Panel",
+                        "custom_id": "voice:refresh"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🎵 Music Panel",
+                        "custom_id": "mp:refresh"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🌐 Node Panel",
+                        "custom_id": "node:refresh"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "📜 Queue",
+                        "custom_id": "mp:queue"
+                    }
+                ]
+            }
+        ]
+    })
+}
+
 pub fn build_add_node_modal() -> Value {
     json!({
         "type": 9,
@@ -148,6 +373,12 @@ pub fn build_node_panel(state: &AppState) -> Value {
                 "style": 2,
                 "label": "🔃 Refresh",
                 "custom_id": "node:refresh"
+            },
+            {
+                "type": 2,
+                "style": 2,
+                "label": "📖 Menu",
+                "custom_id": "menu:page:0"
             }
         ]
     })];

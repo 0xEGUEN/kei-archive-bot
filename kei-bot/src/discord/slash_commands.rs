@@ -80,7 +80,12 @@ pub fn guild_commands_schema() -> Value {
         },
         {
             "name": "node",
-            "description": "Cek status server audio Lavalink & pindah node jika suara putus-putus",
+            "description": "Cek status server audio Lavalink & pindah/tambah node",
+            "type": 1
+        },
+        {
+            "name": "help",
+            "description": "Buka daftar semua menu & perintah bot (per halaman)",
             "type": 1
         }
     ])

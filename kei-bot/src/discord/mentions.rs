@@ -10,7 +10,10 @@ use crate::{
             verify_voice_channel,
         },
         slash_commands::reset_and_resync_commands,
-        ui_embeds::{build_music_panel, build_queue_embed, build_voice_panel},
+        ui_embeds::{
+            build_menu_hub, build_music_panel, build_node_panel, build_queue_embed,
+            build_voice_panel,
+        },
     },
     music,
     state::{format_duration, format_track_duration, AppState, BotCommand, MusicCommand, VoiceStatus},
@@ -376,13 +379,19 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         return;
     }
 
-    // 6. `@Bot menu` or default Ping/Status card
-    let payload = if matches!(
-        cleaned_lower.as_str(),
-        "menu" | "panel" | "voice" | "ui" | "control"
-    ) {
+    // 6. `@Bot help/menu/voice/node` or default Ping/Status card with quick menu buttons
+    let payload = if matches!(cleaned_lower.as_str(), "help" | "list" | "menus" | "commands" | "menu") {
+        build_menu_hub(&state, 0)
+    } else if matches!(cleaned_lower.as_str(), "panel" | "voice" | "ui" | "control") {
         build_voice_panel(&state)
+    } else if matches!(cleaned_lower.as_str(), "node" | "nodes" | "lavalink") {
+        build_node_panel(&state)
     } else {
+        let bot_name = state
+            .bot_username
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "Bot".to_string());
         let ping_text = state
             .ping_ms()
             .map(|ms| format!("{ms} ms"))
@@ -392,6 +401,10 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
             .channel_id()
             .map(|id| format!("<#{id}>"))
             .unwrap_or_else(|| "*Belum dipilih*".to_string());
+        let node_str = state
+            .active_lavalink()
+            .map(|s| format!("`{}`", s.name))
+            .unwrap_or_else(|| "*Connecting...*".to_string());
         let status_short = match state.get_status() {
             VoiceStatus::Idle => "⚪ Standby".to_string(),
             VoiceStatus::Connected { dave_version, .. } => {
@@ -414,7 +427,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
                     "title": title,
                     "color": 0x5865F2u32,
                     "description": format!(
-                        "**Status:** {status_short}\n**Channel:** {voice_ch}\n**Uptime:** `{uptime}`\n\n• **`/voice`** atau **`<@{bot_id}> menu`** — buka panel kontrol\n• **`/play <judul/link>`** atau **`<@{bot_id}> play <judul>`** — putar YouTube / YT Music / Spotify\n• **`<@{bot_id}> #nama-voice`** / **`<@{bot_id}> join`** — pindah voice channel"
+                        "**Status:** {status_short}\n**Channel:** {voice_ch}\n**Node:** {node_str} • **Uptime:** `{uptime}`\n\n• **`/help`** atau **`@{bot_name} menu`** — buka daftar semua menu (per halaman)\n• **`/play <judul/link>`** atau **`@{bot_name} play <judul>`** — putar YouTube / YT Music / Spotify / SoundCloud\n• **`@{bot_name} #nama-voice`** / **`@{bot_name} join`** — pindah voice channel"
                     )
                 }
             ],
@@ -425,8 +438,26 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
                         {
                             "type": 2,
                             "style": 1,
-                            "label": "🎛️ Buka Menu Kontrol",
+                            "label": "📖 Semua Menu",
+                            "custom_id": "menu:page:0"
+                        },
+                        {
+                            "type": 2,
+                            "style": 2,
+                            "label": "🎛️ Voice",
                             "custom_id": "voice:refresh"
+                        },
+                        {
+                            "type": 2,
+                            "style": 2,
+                            "label": "🎵 Music",
+                            "custom_id": "mp:refresh"
+                        },
+                        {
+                            "type": 2,
+                            "style": 2,
+                            "label": "🌐 Node",
+                            "custom_id": "node:refresh"
                         }
                     ]
                 }

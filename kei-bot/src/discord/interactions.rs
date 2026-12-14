@@ -11,8 +11,8 @@ use crate::{
             user_can_control_interaction, user_is_owner_or_admin,
         },
         ui_embeds::{
-            build_add_node_modal, build_music_panel, build_node_panel, build_queue_embed,
-            build_voice_panel,
+            build_add_node_modal, build_menu_hub, build_music_panel, build_node_panel,
+            build_queue_embed, build_voice_panel,
         },
     },
     music,
@@ -292,6 +292,10 @@ async fn handle_slash_command(
             let payload = json!({ "type": 4, "data": build_node_panel(state) });
             let _ = send_interaction_callback(http, id, token, payload).await;
         }
+        "help" => {
+            let payload = json!({ "type": 4, "data": build_menu_hub(state, 0) });
+            let _ = send_interaction_callback(http, id, token, payload).await;
+        }
         _ => {}
     }
 }
@@ -309,9 +313,11 @@ async fn handle_component(
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    let is_music_btn =
-        custom_id.starts_with("music:") || custom_id.starts_with("mp:") || custom_id.starts_with("node:");
-    if !is_music_btn
+    let is_public_btn = custom_id.starts_with("music:")
+        || custom_id.starts_with("mp:")
+        || custom_id.starts_with("node:")
+        || custom_id.starts_with("menu:");
+    if !is_public_btn
         && custom_id != "voice:refresh"
         && !user_can_control_interaction(state, interaction)
     {
@@ -323,6 +329,15 @@ async fn handle_component(
             }
         });
         let _ = send_interaction_callback(http, id, token, denied).await;
+        return;
+    }
+
+    if let Some(page_str) = custom_id.strip_prefix("menu:page:") {
+        let page = page_str.parse::<usize>().unwrap_or(0);
+        let payload = json!({ "type": 7, "data": build_menu_hub(state, page) });
+        if let Err(err) = send_interaction_callback(http, id, token, payload).await {
+            state.log_err(format!("[Discord UI] {err}"));
+        }
         return;
     }
 
