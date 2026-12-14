@@ -505,6 +505,11 @@ async fn run_gateway_session(
                                                 if let Ok(mut g) = state.application_id.write() {
                                                     *g = Some(app_id);
                                                 }
+                                                let http_c = http.clone();
+                                                let st_c = Arc::clone(&state);
+                                                tokio::spawn(async move {
+                                                    let _ = discord_ui::clear_global_commands(&http_c, &st_c, app_id).await;
+                                                });
                                             }
                                         }
 

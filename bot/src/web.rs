@@ -9,7 +9,7 @@ use tokio::{
 };
 
 use crate::{
-    music,
+    discord_ui, music,
     state::{
         format_duration, format_track_duration, parse_activity_type, AppState, BotCommand,
         MusicCommand, PresenceConfig, VoiceStatus,
@@ -320,6 +320,19 @@ async fn handle_client(
                         activity_text,
                     }));
                     Ok("Status bot berhasil diperbarui!")
+                }
+                "reset_commands" => {
+                    let st_c = Arc::clone(&state);
+                    let http_c = http.clone();
+                    tokio::spawn(async move {
+                        match discord_ui::reset_and_resync_commands(&http_c, &st_c, None).await {
+                            Ok(n) => st_c.log(format!(
+                                "[Admin] Slash commands reset & re-synced across {n} guild(s)."
+                            )),
+                            Err(err) => st_c.log_err(format!("[Admin] Reset commands error: {err}")),
+                        }
+                    });
+                    Ok("Mereset global command & menyinkronkan ulang slash command di semua server...")
                 }
                 _ => Err("Aksi tidak dikenal."),
             };

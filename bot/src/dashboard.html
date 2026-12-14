@@ -335,6 +335,10 @@
         <input type="text" id="presenceText" placeholder="Teks status (misal: /voice | /play atau m!help)" oninput="updatePresencePreview()" />
         <button class="primary" onclick="savePresence()">💾 Simpan Status</button>
       </div>
+      <div style="margin-top:12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding-top:12px;border-top:1px solid var(--border);">
+        <span style="font-size:0.84rem;color:var(--muted);">Bersihkan command global lama & sinkron ulang semua slash command agar tidak dobel/bentrok setelah update.</span>
+        <button onclick="sendAction('reset_commands')">🔄 Reset & Sync Slash Commands</button>
+      </div>
     </div>
 
     <div class="card">

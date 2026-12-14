@@ -24,14 +24,8 @@ pub fn build_http_client() -> Client {
         .expect("Failed to create HTTP client")
 }
 
-pub async fn register_guild_commands(
-    http: &Client,
-    state: &Arc<AppState>,
-    app_id: u64,
-    guild_id: u64,
-) {
-    let url = format!("{DISCORD_API}/applications/{app_id}/guilds/{guild_id}/commands");
-    let body = json!([
+pub fn guild_commands_schema() -> Value {
+    json!([
         {
             "name": "voice",
             "description": "Buka menu kontrol Always-On Voice & Music Bot",
@@ -103,7 +97,37 @@ pub async fn register_guild_commands(
                 }
             ]
         }
-    ]);
+    ])
+}
+
+pub async fn clear_global_commands(http: &Client, state: &Arc<AppState>, app_id: u64) -> Result<(), String> {
+    let url = format!("{DISCORD_API}/applications/{app_id}/commands");
+    let resp = http
+        .put(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .json(&json!([]))
+        .send()
+        .await
+        .map_err(|e| format!("Failed clearing global commands: {e}"))?;
+
+    if resp.status().is_success() {
+        state.log("[Discord UI] Cleared stale global slash commands.");
+        Ok(())
+    } else {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        Err(format!("Clear global commands failed ({status}): {text}"))
+    }
+}
+
+pub async fn register_guild_commands(
+    http: &Client,
+    state: &Arc<AppState>,
+    app_id: u64,
+    guild_id: u64,
+) {
+    let url = format!("{DISCORD_API}/applications/{app_id}/guilds/{guild_id}/commands");
+    let body = guild_commands_schema();
 
     match http
         .put(&url)
@@ -114,7 +138,7 @@ pub async fn register_guild_commands(
     {
         Ok(resp) if resp.status().is_success() => {
             state.log(format!(
-                "[Discord UI] Slash commands (/voice, /play, /skip, /stop, /queue) registered on guild {guild_id}."
+                "[Discord UI] Slash commands (/voice, /play, /skip, /stop, /queue, /status) synced on guild {guild_id}."
             ));
         }
         Ok(resp) => {
@@ -128,6 +152,75 @@ pub async fn register_guild_commands(
             state.log_err(format!("[Discord UI] Error registering commands: {err}"));
         }
     }
+}
+
+pub async fn reset_and_resync_commands(
+    http: &Client,
+    state: &Arc<AppState>,
+    only_guild: Option<u64>,
+) -> Result<usize, String> {
+    let app_id = state
+        .application_id
+        .read()
+        .ok()
+        .and_then(|g| *g)
+        .ok_or_else(|| "Application ID belum tersedia (bot belum login).".to_string())?;
+
+    if let Err(err) = clear_global_commands(http, state, app_id).await {
+        state.log_err(format!("[Discord UI] {err}"));
+    }
+
+    let guild_ids: Vec<u64> = match only_guild {
+        Some(gid) => vec![gid],
+        None => state
+            .guild_names
+            .read()
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default(),
+    };
+
+    let body = guild_commands_schema();
+    let mut synced = 0usize;
+
+    for gid in guild_ids {
+        let url = format!("{DISCORD_API}/applications/{app_id}/guilds/{gid}/commands");
+        // Clear first to force clean slate, then re-register latest schema
+        let _ = http
+            .put(&url)
+            .header("Authorization", format!("Bot {}", state.config.token))
+            .json(&json!([]))
+            .send()
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        match http
+            .put(&url)
+            .header("Authorization", format!("Bot {}", state.config.token))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                synced += 1;
+                state.log(format!(
+                    "[Discord UI] Reset & re-synced all slash commands on guild {gid}."
+                ));
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                state.log_err(format!(
+                    "[Discord UI] Reset failed on guild {gid} ({status}): {text}"
+                ));
+            }
+            Err(err) => {
+                state.log_err(format!("[Discord UI] Reset error on guild {gid}: {err}"));
+            }
+        }
+    }
+
+    Ok(synced)
 }
 
 pub async fn refresh_guild_voice_channels(http: &Client, state: &Arc<AppState>, guild_id: u64) {
@@ -1122,6 +1215,56 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
             build_queue_embed(&state),
         )
         .await;
+        return;
+    }
+
+    // Owner/Admin shortcut: `@Bot resetcmd` or `@Bot sync` -> clear global & reset+resync guild slash commands
+    if matches!(
+        cleaned_lower.as_str(),
+        "resetcmd" | "reset" | "sync" | "synccmd" | "resync"
+    ) {
+        let is_owner = state
+            .config
+            .owner_id
+            .map(|oid| author_id == Some(oid))
+            .unwrap_or_else(|| user_can_control_message(&state, guild_id, &msg));
+
+        if !is_owner {
+            send_channel_reply(
+                &http,
+                &state,
+                channel_id,
+                message_id,
+                json!({ "content": "🔒 Hanya Owner (`OWNER_ID`) / Admin yang boleh me-reset slash command." }),
+            )
+            .await;
+            return;
+        }
+
+        match reset_and_resync_commands(&http, &state, Some(guild_id)).await {
+            Ok(count) => {
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({
+                        "content": format!("✅ Slash command berhasil di-reset & disinkronkan ulang ({count} server). Global command lama juga sudah dibersihkan agar tidak bentrok/ganda.")
+                    }),
+                )
+                .await;
+            }
+            Err(err) => {
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({ "content": format!("❌ Gagal reset slash command: {err}") }),
+                )
+                .await;
+            }
+        }
         return;
     }
 
