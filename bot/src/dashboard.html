@@ -197,6 +197,40 @@
       white-space: pre-wrap;
       word-break: break-word;
     }
+    .now-playing {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .now-playing a { color: #79c0ff; text-decoration: none; font-weight: 600; }
+    .now-playing a:hover { text-decoration: underline; }
+    .queue-list {
+      margin-top: 12px;
+      display: grid;
+      gap: 6px;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    .queue-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.85rem;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .queue-item a { color: var(--text); text-decoration: none; }
+    .queue-item a:hover { text-decoration: underline; }
+    .queue-meta { color: var(--muted); white-space: nowrap; font-size: 0.8rem; }
   </style>
 </head>
 <body>
@@ -259,6 +293,48 @@
         <button class="primary" onclick="switchChannel()">Pindah Channel</button>
       </div>
       <div class="toast" id="toast"></div>
+    </div>
+
+    <div class="card">
+      <h2>🎵 Music Player (YouTube / Opus)</h2>
+      <div class="now-playing">
+        <div id="nowPlayingText" style="font-size:0.92rem;color:var(--muted);">Tidak ada musik diputar.</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btnMusicPause" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_pause')" disabled>⏸️ Pause</button>
+          <button id="btnMusicSkip" class="primary" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_skip')" disabled>⏭️ Skip</button>
+          <button id="btnMusicStop" class="danger" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_stop')" disabled>⏹️ Stop</button>
+        </div>
+      </div>
+      <div class="channel-row" style="margin-top:0;">
+        <input type="text" id="musicInput" placeholder="Cari judul lagu atau paste link YouTube..." onkeydown="if(event.key==='Enter') playMusic()" />
+        <button class="success" onclick="playMusic()">▶️ Play / Antre</button>
+      </div>
+      <div class="queue-list" id="queueList"></div>
+    </div>
+
+    <div class="card">
+      <h2>🛡️ Admin Panel — Custom Status Bot</h2>
+      <div style="background:#090c10;border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px;">
+        <div id="presencePreviewLabel" style="font-size:0.78rem;color:var(--muted);">Listening to</div>
+        <div id="presencePreviewText" style="font-size:0.98rem;font-weight:700;margin-top:2px;">/voice | /play</div>
+      </div>
+      <div class="channel-row" style="margin-top:0;">
+        <select id="presenceOnline" style="flex:0 1 160px;" onchange="updatePresencePreview()">
+          <option value="online">🟢 Online</option>
+          <option value="idle">🟡 Idle</option>
+          <option value="dnd">🔴 Do Not Disturb</option>
+          <option value="invisible">⚫ Invisible</option>
+        </select>
+        <select id="presenceType" style="flex:0 1 170px;" onchange="updatePresencePreview()">
+          <option value="2">Listening to</option>
+          <option value="0">Playing</option>
+          <option value="3">Watching</option>
+          <option value="5">Competing in</option>
+          <option value="4">Custom</option>
+        </select>
+        <input type="text" id="presenceText" placeholder="Teks status (misal: /voice | /play atau m!help)" oninput="updatePresencePreview()" />
+        <button class="primary" onclick="savePresence()">💾 Simpan Status</button>
+      </div>
     </div>
 
     <div class="card">
@@ -325,6 +401,34 @@
       const selectedOpt = sel.options[sel.selectedIndex];
       const guildId = selectedOpt && selectedOpt.value === val ? selectedOpt.dataset.guildId : undefined;
       sendAction("channel", guildId ? { guild_id: guildId, channel_id: val } : { channel_id: val });
+    }
+
+    function playMusic() {
+      const input = document.getElementById("musicInput");
+      const query = input.value.trim();
+      if (!query) {
+        setToast("Masukkan judul lagu atau link YouTube.", "err");
+        return;
+      }
+      input.value = "";
+      sendAction("play", { query });
+    }
+
+    const ACTIVITY_LABELS = { "0": "Playing", "2": "Listening to", "3": "Watching", "4": "Custom Status", "5": "Competing in" };
+    let presenceInitialized = false;
+
+    function updatePresencePreview() {
+      const t = document.getElementById("presenceType").value;
+      const txt = document.getElementById("presenceText").value.trim();
+      document.getElementById("presencePreviewLabel").textContent = ACTIVITY_LABELS[t] || "Listening to";
+      document.getElementById("presencePreviewText").textContent = txt || "(kosong)";
+    }
+
+    function savePresence() {
+      const online_status = document.getElementById("presenceOnline").value;
+      const activity_type = parseInt(document.getElementById("presenceType").value, 10);
+      const activity_text = document.getElementById("presenceText").value.trim();
+      sendAction("presence", { online_status, activity_type, activity_text });
     }
 
     let lastChannelSignature = "";
@@ -412,6 +516,59 @@
         const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 40;
         logBox.textContent = (s.logs || []).join("\n") || "Belum ada log.";
         if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+
+        const np = s.now_playing;
+        const q = s.music_queue || [];
+        const npEl = document.getElementById("nowPlayingText");
+        if (np) {
+          npEl.innerHTML = "";
+          const prefix = document.createTextNode((s.music_paused ? "⏸️ " : "🎶 ") + "Now Playing: ");
+          const link = document.createElement("a");
+          link.href = np.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = np.title;
+          const suffix = document.createTextNode(" (" + np.duration + ") • req: " + np.requested_by);
+          npEl.appendChild(prefix);
+          npEl.appendChild(link);
+          npEl.appendChild(suffix);
+          npEl.style.color = "var(--text)";
+        } else {
+          npEl.textContent = "Tidak ada musik diputar.";
+          npEl.style.color = "var(--muted)";
+        }
+
+        const btnMP = document.getElementById("btnMusicPause");
+        btnMP.disabled = !np;
+        btnMP.textContent = s.music_paused ? "▶️ Resume" : "⏸️ Pause";
+        document.getElementById("btnMusicSkip").disabled = !np;
+        document.getElementById("btnMusicStop").disabled = !np && q.length === 0;
+
+        if (s.presence && !presenceInitialized) {
+          presenceInitialized = true;
+          document.getElementById("presenceOnline").value = s.presence.online_status || "online";
+          document.getElementById("presenceType").value = String(s.presence.activity_type ?? 2);
+          document.getElementById("presenceText").value = s.presence.activity_text || "";
+          updatePresencePreview();
+        }
+
+        const qEl = document.getElementById("queueList");
+        qEl.innerHTML = "";
+        q.forEach((t, idx) => {
+          const row = document.createElement("div");
+          row.className = "queue-item";
+          const link = document.createElement("a");
+          link.href = t.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = (idx + 1) + ". " + t.title;
+          const meta = document.createElement("span");
+          meta.className = "queue-meta";
+          meta.textContent = t.duration + " • " + t.requested_by;
+          row.appendChild(link);
+          row.appendChild(meta);
+          qEl.appendChild(row);
+        });
       } catch (_) {}
     }
 

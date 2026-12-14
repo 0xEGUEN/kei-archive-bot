@@ -26,6 +26,16 @@ pub struct Config {
     pub web_port: u16,
     pub web_password: Option<String>,
     pub public_controls: bool,
+    pub ytdlp_cookies: Option<String>,
+    pub owner_id: Option<u64>,
+    pub default_presence: PresenceConfig,
+}
+
+#[derive(Clone, Debug)]
+pub struct PresenceConfig {
+    pub online_status: String,
+    pub activity_type: u8,
+    pub activity_text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -34,7 +44,34 @@ pub enum BotCommand {
     Leave,
     SetTarget { guild_id: u64, channel_id: u64 },
     ToggleMute,
+    SetMute(bool),
     ToggleDeaf,
+    UpdatePresence(PresenceConfig),
+}
+
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub title: String,
+    pub webpage_url: String,
+    pub stream_url: String,
+    pub ext: String,
+    pub duration_secs: Option<u64>,
+    pub requested_by: String,
+    pub user_agent: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum MusicCommand {
+    Enqueue(Track),
+    Skip,
+    Stop,
+    TogglePause,
+}
+
+#[derive(Debug)]
+pub struct OpusFrame {
+    pub data: Vec<u8>,
+    pub samples: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +102,9 @@ struct SavedState {
     channel_id: Option<u64>,
     self_mute: Option<bool>,
     self_deaf: Option<bool>,
+    online_status: Option<String>,
+    activity_type: Option<u8>,
+    activity_text: Option<String>,
 }
 
 fn load_saved_state() -> SavedState {
@@ -83,6 +123,15 @@ fn load_saved_state() -> SavedState {
             .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
         self_mute: val.get("self_mute").and_then(Value::as_bool),
         self_deaf: val.get("self_deaf").and_then(Value::as_bool),
+        online_status: val
+            .get("online_status")
+            .and_then(Value::as_str)
+            .map(String::from),
+        activity_type: val.get("activity_type").and_then(Value::as_u64).map(|v| v as u8),
+        activity_text: val
+            .get("activity_text")
+            .and_then(Value::as_str)
+            .map(String::from),
     }
 }
 
@@ -104,17 +153,39 @@ pub struct AppState {
     pub guild_owners: RwLock<HashMap<u64, u64>>,
     pub guild_roles: RwLock<HashMap<u64, HashMap<u64, u64>>>,
     pub user_voice_channels: RwLock<HashMap<(u64, u64), u64>>,
+    pub now_playing: RwLock<Option<Track>>,
+    pub music_queue: RwLock<VecDeque<Track>>,
+    pub music_paused: AtomicBool,
+    pub presence: RwLock<PresenceConfig>,
     pub logs: RwLock<VecDeque<String>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCommand>,
+    pub music_tx: mpsc::UnboundedSender<MusicCommand>,
+    pub opus_rx: tokio::sync::Mutex<mpsc::Receiver<OpusFrame>>,
 }
 
 impl AppState {
-    pub fn new(config: Config, cmd_tx: mpsc::UnboundedSender<BotCommand>) -> Self {
+    pub fn new(
+        config: Config,
+        cmd_tx: mpsc::UnboundedSender<BotCommand>,
+        music_tx: mpsc::UnboundedSender<MusicCommand>,
+        opus_rx: mpsc::Receiver<OpusFrame>,
+    ) -> Self {
         let saved = load_saved_state();
         let guild_id = saved.guild_id.or(config.guild_id).unwrap_or(0);
         let channel_id = saved.channel_id.or(config.voice_channel_id).unwrap_or(0);
         let mute = saved.self_mute.unwrap_or(config.self_mute);
         let deaf = saved.self_deaf.unwrap_or(config.self_deaf);
+        let presence = PresenceConfig {
+            online_status: saved
+                .online_status
+                .unwrap_or_else(|| config.default_presence.online_status.clone()),
+            activity_type: saved
+                .activity_type
+                .unwrap_or(config.default_presence.activity_type),
+            activity_text: saved
+                .activity_text
+                .unwrap_or_else(|| config.default_presence.activity_text.clone()),
+        };
 
         let initial_status = if guild_id != 0 && channel_id != 0 {
             VoiceStatus::Connecting
@@ -140,19 +211,36 @@ impl AppState {
             guild_owners: RwLock::new(HashMap::new()),
             guild_roles: RwLock::new(HashMap::new()),
             user_voice_channels: RwLock::new(HashMap::new()),
+            now_playing: RwLock::new(None),
+            music_queue: RwLock::new(VecDeque::new()),
+            music_paused: AtomicBool::new(false),
+            presence: RwLock::new(presence),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             cmd_tx,
+            music_tx,
+            opus_rx: tokio::sync::Mutex::new(opus_rx),
         }
+    }
+
+    pub fn get_presence(&self) -> PresenceConfig {
+        self.presence
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_else(|_| self.config.default_presence.clone())
     }
 
     pub fn persist_state(&self) {
         let gid = self.guild_id();
         let cid = self.channel_id();
+        let p = self.get_presence();
         let data = json!({
             "guild_id": gid.map(|v| v.to_string()),
             "channel_id": cid.map(|v| v.to_string()),
             "self_mute": self.is_muted(),
-            "self_deaf": self.is_deafened()
+            "self_deaf": self.is_deafened(),
+            "online_status": p.online_status,
+            "activity_type": p.activity_type,
+            "activity_text": p.activity_text
         });
         if let Some(parent) = Path::new(STATE_FILE).parent() {
             let _ = fs::create_dir_all(parent);
@@ -225,6 +313,10 @@ impl AppState {
         self.paused.load(Ordering::Relaxed)
     }
 
+    pub fn is_music_paused(&self) -> bool {
+        self.music_paused.load(Ordering::Relaxed)
+    }
+
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
@@ -284,8 +376,23 @@ impl AppState {
             .copied()
     }
 
+    pub fn current_track(&self) -> Option<Track> {
+        self.now_playing.read().ok()?.clone()
+    }
+
+    pub fn queue_snapshot(&self) -> Vec<Track> {
+        self.music_queue
+            .read()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn send_cmd(&self, cmd: BotCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn send_music(&self, cmd: MusicCommand) {
+        let _ = self.music_tx.send(cmd);
     }
 }
 
@@ -302,6 +409,22 @@ pub fn format_duration(secs: u64) -> String {
         format!("{mins}m {rem}s")
     } else {
         format!("{rem}s")
+    }
+}
+
+pub fn format_track_duration(secs: Option<u64>) -> String {
+    match secs {
+        Some(0) | None => "LIVE / ?".to_string(),
+        Some(s) => {
+            let h = s / 3600;
+            let m = (s % 3600) / 60;
+            let r = s % 60;
+            if h > 0 {
+                format!("{h}:{m:02}:{r:02}")
+            } else {
+                format!("{m}:{r:02}")
+            }
+        }
     }
 }
 
@@ -372,6 +495,34 @@ pub fn load_config() -> Result<Config, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let ytdlp_cookies = env::var("YTDLP_COOKIES")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if Path::new("cookies.txt").is_file() {
+                Some("cookies.txt".to_string())
+            } else {
+                None
+            }
+        });
+
+    let owner_id = parse_optional_u64_env("OWNER_ID")?;
+    let online_status = env::var("BOT_ONLINE_STATUS")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "online" | "idle" | "dnd" | "invisible"))
+        .unwrap_or_else(|| "online".to_string());
+    let activity_type = env::var("BOT_STATUS_TYPE")
+        .ok()
+        .map(|s| parse_activity_type(&s))
+        .unwrap_or(2); // 2 = Listening to
+    let activity_text = env::var("BOT_STATUS_TEXT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/voice | /play".to_string());
+
     Ok(Config {
         token,
         guild_id,
@@ -382,5 +533,34 @@ pub fn load_config() -> Result<Config, String> {
         web_port: parse_port_env(),
         web_password,
         public_controls: parse_bool_env("PUBLIC_CONTROLS", false),
+        ytdlp_cookies,
+        owner_id,
+        default_presence: PresenceConfig {
+            online_status,
+            activity_type,
+            activity_text,
+        },
     })
+}
+
+pub fn parse_activity_type(raw: &str) -> u8 {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "playing" | "play" => 0,
+        "2" | "listening" | "listen" => 2,
+        "3" | "watching" | "watch" => 3,
+        "4" | "custom" => 4,
+        "5" | "competing" | "compete" => 5,
+        _ => 2,
+    }
+}
+
+pub fn activity_type_label(t: u8) -> &'static str {
+    match t {
+        0 => "Playing",
+        2 => "Listening to",
+        3 => "Watching",
+        4 => "Custom",
+        5 => "Competing in",
+        _ => "Listening to",
+    }
 }

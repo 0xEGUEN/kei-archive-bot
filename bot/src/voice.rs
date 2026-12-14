@@ -1,12 +1,14 @@
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    num::NonZeroU16,
+    num::{NonZeroU16, Wrapping},
     str::FromStr,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit};
+use chacha20poly1305::XChaCha20Poly1305;
 use futures_util::{SinkExt, StreamExt};
 use serenity_voice_model::{
     constants::GATEWAY_VERSION,
@@ -15,13 +17,14 @@ use serenity_voice_model::{
     payload::{
         DaveMlsCommitWelcome, DaveMlsInvalidCommitWelcome, DaveMlsKeyPackage,
         DaveMlsProposalsOperationType, DaveTransitionReady, Heartbeat, Identify, SelectProtocol,
+        Speaking,
     },
-    serialize_binary_event, Event as VoiceEvent, ProtocolData,
+    serialize_binary_event, Event as VoiceEvent, ProtocolData, SpeakingState,
 };
 use tokio::{
     net::{TcpStream, UdpSocket},
     sync::watch,
-    time::{sleep_until, timeout, Instant},
+    time::{interval, sleep_until, timeout, Instant, MissedTickBehavior},
 };
 use tokio_tungstenite::{
     tungstenite::{protocol::WebSocketConfig, Message},
@@ -36,6 +39,7 @@ const PREFERRED_MODES: [&str; 2] = [
     "aead_aes256_gcm_rtpsize",
     "aead_xchacha20_poly1305_rtpsize",
 ];
+const SILENT_FRAME: [u8; 3] = [0xF8, 0xFF, 0xFE];
 
 #[derive(Clone, Debug)]
 pub struct VoiceConnectionInfo {
@@ -45,6 +49,70 @@ pub struct VoiceConnectionInfo {
     pub session_id: String,
     pub token: String,
     pub endpoint: String,
+}
+
+enum TransportCipher {
+    Aes256Gcm(Box<Aes256Gcm>),
+    XChaCha20Poly1305(Box<XChaCha20Poly1305>),
+}
+
+impl TransportCipher {
+    fn from_mode(mode: &str, key: &[u8]) -> Result<Self, String> {
+        match mode {
+            "aead_aes256_gcm_rtpsize" => Aes256Gcm::new_from_slice(key)
+                .map(|c| Self::Aes256Gcm(Box::new(c)))
+                .map_err(|_| "Invalid AES-256-GCM secret key length".to_string()),
+            "aead_xchacha20_poly1305_rtpsize" => XChaCha20Poly1305::new_from_slice(key)
+                .map(|c| Self::XChaCha20Poly1305(Box::new(c)))
+                .map_err(|_| "Invalid XChaCha20-Poly1305 secret key length".to_string()),
+            other => Err(format!("Unsupported transport encryption mode: {other}")),
+        }
+    }
+
+    fn encrypt_rtp_packet(
+        &self,
+        ssrc: u32,
+        seq: u16,
+        timestamp: u32,
+        nonce_val: u32,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let mut header = [0u8; 12];
+        header[0] = 0x80; // RTP v2
+        header[1] = 0x78; // Payload type 120 (Opus)
+        header[2..4].copy_from_slice(&seq.to_be_bytes());
+        header[4..8].copy_from_slice(&timestamp.to_be_bytes());
+        header[8..12].copy_from_slice(&ssrc.to_be_bytes());
+
+        let nonce_be = nonce_val.to_be_bytes();
+        let mut body = payload.to_vec();
+
+        let tag_bytes: [u8; 16] = match self {
+            Self::Aes256Gcm(cipher) => {
+                let mut nonce = aes_gcm::Nonce::default();
+                nonce[..4].copy_from_slice(&nonce_be);
+                let tag = cipher
+                    .encrypt_in_place_detached(&nonce, &header, &mut body)
+                    .map_err(|_| "AES-GCM encrypt failed".to_string())?;
+                tag.into()
+            }
+            Self::XChaCha20Poly1305(cipher) => {
+                let mut nonce = chacha20poly1305::XNonce::default();
+                nonce[..4].copy_from_slice(&nonce_be);
+                let tag = cipher
+                    .encrypt_in_place_detached(&nonce, &header, &mut body)
+                    .map_err(|_| "XChaCha20 encrypt failed".to_string())?;
+                tag.into()
+            }
+        };
+
+        let mut pkt = Vec::with_capacity(12 + body.len() + 16 + 4);
+        pkt.extend_from_slice(&header);
+        pkt.extend_from_slice(&body);
+        pkt.extend_from_slice(&tag_bytes);
+        pkt.extend_from_slice(&nonce_be);
+        Ok(pkt)
+    }
 }
 
 async fn send_json(ws: &mut WsStream, event: &VoiceEvent) -> Result<(), String> {
@@ -143,6 +211,19 @@ impl DaveState {
             recognized_user_ids,
             state,
         }
+    }
+
+    fn encrypt_opus(&mut self, frame: &[u8]) -> Vec<u8> {
+        if self.protocol_version != 0 {
+            if let Some(ref mut session) = self.session {
+                if session.is_ready() {
+                    if let Ok(enc) = session.encrypt_opus(frame) {
+                        return enc.into_owned();
+                    }
+                }
+            }
+        }
+        frame.to_vec()
     }
 
     async fn reinit(&mut self, ws: &mut WsStream) -> Result<(), String> {
@@ -405,7 +486,7 @@ pub async fn run_voice_session(
         .or_else(|| ready.modes.first().cloned())
         .ok_or_else(|| "Discord returned no supported voice encryption modes".to_string())?;
 
-    let (_udp_socket, external_ip, external_port) =
+    let (udp_socket, external_ip, external_port) =
         udp_ip_discovery(ready.ip, ready.port, ready.ssrc).await?;
 
     send_json(
@@ -438,6 +519,8 @@ pub async fn run_voice_session(
             other => queued_events.push(other),
         }
     };
+
+    let cipher = TransportCipher::from_mode(&session_desc.mode, &session_desc.secret_key)?;
 
     let dave_session = if let Some(version) = NonZeroU16::new(session_desc.dave_protocol_version) {
         let mut session = davey::DaveSession::new(version, info.user_id, info.channel_id, None)
@@ -478,11 +561,20 @@ pub async fn run_voice_session(
 
     let heartbeat_interval = Duration::from_secs_f64((hello.heartbeat_interval / 1000.0).max(1.0));
     let mut next_heartbeat = Instant::now() + heartbeat_interval;
-    let mut seq_nonce: u64 = SystemTime::now()
+    let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(1)
-        & ((1u64 << 53) - 1);
+        .unwrap_or(1);
+    let mut seq_nonce: u64 = seed & ((1u64 << 53) - 1);
+
+    let mut rtp_seq = Wrapping((seed & 0xFFFF) as u16);
+    let mut rtp_ts = Wrapping((seed & 0xFFFF_FFFF) as u32);
+    let mut crypto_nonce = Wrapping(((seed >> 8) & 0xFFFF_FFFF) as u32);
+    let mut speaking = false;
+    let mut silence_remaining: u8 = 0;
+
+    let mut audio_tick = interval(Duration::from_millis(20));
+    audio_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         if *cancel_rx.borrow() {
@@ -509,6 +601,74 @@ pub async fn run_voice_session(
             msg = recv_event(&mut ws) => {
                 if let Some(event) = msg? {
                     dave.handle_event(&mut ws, event).await?;
+                }
+            }
+
+            _ = audio_tick.tick() => {
+                let maybe_frame = if state.is_music_paused() {
+                    None
+                } else {
+                    state.opus_rx.lock().await.try_recv().ok()
+                };
+
+                if let Some(frame) = maybe_frame {
+                    if !speaking {
+                        let _ = send_json(
+                            &mut ws,
+                            &VoiceEvent::from(Speaking {
+                                delay: Some(0),
+                                speaking: SpeakingState::MICROPHONE,
+                                ssrc: ready.ssrc,
+                                user_id: None,
+                            }),
+                        )
+                        .await;
+                        speaking = true;
+                    }
+                    silence_remaining = 5;
+
+                    let payload = dave.encrypt_opus(&frame.data);
+                    if let Ok(pkt) = cipher.encrypt_rtp_packet(
+                        ready.ssrc,
+                        rtp_seq.0,
+                        rtp_ts.0,
+                        crypto_nonce.0,
+                        &payload,
+                    ) {
+                        let _ = udp_socket.send(&pkt).await;
+                    }
+                    rtp_seq += Wrapping(1);
+                    rtp_ts += Wrapping(frame.samples);
+                    crypto_nonce += Wrapping(1);
+                } else if speaking {
+                    if silence_remaining > 0 {
+                        silence_remaining -= 1;
+                        let payload = dave.encrypt_opus(&SILENT_FRAME);
+                        if let Ok(pkt) = cipher.encrypt_rtp_packet(
+                            ready.ssrc,
+                            rtp_seq.0,
+                            rtp_ts.0,
+                            crypto_nonce.0,
+                            &payload,
+                        ) {
+                            let _ = udp_socket.send(&pkt).await;
+                        }
+                        rtp_seq += Wrapping(1);
+                        rtp_ts += Wrapping(960);
+                        crypto_nonce += Wrapping(1);
+                    } else {
+                        let _ = send_json(
+                            &mut ws,
+                            &VoiceEvent::from(Speaking {
+                                delay: Some(0),
+                                speaking: SpeakingState::empty(),
+                                ssrc: ready.ssrc,
+                                user_id: None,
+                            }),
+                        )
+                        .await;
+                        speaking = false;
+                    }
                 }
             }
         }

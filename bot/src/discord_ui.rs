@@ -3,7 +3,13 @@ use std::{sync::Arc, time::Duration};
 use reqwest::Client;
 use serde_json::{json, Value};
 
-use crate::state::{format_duration, AppState, BotCommand, VoiceChannelEntry, VoiceStatus};
+use crate::{
+    music,
+    state::{
+        activity_type_label, format_duration, format_track_duration, parse_activity_type, AppState,
+        BotCommand, MusicCommand, PresenceConfig, VoiceChannelEntry, VoiceStatus,
+    },
+};
 
 const DISCORD_API: &str = "https://discord.com/api/v10";
 
@@ -12,7 +18,7 @@ const ALLOWED_PERMS_MASK: u64 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 24);
 
 pub fn build_http_client() -> Client {
     Client::builder()
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(20))
         .user_agent("kei-archive-bot/1.0")
         .build()
         .expect("Failed to create HTTP client")
@@ -28,8 +34,74 @@ pub async fn register_guild_commands(
     let body = json!([
         {
             "name": "voice",
-            "description": "Buka menu kontrol Always-On Voice Bot",
+            "description": "Buka menu kontrol Always-On Voice & Music Bot",
             "type": 1
+        },
+        {
+            "name": "play",
+            "description": "Putar musik dari judul atau link YouTube",
+            "type": 1,
+            "options": [
+                {
+                    "name": "query",
+                    "description": "Judul lagu atau link YouTube / stream Opus",
+                    "type": 3,
+                    "required": true
+                }
+            ]
+        },
+        {
+            "name": "skip",
+            "description": "Lewati lagu yang sedang diputar",
+            "type": 1
+        },
+        {
+            "name": "stop",
+            "description": "Hentikan musik & kosongkan antrean (tetap stay di voice)",
+            "type": 1
+        },
+        {
+            "name": "queue",
+            "description": "Lihat lagu yang sedang diputar & antrean musik",
+            "type": 1
+        },
+        {
+            "name": "status",
+            "description": "[Admin/Owner] Ubah custom status bot (Listening to / Playing / Watching)",
+            "type": 1,
+            "options": [
+                {
+                    "name": "text",
+                    "description": "Teks status (contoh: /voice | /play atau m!help)",
+                    "type": 3,
+                    "required": true
+                },
+                {
+                    "name": "type",
+                    "description": "Jenis aktivitas (default: Listening to)",
+                    "type": 3,
+                    "required": false,
+                    "choices": [
+                        { "name": "Listening to", "value": "listening" },
+                        { "name": "Playing", "value": "playing" },
+                        { "name": "Watching", "value": "watching" },
+                        { "name": "Competing in", "value": "competing" },
+                        { "name": "Custom", "value": "custom" }
+                    ]
+                },
+                {
+                    "name": "online",
+                    "description": "Status online bot (default: online)",
+                    "type": 3,
+                    "required": false,
+                    "choices": [
+                        { "name": "Online (Hijau)", "value": "online" },
+                        { "name": "Idle (Kuning)", "value": "idle" },
+                        { "name": "Do Not Disturb (Merah)", "value": "dnd" },
+                        { "name": "Invisible (Abu-abu)", "value": "invisible" }
+                    ]
+                }
+            ]
         }
     ]);
 
@@ -42,18 +114,18 @@ pub async fn register_guild_commands(
     {
         Ok(resp) if resp.status().is_success() => {
             state.log(format!(
-                "[Discord UI] Slash command /voice registered on guild {guild_id}."
+                "[Discord UI] Slash commands (/voice, /play, /skip, /stop, /queue) registered on guild {guild_id}."
             ));
         }
         Ok(resp) => {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             state.log_err(format!(
-                "[Discord UI] Failed to register /voice on {guild_id} ({status}): {text}"
+                "[Discord UI] Failed to register commands on {guild_id} ({status}): {text}"
             ));
         }
         Err(err) => {
-            state.log_err(format!("[Discord UI] Error registering /voice: {err}"));
+            state.log_err(format!("[Discord UI] Error registering commands: {err}"));
         }
     }
 }
@@ -115,7 +187,11 @@ pub fn store_voice_channels_from_slice(state: &AppState, guild_id: u64, items: &
     }
 }
 
-async fn verify_voice_channel(http: &Client, state: &AppState, channel_id: u64) -> Option<(u64, u8)> {
+async fn verify_voice_channel(
+    http: &Client,
+    state: &AppState,
+    channel_id: u64,
+) -> Option<(u64, u8)> {
     if let Some(gid) = state.find_voice_channel_guild(channel_id) {
         return Some((gid, 2));
     }
@@ -132,8 +208,62 @@ async fn verify_voice_channel(http: &Client, state: &AppState, channel_id: u64) 
     }
     let val = resp.json::<Value>().await.ok()?;
     let kind = val.get("type").and_then(Value::as_u64)? as u8;
-    let gid = val.get("guild_id").and_then(Value::as_str)?.parse::<u64>().ok()?;
+    let gid = val
+        .get("guild_id")
+        .and_then(Value::as_str)?
+        .parse::<u64>()
+        .ok()?;
     Some((gid, kind))
+}
+
+pub fn build_queue_embed(state: &AppState) -> Value {
+    let now = state.current_track();
+    let queue = state.queue_snapshot();
+    let paused = state.is_music_paused();
+
+    let mut desc = String::new();
+    match now {
+        Some(t) => {
+            let icon = if paused { "⏸️" } else { "🎶" };
+            let dur = format_track_duration(t.duration_secs);
+            desc.push_str(&format!(
+                "**Sedang Diputar:**\n{icon} [{}]({}) `({})` — req: {}\n\n",
+                t.title, t.webpage_url, dur, t.requested_by
+            ));
+        }
+        None => {
+            desc.push_str("**Sedang Diputar:** *Tidak ada musik*\n\n");
+        }
+    }
+
+    if queue.is_empty() {
+        desc.push_str("**Antrean:** *Kosong*");
+    } else {
+        desc.push_str(&format!("**Antrean ({} lagu):**\n", queue.len()));
+        for (i, t) in queue.iter().take(10).enumerate() {
+            let dur = format_track_duration(t.duration_secs);
+            desc.push_str(&format!(
+                "`{}.` [{}]({}) `({})`\n",
+                i + 1,
+                t.title,
+                t.webpage_url,
+                dur
+            ));
+        }
+        if queue.len() > 10 {
+            desc.push_str(&format!("*...dan {} lagu lainnya*", queue.len() - 10));
+        }
+    }
+
+    json!({
+        "embeds": [
+            {
+                "title": "🎵 Antrean Musik",
+                "color": 0x5865F2u32,
+                "description": desc
+            }
+        ]
+    })
 }
 
 pub fn build_panel_message(state: &AppState) -> Value {
@@ -147,6 +277,11 @@ pub fn build_panel_message(state: &AppState) -> Value {
         .ping_ms()
         .map(|ms| format!("`{ms} ms`"))
         .unwrap_or_else(|| "`...`".to_string());
+
+    let now_playing = state.current_track();
+    let queue_len = state.queue_snapshot().len();
+    let music_paused = state.is_music_paused();
+    let has_music = now_playing.is_some();
 
     let (status_label, color, detail) = match state.get_status() {
         VoiceStatus::Idle => (
@@ -189,6 +324,19 @@ pub fn build_panel_message(state: &AppState) -> Value {
         if deafened { "🎧 Deafened" } else { "🔊 Undeafened" }
     );
 
+    let music_display = match now_playing {
+        Some(t) => {
+            let icon = if music_paused { "⏸️" } else { "🎵" };
+            let dur = format_track_duration(t.duration_secs);
+            if queue_len > 0 {
+                format!("{icon} [{}]({}) `({dur})` • +{queue_len} antrean", t.title, t.webpage_url)
+            } else {
+                format!("{icon} [{}]({}) `({dur})`", t.title, t.webpage_url)
+            }
+        }
+        None => "*Tidak ada musik — pakai `/play <judul>` atau `@Bot play <judul>`*".to_string(),
+    };
+
     let join_label = if paused || !has_target {
         "▶️ Join"
     } else {
@@ -196,10 +344,92 @@ pub fn build_panel_message(state: &AppState) -> Value {
     };
     let join_style = if paused || !has_target { 3 } else { 1 };
 
+    let mut components = vec![
+        json!({
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": join_style,
+                    "label": join_label,
+                    "custom_id": "voice:join",
+                    "disabled": !has_target
+                },
+                {
+                    "type": 2,
+                    "style": 4,
+                    "label": "⏹️ Leave",
+                    "custom_id": "voice:leave",
+                    "disabled": paused || !has_target
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": if muted { "🎙️ Unmute" } else { "🔇 Mute" },
+                    "custom_id": "voice:mute"
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": if deafened { "🔊 Undeafen" } else { "🎧 Deafen" },
+                    "custom_id": "voice:deaf"
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "🔃 Refresh",
+                    "custom_id": "voice:refresh"
+                }
+            ]
+        }),
+        json!({
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": if music_paused { "▶️ Resume Musik" } else { "⏸️ Pause Musik" },
+                    "custom_id": "music:pause",
+                    "disabled": !has_music
+                },
+                {
+                    "type": 2,
+                    "style": 1,
+                    "label": "⏭️ Skip",
+                    "custom_id": "music:skip",
+                    "disabled": !has_music
+                },
+                {
+                    "type": 2,
+                    "style": 4,
+                    "label": "⏹️ Stop Musik",
+                    "custom_id": "music:stop",
+                    "disabled": !has_music && queue_len == 0
+                }
+            ]
+        }),
+        json!({
+            "type": 1,
+            "components": [
+                {
+                    "type": 8,
+                    "custom_id": "voice:channel",
+                    "placeholder": "Pilih voice channel untuk join / pindah...",
+                    "channel_types": [2, 13],
+                    "min_values": 1,
+                    "max_values": 1
+                }
+            ]
+        }),
+    ];
+
+    // Keep components valid (max 5 rows)
+    components.truncate(5);
+
     json!({
         "embeds": [
             {
-                "title": "🎧 Always-On Voice Control Panel",
+                "title": "🎧 Always-On Voice & Music Panel",
                 "color": color,
                 "fields": [
                     {
@@ -228,69 +458,43 @@ pub fn build_panel_message(state: &AppState) -> Value {
                         "inline": true
                     },
                     {
+                        "name": "Now Playing",
+                        "value": music_display,
+                        "inline": false
+                    },
+                    {
                         "name": "Detail",
                         "value": detail,
                         "inline": false
                     }
                 ],
                 "footer": {
-                    "text": "Tips: bisa juga langsung tag @Bot #nama-voice atau @Bot join"
+                    "text": "Pakai /play <judul>, /skip, /stop, /queue atau @Bot #nama-voice"
                 }
             }
         ],
-        "components": [
-            {
-                "type": 1,
-                "components": [
-                    {
-                        "type": 2,
-                        "style": join_style,
-                        "label": join_label,
-                        "custom_id": "voice:join",
-                        "disabled": !has_target
-                    },
-                    {
-                        "type": 2,
-                        "style": 4,
-                        "label": "⏹️ Leave",
-                        "custom_id": "voice:leave",
-                        "disabled": paused || !has_target
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": if muted { "🎙️ Unmute" } else { "🔇 Mute" },
-                        "custom_id": "voice:mute"
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": if deafened { "🔊 Undeafen" } else { "🎧 Deafen" },
-                        "custom_id": "voice:deaf"
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "🔃 Refresh",
-                        "custom_id": "voice:refresh"
-                    }
-                ]
-            },
-            {
-                "type": 1,
-                "components": [
-                    {
-                        "type": 8,
-                        "custom_id": "voice:channel",
-                        "placeholder": "Pilih voice channel untuk join / pindah...",
-                        "channel_types": [2, 13],
-                        "min_values": 1,
-                        "max_values": 1
-                    }
-                ]
-            }
-        ]
+        "components": components
     })
+}
+
+fn user_is_owner_or_admin(state: &AppState, interaction: &Value) -> bool {
+    let uid = interaction
+        .pointer("/member/user/id")
+        .or_else(|| interaction.pointer("/user/id"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+
+    if let Some(owner_id) = state.config.owner_id {
+        return uid == Some(owner_id);
+    }
+
+    // Fallback when OWNER_ID is not set in .env: Administrator permission (1 << 3)
+    interaction
+        .pointer("/member/permissions")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|p| (p & (1 << 3)) != 0)
+        .unwrap_or(false)
 }
 
 fn user_can_control_interaction(state: &AppState, interaction: &Value) -> bool {
@@ -368,6 +572,33 @@ async fn send_interaction_callback(
     Ok(())
 }
 
+async fn edit_original_interaction(
+    http: &Client,
+    app_id: u64,
+    interaction_token: &str,
+    payload: Value,
+) {
+    let url = format!("{DISCORD_API}/webhooks/{app_id}/{interaction_token}/messages/@original");
+    let _ = http.patch(&url).json(&payload).send().await;
+}
+
+fn ensure_voice_for_play(state: &AppState, guild_id: Option<u64>, user_id: Option<u64>) {
+    if state.target().is_none() || state.is_paused() {
+        if let (Some(gid), Some(uid)) = (guild_id, user_id) {
+            if let Some(ch) = state.user_voice_channel(gid, uid) {
+                state.send_cmd(BotCommand::SetTarget {
+                    guild_id: gid,
+                    channel_id: ch,
+                });
+                return;
+            }
+        }
+        if state.target().is_some() && state.is_paused() {
+            state.send_cmd(BotCommand::JoinOrReconnect);
+        }
+    }
+}
+
 pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction: Value) {
     let Some(id) = interaction.get("id").and_then(Value::as_str) else {
         return;
@@ -376,23 +607,211 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
         return;
     };
     let kind = interaction.get("type").and_then(Value::as_u64).unwrap_or(0);
+    let guild_id = interaction
+        .get("guild_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+    let user_id = interaction
+        .pointer("/member/user/id")
+        .or_else(|| interaction.pointer("/user/id"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+    let username = interaction
+        .pointer("/member/user/username")
+        .or_else(|| interaction.pointer("/user/username"))
+        .and_then(Value::as_str)
+        .unwrap_or("User")
+        .to_string();
 
     match kind {
-        // Application Command (/voice)
+        // Application Commands
         2 => {
             let name = interaction
                 .pointer("/data/name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if name != "voice" {
-                return;
-            }
-            let payload = json!({
-                "type": 4,
-                "data": build_panel_message(&state)
-            });
-            if let Err(err) = send_interaction_callback(&http, id, token, payload).await {
-                state.log_err(format!("[Discord UI] {err}"));
+            match name {
+                "voice" => {
+                    let payload = json!({
+                        "type": 4,
+                        "data": build_panel_message(&state)
+                    });
+                    if let Err(err) = send_interaction_callback(&http, id, token, payload).await {
+                        state.log_err(format!("[Discord UI] {err}"));
+                    }
+                }
+                "play" => {
+                    let query = interaction
+                        .pointer("/data/options/0/value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+
+                    // Defer reply immediately so YouTube search never hits 3s timeout
+                    if let Err(err) =
+                        send_interaction_callback(&http, id, token, json!({ "type": 5 })).await
+                    {
+                        state.log_err(format!("[Discord UI] {err}"));
+                        return;
+                    }
+
+                    ensure_voice_for_play(&state, guild_id, user_id);
+                    let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
+
+                    if state.target().is_none() {
+                        edit_original_interaction(
+                            &http,
+                            app_id,
+                            token,
+                            json!({
+                                "content": "Bot belum berada di voice channel. Masuk ke voice channel dulu lalu jalankan `/play`, atau pilih channel lewat `/voice`."
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
+
+                    match music::resolve_track(&http, &state, &query, username).await {
+                        Ok(track) => {
+                            let title = track.title.clone();
+                            let url = track.webpage_url.clone();
+                            let dur = format_track_duration(track.duration_secs);
+                            let was_playing = state.current_track().is_some();
+                            let pos = state.queue_snapshot().len() + 1;
+
+                            state.send_music(MusicCommand::Enqueue(track));
+
+                            let desc = if was_playing {
+                                format!("Ditambahkan ke antrean **#{pos}**:\n🎵 [{title}]({url}) `({dur})`")
+                            } else {
+                                format!("Memutar sekarang:\n🎵 [{title}]({url}) `({dur})`")
+                            };
+
+                            edit_original_interaction(
+                                &http,
+                                app_id,
+                                token,
+                                json!({
+                                    "embeds": [{
+                                        "title": if was_playing { "➕ Ditambahkan ke Antrean" } else { "🎵 Now Playing" },
+                                        "color": 0x2ECC71u32,
+                                        "description": desc
+                                    }]
+                                }),
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            edit_original_interaction(
+                                &http,
+                                app_id,
+                                token,
+                                json!({ "content": format!("❌ {err}") }),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                "skip" => {
+                    state.send_music(MusicCommand::Skip);
+                    let _ = send_interaction_callback(
+                        &http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": { "content": "⏭️ Lagu dilewati." }
+                        }),
+                    )
+                    .await;
+                }
+                "stop" => {
+                    state.send_music(MusicCommand::Stop);
+                    let _ = send_interaction_callback(
+                        &http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": { "content": "⏹️ Musik dihentikan dan antrean dikosongkan (bot tetap stay di voice)." }
+                        }),
+                    )
+                    .await;
+                }
+                "queue" => {
+                    let _ = send_interaction_callback(
+                        &http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": build_queue_embed(&state)
+                        }),
+                    )
+                    .await;
+                }
+                "status" => {
+                    if !user_is_owner_or_admin(&state, &interaction) {
+                        let _ = send_interaction_callback(
+                            &http,
+                            id,
+                            token,
+                            json!({
+                                "type": 4,
+                                "data": {
+                                    "content": "🔒 Hanya Owner bot (`OWNER_ID`) / Administrator yang boleh mengubah status bot.",
+                                    "flags": 64
+                                }
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
+
+                    let current = state.get_presence();
+                    let mut new_text = current.activity_text;
+                    let mut new_type = current.activity_type;
+                    let mut new_online = current.online_status;
+
+                    if let Some(opts) = interaction.pointer("/data/options").and_then(Value::as_array) {
+                        for opt in opts {
+                            let opt_name = opt.get("name").and_then(Value::as_str).unwrap_or("");
+                            let opt_val = opt.get("value").and_then(Value::as_str).unwrap_or("");
+                            match opt_name {
+                                "text" => new_text = opt_val.trim().to_string(),
+                                "type" => new_type = parse_activity_type(opt_val),
+                                "online" if matches!(opt_val, "online" | "idle" | "dnd" | "invisible") => {
+                                    new_online = opt_val.to_string();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    let p = PresenceConfig {
+                        online_status: new_online.clone(),
+                        activity_type: new_type,
+                        activity_text: new_text.clone(),
+                    };
+                    state.send_cmd(BotCommand::UpdatePresence(p));
+
+                    let label = activity_type_label(new_type);
+                    let _ = send_interaction_callback(
+                        &http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": {
+                                "content": format!("✅ Status bot diubah menjadi: **{label} `{new_text}`** (`{new_online}`)."),
+                                "flags": 64
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
             }
         }
         // Message Component (Buttons & Channel Select)
@@ -402,11 +821,15 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
                 .and_then(Value::as_str)
                 .unwrap_or("");
 
-            if custom_id != "voice:refresh" && !user_can_control_interaction(&state, &interaction) {
+            let is_music_btn = custom_id.starts_with("music:");
+            if !is_music_btn
+                && custom_id != "voice:refresh"
+                && !user_can_control_interaction(&state, &interaction)
+            {
                 let denied = json!({
                     "type": 4,
                     "data": {
-                        "content": "Kamu perlu permission **Manage Channels / Move Members / Administrator** untuk mengatur bot ini.",
+                        "content": "Kamu perlu permission **Manage Channels / Move Members / Administrator** untuk mengatur voice bot ini.",
                         "flags": 64
                     }
                 });
@@ -432,23 +855,31 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
                     tokio::time::sleep(Duration::from_millis(120)).await;
                 }
                 "voice:channel" => {
-                    let guild_id = interaction
-                        .get("guild_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .or_else(|| state.guild_id());
+                    let target_gid = guild_id.or_else(|| state.guild_id());
                     let channel_id = interaction
                         .pointer("/data/values/0")
                         .and_then(Value::as_str)
                         .and_then(|s| s.parse::<u64>().ok());
 
-                    if let (Some(gid), Some(cid)) = (guild_id, channel_id) {
+                    if let (Some(gid), Some(cid)) = (target_gid, channel_id) {
                         state.send_cmd(BotCommand::SetTarget {
                             guild_id: gid,
                             channel_id: cid,
                         });
                         tokio::time::sleep(Duration::from_millis(180)).await;
                     }
+                }
+                "music:pause" => {
+                    state.send_music(MusicCommand::TogglePause);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                "music:skip" => {
+                    state.send_music(MusicCommand::Skip);
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                "music:stop" => {
+                    state.send_music(MusicCommand::Stop);
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                 }
                 "voice:refresh" => {}
                 _ => return,
@@ -563,6 +994,15 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         return;
     };
     let message_id = msg.get("id").and_then(Value::as_str);
+    let author_id = msg
+        .pointer("/author/id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+    let author_name = msg
+        .pointer("/author/username")
+        .and_then(Value::as_str)
+        .unwrap_or("User")
+        .to_string();
 
     let cleaned = content
         .replace(&tag_nick, "")
@@ -571,7 +1011,121 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         .to_string();
     let cleaned_lower = cleaned.to_ascii_lowercase();
 
-    // Case 1: User tagged a voice channel directly -> `@Bot #voice-channel`
+    // Case 1: `@Bot play <query>` or `@Bot p <query>`
+    if let Some(rest) = cleaned
+        .strip_prefix("play ")
+        .or_else(|| cleaned.strip_prefix("Play "))
+        .or_else(|| cleaned.strip_prefix("PLAY "))
+        .or_else(|| cleaned.strip_prefix("p "))
+        .or_else(|| cleaned.strip_prefix("P "))
+    {
+        let query = rest.trim();
+        ensure_voice_for_play(&state, Some(guild_id), author_id);
+        if state.target().is_none() {
+            send_channel_reply(
+                &http,
+                &state,
+                channel_id,
+                message_id,
+                json!({ "content": "Masuk voice channel dulu atau tag `@Bot #nama-voice` sebelum memutar musik." }),
+            )
+            .await;
+            return;
+        }
+
+        match music::resolve_track(&http, &state, query, author_name).await {
+            Ok(track) => {
+                let title = track.title.clone();
+                let url = track.webpage_url.clone();
+                let dur = format_track_duration(track.duration_secs);
+                let was_playing = state.current_track().is_some();
+                let pos = state.queue_snapshot().len() + 1;
+                state.send_music(MusicCommand::Enqueue(track));
+
+                let desc = if was_playing {
+                    format!("Ditambahkan ke antrean **#{pos}**:\n🎵 [{title}]({url}) `({dur})`")
+                } else {
+                    format!("Memutar sekarang:\n🎵 [{title}]({url}) `({dur})`")
+                };
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({
+                        "embeds": [{
+                            "title": if was_playing { "➕ Ditambahkan ke Antrean" } else { "🎵 Now Playing" },
+                            "color": 0x2ECC71u32,
+                            "description": desc
+                        }]
+                    }),
+                )
+                .await;
+            }
+            Err(err) => {
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({ "content": format!("❌ {err}") }),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // Music shortcuts: skip / stop / queue / pause
+    if cleaned_lower == "skip" || cleaned_lower == "s" {
+        state.send_music(MusicCommand::Skip);
+        send_channel_reply(
+            &http,
+            &state,
+            channel_id,
+            message_id,
+            json!({ "content": "⏭️ Lagu dilewati." }),
+        )
+        .await;
+        return;
+    }
+    if cleaned_lower == "stop" {
+        state.send_music(MusicCommand::Stop);
+        send_channel_reply(
+            &http,
+            &state,
+            channel_id,
+            message_id,
+            json!({ "content": "⏹️ Musik dihentikan dan antrean dikosongkan." }),
+        )
+        .await;
+        return;
+    }
+    if cleaned_lower == "pause" || cleaned_lower == "resume" {
+        state.send_music(MusicCommand::TogglePause);
+        send_channel_reply(
+            &http,
+            &state,
+            channel_id,
+            message_id,
+            json!({ "content": "⏯️ Status pause/resume musik diubah." }),
+        )
+        .await;
+        return;
+    }
+    if cleaned_lower == "queue" || cleaned_lower == "q" {
+        send_channel_reply(
+            &http,
+            &state,
+            channel_id,
+            message_id,
+            build_queue_embed(&state),
+        )
+        .await;
+        return;
+    }
+
+    // Case 2: User tagged a voice channel directly -> `@Bot #voice-channel`
     if let Some(mentioned_ch_id) = extract_channel_mention(&cleaned) {
         if !user_can_control_message(&state, guild_id, &msg) {
             let denied = json!({
@@ -609,7 +1163,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         }
     }
 
-    // Case 2: `@Bot join` -> join the voice channel the user is currently in!
+    // Case 3: `@Bot join` -> join the voice channel the user is currently in
     if cleaned_lower == "join" {
         if !user_can_control_message(&state, guild_id, &msg) {
             let denied = json!({
@@ -618,11 +1172,6 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
             send_channel_reply(&http, &state, channel_id, message_id, denied).await;
             return;
         }
-
-        let author_id = msg
-            .pointer("/author/id")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<u64>().ok());
 
         if let Some(user_ch) = author_id.and_then(|uid| state.user_voice_channel(guild_id, uid)) {
             state.send_cmd(BotCommand::SetTarget {
@@ -641,14 +1190,14 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         return;
     }
 
-    // Case 3: `@Bot menu` / `panel` / `voice` / `ui` / `control`
+    // Case 4: `@Bot menu` / `panel` / `voice` / `ui` / `control`
     let payload = if matches!(
         cleaned_lower.as_str(),
         "menu" | "panel" | "voice" | "ui" | "control"
     ) {
         build_panel_message(&state)
     } else {
-        // Case 4: Plain `@Bot` or `@Bot ping`
+        // Case 5: Plain `@Bot` or `@Bot ping`
         let ping_text = state
             .ping_ms()
             .map(|ms| format!("{ms} ms"))
@@ -680,7 +1229,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
                     "title": title,
                     "color": 0x5865F2u32,
                     "description": format!(
-                        "**Status:** {status_short}\n**Channel:** {voice_ch}\n**Uptime:** `{uptime}`\n\n• Ketik **`/voice`** atau **`<@{bot_id}> menu`** untuk buka menu\n• Tag **`<@{bot_id}> #nama-voice`** untuk langsung join voice channel\n• Ketik **`<@{bot_id}> join`** untuk ikut ke voice channel kamu"
+                        "**Status:** {status_short}\n**Channel:** {voice_ch}\n**Uptime:** `{uptime}`\n\n• **`/voice`** atau **`<@{bot_id}> menu`** — buka panel kontrol\n• **`/play <judul/link>`** atau **`<@{bot_id}> play <judul>`** — putar musik YouTube\n• **`<@{bot_id}> #nama-voice`** / **`<@{bot_id}> join`** — pindah voice channel"
                     )
                 }
             ],

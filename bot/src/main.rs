@@ -1,4 +1,5 @@
 mod discord_ui;
+mod music;
 mod state;
 mod voice;
 mod web;
@@ -24,7 +25,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
-use state::{load_config, AppState, BotCommand, VoiceStatus};
+use state::{load_config, AppState, BotCommand, PresenceConfig, VoiceStatus};
 use voice::{run_voice_session, VoiceConnectionInfo};
 
 const DISCORD_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
@@ -37,6 +38,38 @@ async fn send_payload(ws: &mut WsStream, value: &Value) -> Result<(), String> {
     ws.send(Message::text(value.to_string()))
         .await
         .map_err(|e| format!("Gateway send error: {e}"))
+}
+
+fn build_presence_object(p: &PresenceConfig) -> Value {
+    let activities = if p.activity_text.trim().is_empty() {
+        json!([])
+    } else if p.activity_type == 4 {
+        json!([{
+            "name": p.activity_text,
+            "type": 4,
+            "state": p.activity_text
+        }])
+    } else {
+        json!([{
+            "name": p.activity_text,
+            "type": p.activity_type
+        }])
+    };
+
+    json!({
+        "since": Value::Null,
+        "activities": activities,
+        "status": p.online_status,
+        "afk": false
+    })
+}
+
+async fn send_presence_update(ws: &mut WsStream, p: &PresenceConfig) -> Result<(), String> {
+    let payload = json!({
+        "op": 3,
+        "d": build_presence_object(p)
+    });
+    send_payload(ws, &payload).await
 }
 
 async fn send_voice_state(
@@ -240,12 +273,14 @@ async fn run_gateway_session(
         }
     };
 
-    // Send OP 2 Identify
+    // Send OP 2 Identify with initial presence
+    let initial_presence = state.get_presence();
     let identify = json!({
         "op": 2,
         "d": {
             "token": state.config.token,
             "intents": GATEWAY_INTENTS,
+            "presence": build_presence_object(&initial_presence),
             "properties": {
                 "os": env::consts::OS,
                 "browser": "discord-voice-always-on",
@@ -363,6 +398,15 @@ async fn run_gateway_session(
                             }
                         }
                     }
+                    BotCommand::SetMute(new_val) => {
+                        state.self_mute.store(new_val, Ordering::Relaxed);
+                        state.persist_state();
+                        if !state.is_paused() {
+                            if let Some((gid, ch)) = state.target() {
+                                send_voice_state(&mut ws, gid, Some(ch), new_val, state.is_deafened()).await?;
+                            }
+                        }
+                    }
                     BotCommand::ToggleDeaf => {
                         let new_val = !state.is_deafened();
                         state.self_deaf.store(new_val, Ordering::Relaxed);
@@ -373,6 +417,19 @@ async fn run_gateway_session(
                                 send_voice_state(&mut ws, gid, Some(ch), state.is_muted(), new_val).await?;
                             }
                         }
+                    }
+                    BotCommand::UpdatePresence(p) => {
+                        if let Ok(mut guard) = state.presence.write() {
+                            *guard = p.clone();
+                        }
+                        state.persist_state();
+                        state.log(format!(
+                            "[Status] Updated presence -> {} | {} {}",
+                            p.online_status,
+                            state::activity_type_label(p.activity_type),
+                            p.activity_text
+                        ));
+                        send_presence_update(&mut ws, &p).await?;
                     }
                 }
             }
@@ -702,11 +759,20 @@ async fn main() {
     };
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let state = Arc::new(AppState::new(config, cmd_tx));
+    let (music_tx, music_rx) = mpsc::unbounded_channel();
+    let (opus_tx, opus_rx) = mpsc::channel(50);
+    let state = Arc::new(AppState::new(config, cmd_tx, music_tx, opus_rx));
     let http = discord_ui::build_http_client();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    web::spawn_web_server(Arc::clone(&state), shutdown_rx.clone());
+    web::spawn_web_server(Arc::clone(&state), http.clone(), shutdown_rx.clone());
+    music::spawn_music_player(
+        Arc::clone(&state),
+        http.clone(),
+        opus_tx,
+        music_rx,
+        shutdown_rx.clone(),
+    );
 
     let shutdown_state = Arc::clone(&state);
     tokio::spawn(async move {

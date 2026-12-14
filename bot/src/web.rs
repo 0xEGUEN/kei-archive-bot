@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use reqwest::Client as HttpClient;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -7,7 +8,13 @@ use tokio::{
     sync::watch,
 };
 
-use crate::state::{format_duration, AppState, BotCommand, VoiceStatus};
+use crate::{
+    music,
+    state::{
+        format_duration, format_track_duration, parse_activity_type, AppState, BotCommand,
+        MusicCommand, PresenceConfig, VoiceStatus,
+    },
+};
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -21,7 +28,11 @@ fn build_invite_url(state: &AppState) -> Option<String> {
     ))
 }
 
-pub fn spawn_web_server(state: Arc<AppState>, mut shutdown_rx: watch::Receiver<bool>) {
+pub fn spawn_web_server(
+    state: Arc<AppState>,
+    http: HttpClient,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     if !state.config.web_enabled {
         state.log("[Web UI] Disabled via WEB_ENABLED=false.");
         return;
@@ -51,8 +62,9 @@ pub fn spawn_web_server(state: Arc<AppState>, mut shutdown_rx: watch::Receiver<b
                 accepted = listener.accept() => {
                     if let Ok((stream, _)) = accepted {
                         let st = Arc::clone(&state);
+                        let http_c = http.clone();
                         tokio::spawn(async move {
-                            let _ = handle_client(stream, st).await;
+                            let _ = handle_client(stream, st, http_c).await;
                         });
                     }
                 }
@@ -61,7 +73,11 @@ pub fn spawn_web_server(state: Arc<AppState>, mut shutdown_rx: watch::Receiver<b
     });
 }
 
-async fn handle_client(mut stream: TcpStream, state: Arc<AppState>) -> Result<(), String> {
+async fn handle_client(
+    mut stream: TcpStream,
+    state: Arc<AppState>,
+    http: HttpClient,
+) -> Result<(), String> {
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 1024];
 
@@ -232,6 +248,79 @@ async fn handle_client(mut stream: TcpStream, state: Arc<AppState>) -> Result<()
                         _ => Err("channel_id harus berupa angka valid."),
                     }
                 }
+                "play" => {
+                    let query = req_json
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if query.is_empty() {
+                        Err("Masukkan judul lagu atau link YouTube.")
+                    } else if state.target().is_none() {
+                        Err("Pilih voice channel dulu sebelum memutar musik.")
+                    } else {
+                        if state.is_paused() {
+                            state.send_cmd(BotCommand::JoinOrReconnect);
+                        }
+                        let st_c = Arc::clone(&state);
+                        let http_c = http.clone();
+                        tokio::spawn(async move {
+                            st_c.log(format!("[Music] Searching via Web UI: {query}"));
+                            match music::resolve_track(&http_c, &st_c, &query, "Web UI".to_string()).await {
+                                Ok(track) => {
+                                    st_c.log(format!("[Music] Queued: {}", track.title));
+                                    st_c.send_music(MusicCommand::Enqueue(track));
+                                }
+                                Err(err) => {
+                                    st_c.log_err(format!("[Music] {err}"));
+                                }
+                            }
+                        });
+                        Ok("Mencari lagu di YouTube... pantau status di Now Playing / Log.")
+                    }
+                }
+                "music_pause" => {
+                    state.send_music(MusicCommand::TogglePause);
+                    Ok("Status pause/resume musik diubah.")
+                }
+                "music_skip" => {
+                    state.send_music(MusicCommand::Skip);
+                    Ok("Melewati lagu saat ini.")
+                }
+                "music_stop" => {
+                    state.send_music(MusicCommand::Stop);
+                    Ok("Musik dihentikan dan antrean dikosongkan.")
+                }
+                "presence" => {
+                    let current = state.get_presence();
+                    let online_status = req_json
+                        .get("online_status")
+                        .and_then(Value::as_str)
+                        .filter(|s| matches!(*s, "online" | "idle" | "dnd" | "invisible"))
+                        .map(String::from)
+                        .unwrap_or(current.online_status);
+                    let activity_type = req_json
+                        .get("activity_type")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .map(|n| n as u8)
+                                .or_else(|| v.as_str().map(parse_activity_type))
+                        })
+                        .unwrap_or(current.activity_type);
+                    let activity_text = req_json
+                        .get("activity_text")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or(current.activity_text);
+
+                    state.send_cmd(BotCommand::UpdatePresence(PresenceConfig {
+                        online_status,
+                        activity_type,
+                        activity_text,
+                    }));
+                    Ok("Status bot berhasil diperbarui!")
+                }
                 _ => Err("Aksi tidak dikenal."),
             };
 
@@ -326,6 +415,27 @@ fn build_status_json(state: &AppState) -> Value {
 
     let guild_count = state.guild_names.read().map(|m| m.len()).unwrap_or(0);
     let invite_url = build_invite_url(state);
+    let presence = state.get_presence();
+    let now_playing = state.current_track().map(|t| {
+        json!({
+            "title": t.title,
+            "url": t.webpage_url,
+            "duration": format_track_duration(t.duration_secs),
+            "requested_by": t.requested_by
+        })
+    });
+    let music_queue: Vec<Value> = state
+        .queue_snapshot()
+        .into_iter()
+        .map(|t| {
+            json!({
+                "title": t.title,
+                "url": t.webpage_url,
+                "duration": format_track_duration(t.duration_secs),
+                "requested_by": t.requested_by
+            })
+        })
+        .collect();
 
     json!({
         "bot_username": bot_username,
@@ -342,6 +452,14 @@ fn build_status_json(state: &AppState) -> Value {
         "self_mute": state.is_muted(),
         "self_deaf": state.is_deafened(),
         "paused": state.is_paused(),
+        "music_paused": state.is_music_paused(),
+        "now_playing": now_playing,
+        "music_queue": music_queue,
+        "presence": {
+            "online_status": presence.online_status,
+            "activity_type": presence.activity_type,
+            "activity_text": presence.activity_text
+        },
         "uptime": format_duration(state.uptime_secs()),
         "ping_ms": state.ping_ms(),
         "auth_required": state.config.web_password.is_some(),
