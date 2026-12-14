@@ -63,6 +63,9 @@ pub struct SavedState {
     pub self_mute: Option<bool>,
     pub self_deaf: Option<bool>,
     pub paused: Option<bool>,
+    pub public_controls: Option<bool>,
+    pub auto_leave_empty: Option<bool>,
+    pub default_volume: Option<u16>,
     pub online_status: Option<String>,
     pub activity_type: Option<u8>,
     pub activity_text: Option<String>,
@@ -120,6 +123,12 @@ pub fn load_saved_state() -> SavedState {
         self_mute: val.get("self_mute").and_then(Value::as_bool),
         self_deaf: val.get("self_deaf").and_then(Value::as_bool),
         paused: val.get("paused").and_then(Value::as_bool),
+        public_controls: val.get("public_controls").and_then(Value::as_bool),
+        auto_leave_empty: val.get("auto_leave_empty").and_then(Value::as_bool),
+        default_volume: val
+            .get("default_volume")
+            .and_then(Value::as_u64)
+            .map(|v| (v as u16).clamp(10, 150)),
         online_status: val
             .get("online_status")
             .and_then(Value::as_str)
@@ -136,12 +145,16 @@ pub fn load_saved_state() -> SavedState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn write_saved_state(
     guild_id: Option<u64>,
     channel_id: Option<u64>,
     self_mute: bool,
     self_deaf: bool,
     paused: bool,
+    public_controls: bool,
+    auto_leave_empty: bool,
+    default_volume: u16,
     presence: &PresenceConfig,
     custom_nodes: &[LavalinkNodeConfig],
 ) {
@@ -163,6 +176,9 @@ pub fn write_saved_state(
         "self_mute": self_mute,
         "self_deaf": self_deaf,
         "paused": paused,
+        "public_controls": public_controls,
+        "auto_leave_empty": auto_leave_empty,
+        "default_volume": default_volume,
         "online_status": presence.online_status,
         "activity_type": presence.activity_type,
         "activity_text": presence.activity_text,

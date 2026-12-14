@@ -9,8 +9,12 @@ use std::{
 
 use tokio::sync::mpsc;
 
-use crate::config::{
-    load_saved_state, write_saved_state, Config, LavalinkNodeConfig, PresenceConfig,
+use crate::{
+    config::{load_saved_state, write_saved_state, Config, LavalinkNodeConfig, PresenceConfig},
+    music::{
+        lyrics::LyricsResult,
+        playlists::{load_playlists, sanitize_playlist_name, write_playlists, SavedPlaylist, SavedTrack},
+    },
 };
 
 const MAX_LOG_LINES: usize = 80;
@@ -55,6 +59,19 @@ pub struct Track {
     pub requested_by_id: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepTimerAction {
+    LeaveVoice,
+    StopMusic,
+}
+
+#[derive(Clone, Debug)]
+pub struct SleepTimer {
+    pub expires_at: Instant,
+    pub action: SleepTimerAction,
+    pub set_by: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum MusicCommand {
     Enqueue(Track),
@@ -64,6 +81,9 @@ pub enum MusicCommand {
     TogglePause,
     VolumeDown,
     VolumeUp,
+    SetVolume(u16),
+    Seek(u64),
+    SeekRelative(i64),
     Shuffle,
     CycleLoop,
     ToggleAutoplay,
@@ -124,6 +144,16 @@ pub struct AppState {
     pub volume: AtomicU16,
     pub loop_mode: AtomicU8, // 0 = Off, 1 = Track, 2 = Queue
     pub autoplay: AtomicBool,
+    pub public_controls: AtomicBool,
+    pub auto_leave_empty: AtomicBool,
+    pub lavalink_ping_ms: AtomicU64,
+    pub track_position_ms: AtomicU64,
+    pub track_position_at: RwLock<Option<Instant>>,
+    pub sleep_timer: RwLock<Option<SleepTimer>>,
+    pub next_cache_id: AtomicU64,
+    pub search_cache: RwLock<HashMap<u64, Vec<Track>>>,
+    pub lyrics_cache: RwLock<HashMap<u64, LyricsResult>>,
+    pub playlists: RwLock<Vec<SavedPlaylist>>,
     pub music_panel_channel_id: AtomicU64,
     pub music_panel_message_id: AtomicU64,
     pub lavalink: RwLock<Option<LavalinkSession>>,
@@ -151,6 +181,10 @@ impl AppState {
         let mute = saved.self_mute.unwrap_or(config.self_mute);
         let deaf = saved.self_deaf.unwrap_or(config.self_deaf);
         let paused = saved.paused.unwrap_or(false);
+        let public_controls = saved.public_controls.unwrap_or(config.public_controls);
+        let auto_leave_empty = saved.auto_leave_empty.unwrap_or(false);
+        let default_volume = saved.default_volume.unwrap_or(100);
+        let loaded_playlists = load_playlists();
         let presence = PresenceConfig {
             online_status: saved
                 .online_status
@@ -195,9 +229,19 @@ impl AppState {
             music_queue: RwLock::new(VecDeque::new()),
             music_history: RwLock::new(VecDeque::new()),
             music_paused: AtomicBool::new(false),
-            volume: AtomicU16::new(100),
+            volume: AtomicU16::new(default_volume),
             loop_mode: AtomicU8::new(0),
             autoplay: AtomicBool::new(false),
+            public_controls: AtomicBool::new(public_controls),
+            auto_leave_empty: AtomicBool::new(auto_leave_empty),
+            lavalink_ping_ms: AtomicU64::new(0),
+            track_position_ms: AtomicU64::new(0),
+            track_position_at: RwLock::new(None),
+            sleep_timer: RwLock::new(None),
+            next_cache_id: AtomicU64::new(1),
+            search_cache: RwLock::new(HashMap::new()),
+            lyrics_cache: RwLock::new(HashMap::new()),
+            playlists: RwLock::new(loaded_playlists),
             music_panel_channel_id: AtomicU64::new(0),
             music_panel_message_id: AtomicU64::new(0),
             lavalink: RwLock::new(None),
@@ -242,6 +286,9 @@ impl AppState {
             self.is_muted(),
             self.is_deafened(),
             self.is_paused(),
+            self.is_public_controls(),
+            self.auto_leave_empty(),
+            self.volume_percent(),
             &p,
             &custom_nodes,
         );
@@ -532,6 +579,339 @@ impl AppState {
         let next = !self.autoplay.load(Ordering::Relaxed);
         self.autoplay.store(next, Ordering::Relaxed);
         next
+    }
+
+    pub fn is_public_controls(&self) -> bool {
+        self.public_controls.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle_public_controls(&self) -> bool {
+        let next = !self.public_controls.load(Ordering::Relaxed);
+        self.public_controls.store(next, Ordering::Relaxed);
+        self.persist_state();
+        next
+    }
+
+    pub fn auto_leave_empty(&self) -> bool {
+        self.auto_leave_empty.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle_auto_leave_empty(&self) -> bool {
+        let next = !self.auto_leave_empty.load(Ordering::Relaxed);
+        self.auto_leave_empty.store(next, Ordering::Relaxed);
+        self.persist_state();
+        next
+    }
+
+    pub fn cycle_default_volume(&self) -> u16 {
+        let cur = self.volume_percent();
+        let next = match cur {
+            0..=59 => 75,
+            60..=89 => 100,
+            _ => 50,
+        };
+        self.volume.store(next, Ordering::Relaxed);
+        self.persist_state();
+        next
+    }
+
+    pub fn set_volume_percent(&self, vol: u16) -> u16 {
+        let clamped = vol.clamp(10, 150);
+        self.volume.store(clamped, Ordering::Relaxed);
+        clamped
+    }
+
+    pub fn set_lavalink_ping(&self, ms: u64) {
+        self.lavalink_ping_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn lavalink_ping_ms(&self) -> Option<u64> {
+        let v = self.lavalink_ping_ms.load(Ordering::Relaxed);
+        if v == 0 { None } else { Some(v) }
+    }
+
+    pub fn set_track_position(&self, pos_ms: u64) {
+        self.track_position_ms.store(pos_ms, Ordering::Relaxed);
+        if let Ok(mut guard) = self.track_position_at.write() {
+            *guard = Some(Instant::now());
+        }
+    }
+
+    pub fn reset_track_position(&self) {
+        self.track_position_ms.store(0, Ordering::Relaxed);
+        if let Ok(mut guard) = self.track_position_at.write() {
+            *guard = None;
+        }
+    }
+
+    pub fn current_position_ms(&self) -> u64 {
+        let base = self.track_position_ms.load(Ordering::Relaxed);
+        if self.current_track().is_none() || self.is_music_paused() {
+            return base;
+        }
+        let elapsed = self
+            .track_position_at
+            .read()
+            .ok()
+            .and_then(|g| g.map(|t| t.elapsed().as_millis() as u64))
+            .unwrap_or(0);
+        let raw = base.saturating_add(elapsed);
+        if let Some(dur) = self.current_track().and_then(|t| t.duration_secs) {
+            raw.min(dur.saturating_mul(1000))
+        } else {
+            raw
+        }
+    }
+
+    pub fn set_sleep_timer(&self, minutes: u64, action: SleepTimerAction, set_by: String) -> SleepTimer {
+        let timer = SleepTimer {
+            expires_at: Instant::now() + std::time::Duration::from_secs(minutes.saturating_mul(60)),
+            action,
+            set_by,
+        };
+        if let Ok(mut guard) = self.sleep_timer.write() {
+            *guard = Some(timer.clone());
+        }
+        timer
+    }
+
+    pub fn clear_sleep_timer(&self) -> bool {
+        if let Ok(mut guard) = self.sleep_timer.write() {
+            return guard.take().is_some();
+        }
+        false
+    }
+
+    pub fn get_sleep_timer(&self) -> Option<SleepTimer> {
+        self.sleep_timer.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn cache_search(&self, tracks: Vec<Track>) -> u64 {
+        let id = self.next_cache_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.search_cache.write() {
+            if map.len() >= 12 {
+                if let Some(&oldest) = map.keys().min() {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(id, tracks);
+        }
+        id
+    }
+
+    pub fn get_search_track(&self, search_id: u64, idx: usize) -> Option<Track> {
+        self.search_cache
+            .read()
+            .ok()?
+            .get(&search_id)?
+            .get(idx)
+            .cloned()
+    }
+
+    pub fn cache_lyrics(&self, res: LyricsResult) -> u64 {
+        let id = self.next_cache_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.lyrics_cache.write() {
+            if map.len() >= 8 {
+                if let Some(&oldest) = map.keys().min() {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(id, res);
+        }
+        id
+    }
+
+    pub fn get_lyrics(&self, lyrics_id: u64) -> Option<LyricsResult> {
+        self.lyrics_cache.read().ok()?.get(&lyrics_id).cloned()
+    }
+
+    pub fn list_playlists(&self) -> Vec<SavedPlaylist> {
+        self.playlists
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn save_current_playlist(&self, raw_name: &str, saved_by: String) -> Result<(String, usize), String> {
+        let name = sanitize_playlist_name(raw_name);
+        if name.is_empty() {
+            return Err("Nama playlist tidak boleh kosong.".to_string());
+        }
+
+        let mut tracks = Vec::new();
+        if let Some(cur) = self.current_track() {
+            tracks.push(SavedTrack::from_track(&cur));
+        }
+        for t in self.queue_snapshot() {
+            if tracks.len() >= 50 {
+                break;
+            }
+            tracks.push(SavedTrack::from_track(&t));
+        }
+        if tracks.is_empty() {
+            return Err("Tidak ada lagu yang sedang diputar atau di antrean untuk disimpan.".to_string());
+        }
+
+        let count = tracks.len();
+        if let Ok(mut guard) = self.playlists.write() {
+            guard.retain(|p| !p.name.eq_ignore_ascii_case(&name));
+            guard.insert(
+                0,
+                SavedPlaylist {
+                    name: name.clone(),
+                    saved_by,
+                    tracks,
+                },
+            );
+            if guard.len() > 25 {
+                guard.truncate(25);
+            }
+            write_playlists(&guard);
+        }
+        Ok((name, count))
+    }
+
+    pub fn get_playlist_by_name(&self, name: &str) -> Option<SavedPlaylist> {
+        let target = name.trim();
+        self.playlists
+            .read()
+            .ok()?
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(target))
+            .cloned()
+    }
+
+    pub fn delete_playlist(&self, name: &str) -> bool {
+        let target = name.trim();
+        if let Ok(mut guard) = self.playlists.write() {
+            let before = guard.len();
+            guard.retain(|p| !p.name.eq_ignore_ascii_case(target));
+            if guard.len() != before {
+                write_playlists(&guard);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn human_count_in_channel(&self, guild_id: u64, channel_id: u64) -> usize {
+        let bot_id = self.bot_id.read().ok().and_then(|g| *g);
+        self.user_voice_channels
+            .read()
+            .map(|m| {
+                m.iter()
+                    .filter(|(&(gid, uid), &cid)| {
+                        gid == guild_id && cid == channel_id && Some(uid) != bot_id
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+}
+
+pub fn format_mm_ss(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Parses timestamps like `90`, `1:30`, `1:02:05`, `1m30s`, `+15`, `-15`.
+/// Returns `Ok((is_relative, signed_seconds))`.
+pub fn parse_seek_input(raw: &str) -> Result<(bool, i64), String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("Masukkan waktu tujuan, contoh: `1:30`, `90`, `+15`, atau `-15`.".to_string());
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('+') {
+        let secs = parse_absolute_secs(rest)?;
+        return Ok((true, secs as i64));
+    }
+    if let Some(rest) = trimmed.strip_prefix('-') {
+        let secs = parse_absolute_secs(rest)?;
+        return Ok((true, -(secs as i64)));
+    }
+
+    let secs = parse_absolute_secs(&trimmed)?;
+    Ok((false, secs as i64))
+}
+
+fn parse_absolute_secs(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    if s.contains(':') {
+        let parts: Vec<&str> = s.split(':').collect();
+        if parts.len() == 2 {
+            let m: u64 = parts[0]
+                .parse()
+                .map_err(|_| format!("Format waktu `{s}` tidak valid (contoh: `1:30`)."))?;
+            let sec: u64 = parts[1]
+                .parse()
+                .map_err(|_| format!("Format waktu `{s}` tidak valid (contoh: `1:30`)."))?;
+            return Ok(m.saturating_mul(60).saturating_add(sec));
+        } else if parts.len() == 3 {
+            let h: u64 = parts[0]
+                .parse()
+                .map_err(|_| format!("Format waktu `{s}` tidak valid."))?;
+            let m: u64 = parts[1]
+                .parse()
+                .map_err(|_| format!("Format waktu `{s}` tidak valid."))?;
+            let sec: u64 = parts[2]
+                .parse()
+                .map_err(|_| format!("Format waktu `{s}` tidak valid."))?;
+            return Ok(h
+                .saturating_mul(3600)
+                .saturating_add(m.saturating_mul(60))
+                .saturating_add(sec));
+        }
+        return Err(format!("Format waktu `{s}` tidak valid (contoh: `1:30`)."));
+    }
+
+    if let Ok(sec) = s.parse::<u64>() {
+        return Ok(sec);
+    }
+
+    // Parse compact forms like `1m30s`, `2m`, `45s`, `1h5m`
+    let mut total: u64 = 0;
+    let mut num_buf = String::new();
+    let mut matched_any = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+        } else if matches!(ch, 'h' | 'm' | 's') && !num_buf.is_empty() {
+            let n: u64 = num_buf
+                .parse()
+                .map_err(|_| format!("Format waktu `{s}` tidak valid."))?;
+            num_buf.clear();
+            matched_any = true;
+            match ch {
+                'h' => total = total.saturating_add(n.saturating_mul(3600)),
+                'm' => total = total.saturating_add(n.saturating_mul(60)),
+                's' => total = total.saturating_add(n),
+                _ => {}
+            }
+        } else {
+            return Err(format!(
+                "Format waktu `{s}` tidak valid. Contoh: `1:30`, `90`, `2m15s`, `+15`, atau `-15`."
+            ));
+        }
+    }
+    if !num_buf.is_empty() {
+        if let Ok(n) = num_buf.parse::<u64>() {
+            total = total.saturating_add(n);
+            matched_any = true;
+        }
+    }
+    if matched_any {
+        Ok(total)
+    } else {
+        Err(format!(
+            "Format waktu `{s}` tidak valid. Contoh: `1:30`, `90`, `+15`, atau `-15`."
+        ))
     }
 }
 

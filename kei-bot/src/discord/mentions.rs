@@ -5,6 +5,10 @@ use serde_json::{json, Value};
 
 use crate::{
     discord::{
+        panels_extra::{
+            build_info_panel, build_lyrics_panel, build_playlist_panel, build_search_panel,
+            build_settings_panel, build_timer_panel,
+        },
         rest::{
             ensure_voice_for_play, send_channel_reply, user_can_control_message,
             verify_voice_channel,
@@ -16,7 +20,10 @@ use crate::{
         },
     },
     music,
-    state::{format_duration, format_track_duration, AppState, BotCommand, MusicCommand, VoiceStatus},
+    state::{
+        format_duration, format_mm_ss, format_track_duration, parse_seek_input, AppState,
+        BotCommand, MusicCommand, SleepTimerAction, VoiceStatus,
+    },
 };
 
 fn extract_channel_mention(text: &str) -> Option<u64> {
@@ -198,6 +205,187 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
                 .await;
             }
         }
+        return;
+    }
+
+    // 1b. `@Bot search <query>` / `@Bot cari <query>`
+    if let Some(rest) = cleaned
+        .strip_prefix("search ")
+        .or_else(|| cleaned.strip_prefix("Search "))
+        .or_else(|| cleaned.strip_prefix("cari "))
+        .or_else(|| cleaned.strip_prefix("Cari "))
+    {
+        let query = rest.trim();
+        match music::lavalink::search_tracks(&http, &state, query, author_name, author_id, 5).await
+        {
+            Ok(tracks) => {
+                let sid = state.cache_search(tracks.clone());
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    build_search_panel(sid, query, &tracks),
+                )
+                .await;
+            }
+            Err(err) => {
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({ "content": format!("❌ {err}") }),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // 1c. `@Bot lyrics [query]` / `@Bot lirik [query]`
+    if cleaned_lower == "lyrics"
+        || cleaned_lower == "lirik"
+        || cleaned_lower.starts_with("lyrics ")
+        || cleaned_lower.starts_with("lirik ")
+    {
+        let manual = cleaned
+            .split_once(' ')
+            .map(|(_, r)| r.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let query = match manual {
+            Some(q) => q,
+            None => match state.current_track() {
+                Some(t) => {
+                    if !t.author.is_empty() && !t.author.eq_ignore_ascii_case("Unknown Artist") {
+                        format!("{} {}", t.author, t.title)
+                    } else {
+                        t.title
+                    }
+                }
+                None => {
+                    send_channel_reply(
+                        &http,
+                        &state,
+                        channel_id,
+                        message_id,
+                        json!({ "content": "Tidak ada lagu yang sedang diputar. Ketik `/lyrics <judul>` atau `@Bot lyrics <judul>`." }),
+                    )
+                    .await;
+                    return;
+                }
+            },
+        };
+        match music::lyrics::fetch_lyrics(&http, &query).await {
+            Ok(res) => {
+                let lid = state.cache_lyrics(res.clone());
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    build_lyrics_panel(lid, &res, 0),
+                )
+                .await;
+            }
+            Err(err) => {
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({ "content": format!("❌ {err}") }),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // 1d. `@Bot seek <time>`
+    if let Some(rest) = cleaned
+        .strip_prefix("seek ")
+        .or_else(|| cleaned.strip_prefix("Seek "))
+    {
+        let Some(cur) = state.current_track() else {
+            send_channel_reply(
+                &http,
+                &state,
+                channel_id,
+                message_id,
+                json!({ "content": "Tidak ada musik yang sedang diputar." }),
+            )
+            .await;
+            return;
+        };
+        match parse_seek_input(rest) {
+            Ok((is_rel, secs)) => {
+                let target_secs = if is_rel {
+                    let cur_s = (state.current_position_ms() / 1000) as i64;
+                    let max_s = cur.duration_secs.unwrap_or(u64::MAX) as i64;
+                    (cur_s + secs).clamp(0, max_s) as u64
+                } else {
+                    secs.max(0) as u64
+                };
+                if is_rel {
+                    state.send_music(MusicCommand::SeekRelative(secs.saturating_mul(1000)));
+                } else {
+                    state.send_music(MusicCommand::Seek(target_secs.saturating_mul(1000)));
+                }
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({ "content": format!("⏩ Lompat ke durasi **`{}`**!", format_mm_ss(target_secs)) }),
+                )
+                .await;
+            }
+            Err(err) => {
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({ "content": format!("❌ {err}") }),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // 1e. `@Bot timer [minutes]`
+    if cleaned_lower == "timer" || cleaned_lower.starts_with("timer ") {
+        if let Some((_, arg)) = cleaned.split_once(' ') {
+            let a = arg.trim().to_ascii_lowercase();
+            if !user_can_control_message(&state, guild_id, &msg) {
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({ "content": "🔒 Perlu izin Owner / Admin / Manage Channels untuk mengatur Sleep Timer." }),
+                )
+                .await;
+                return;
+            }
+            if a == "cancel" || a == "off" || a == "batal" {
+                state.clear_sleep_timer();
+            } else if let Some(mins) = a
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.trim_end_matches('m').parse::<u64>().ok())
+            {
+                let act = if a.contains("stop") {
+                    SleepTimerAction::StopMusic
+                } else {
+                    SleepTimerAction::LeaveVoice
+                };
+                state.set_sleep_timer(mins.clamp(1, 480), act, author_name);
+            }
+        }
+        send_channel_reply(&http, &state, channel_id, message_id, build_timer_panel(&state)).await;
         return;
     }
 
@@ -416,6 +604,12 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         build_voice_panel(&state)
     } else if matches!(cleaned_lower.as_str(), "node" | "nodes" | "lavalink") {
         build_node_panel(&state)
+    } else if matches!(cleaned_lower.as_str(), "playlist" | "playlists" | "pl") {
+        build_playlist_panel(&state)
+    } else if matches!(cleaned_lower.as_str(), "settings" | "setting" | "config") {
+        build_settings_panel(&state)
+    } else if matches!(cleaned_lower.as_str(), "info" | "stats" | "about" | "invite") {
+        build_info_panel(&state)
     } else {
         let bot_name = state
             .bot_username

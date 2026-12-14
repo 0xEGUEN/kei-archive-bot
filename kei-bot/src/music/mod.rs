@@ -1,5 +1,7 @@
 pub mod lavalink;
+pub mod lyrics;
 pub mod player;
+pub mod playlists;
 pub mod resolver;
 pub mod spotify;
 

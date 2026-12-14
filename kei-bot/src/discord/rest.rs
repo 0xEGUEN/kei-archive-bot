@@ -99,7 +99,7 @@ pub fn user_is_owner_or_admin(state: &AppState, interaction: &Value) -> bool {
 }
 
 pub fn user_can_control_interaction(state: &AppState, interaction: &Value) -> bool {
-    if state.config.public_controls {
+    if state.is_public_controls() {
         return true;
     }
     let uid = interaction
@@ -123,7 +123,7 @@ pub fn user_can_control_interaction(state: &AppState, interaction: &Value) -> bo
 }
 
 pub fn user_can_control_message(state: &AppState, guild_id: u64, msg: &Value) -> bool {
-    if state.config.public_controls {
+    if state.is_public_controls() {
         return true;
     }
     let author_id = msg

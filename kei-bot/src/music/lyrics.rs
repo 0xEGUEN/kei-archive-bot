@@ -1,0 +1,172 @@
+use std::time::Duration;
+
+use reqwest::Client;
+use serde_json::Value;
+use tokio::time::timeout;
+
+use crate::music::lavalink::url_encode;
+
+const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
+const MAX_CHARS_PER_PAGE: usize = 1650;
+
+#[derive(Clone, Debug)]
+pub struct LyricsResult {
+    pub title: String,
+    pub artist: String,
+    pub pages: Vec<String>,
+}
+
+fn clean_song_query(raw: &str) -> String {
+    let mut s = raw.split('|').next().unwrap_or(raw).to_string();
+    // Remove common bracketed video/audio noise
+    for (open, close) in [('(', ')'), ('[', ']'), ('【', '】')] {
+        while let (Some(i), Some(j)) = (s.find(open), s.find(close)) {
+            if j > i {
+                s.replace_range(i..=j, " ");
+            } else {
+                break;
+            }
+        }
+    }
+    for noise in [
+        "Nightcore - ",
+        "nightcore - ",
+        "Nightcore ",
+        "nightcore ",
+        "Official Music Video",
+        "Official Video",
+        "Official Audio",
+        "Lyrics",
+        "Lyric Video",
+        "Subtitles",
+        "HD",
+        "4K",
+    ] {
+        s = s.replace(noise, " ");
+    }
+    let cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.len() >= 2 {
+        cleaned
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn strip_synced_timestamps(synced: &str) -> String {
+    synced
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                if let Some(end) = trimmed.find(']') {
+                    return trimmed[end + 1..].trim();
+                }
+            }
+            trimmed
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn paginate_lyrics(text: &str) -> Vec<String> {
+    let mut pages = Vec::new();
+    let mut current = String::new();
+
+    for line in text.lines() {
+        let addition = if current.is_empty() {
+            line.to_string()
+        } else {
+            format!("\n{line}")
+        };
+
+        if !current.is_empty() && current.len() + addition.len() > MAX_CHARS_PER_PAGE {
+            pages.push(current.trim().to_string());
+            current = line.to_string();
+        } else {
+            current.push_str(&addition);
+        }
+    }
+
+    if !current.trim().is_empty() {
+        pages.push(current.trim().to_string());
+    }
+
+    if pages.is_empty() {
+        pages.push("*Lirik kosong.*".to_string());
+    }
+
+    pages
+}
+
+pub async fn fetch_lyrics(http: &Client, raw_query: &str) -> Result<LyricsResult, String> {
+    let cleaned = clean_song_query(raw_query);
+    if cleaned.is_empty() {
+        return Err("Masukkan judul lagu atau putar lagu dulu sebelum mencari lirik.".to_string());
+    }
+
+    let url = format!("{LRCLIB_SEARCH_URL}?q={}", url_encode(&cleaned));
+    let resp = timeout(
+        Duration::from_secs(10),
+        http.get(&url)
+            .header("User-Agent", "kei-archive-bot/1.0 (https://github.com/0xEGUEN/kei-archive-bot)")
+            .send(),
+    )
+    .await
+    .map_err(|_| "Pencarian lirik timeout (LRCLIB). Coba lagi sebentar.".to_string())?
+    .map_err(|e| format!("Gagal menghubungi server lirik: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Server lirik membalas HTTP {}.", resp.status()));
+    }
+
+    let items = timeout(Duration::from_secs(8), resp.json::<Value>())
+        .await
+        .map_err(|_| "Timeout membaca data lirik.".to_string())?
+        .map_err(|e| format!("Gagal parsing respons lirik: {e}"))?;
+
+    let arr = items
+        .as_array()
+        .ok_or_else(|| "Format respons lirik tidak sesuai.".to_string())?;
+
+    for item in arr {
+        let plain = item
+            .get("plainLyrics")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let synced = item
+            .get("syncedLyrics")
+            .and_then(Value::as_str)
+            .map(strip_synced_timestamps)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let Some(body) = plain.or(synced) else {
+            continue;
+        };
+
+        let title = item
+            .get("trackName")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or(&cleaned)
+            .to_string();
+        let artist = item
+            .get("artistName")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown Artist")
+            .to_string();
+
+        return Ok(LyricsResult {
+            title,
+            artist,
+            pages: paginate_lyrics(&body),
+        });
+    }
+
+    Err(format!(
+        "Lirik untuk **`{cleaned}`** tidak ditemukan. Coba ketik judul yang lebih singkat lewat `/lyrics <judul>`."
+    ))
+}

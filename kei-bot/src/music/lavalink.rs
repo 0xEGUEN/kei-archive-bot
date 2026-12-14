@@ -443,14 +443,24 @@ async fn run_node_session(
                                         .pointer("/state/connected")
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false);
+                                    let ping = val
+                                        .pointer("/state/ping")
+                                        .and_then(Value::as_i64)
+                                        .unwrap_or(-1);
+                                    if ping > 0 {
+                                        state.set_lavalink_ping(ping as u64);
+                                    }
+                                    if let Some(pos_ms) =
+                                        val.pointer("/state/position").and_then(Value::as_u64)
+                                    {
+                                        if state.current_track().is_some() {
+                                            state.set_track_position(pos_ms);
+                                        }
+                                    }
                                     let was_connected = state.is_lavalink_voice_connected();
                                     state.set_lavalink_voice_connected(connected);
                                     if connected {
                                         if !was_connected {
-                                            let ping = val
-                                                .pointer("/state/ping")
-                                                .and_then(Value::as_i64)
-                                                .unwrap_or(-1);
                                             state.log(format!(
                                                 "[Lavalink] Voice connected on {} (ping={}ms).",
                                                 node.name, ping
@@ -546,7 +556,7 @@ async fn run_node_session(
     }
 }
 
-fn url_encode(input: &str) -> String {
+pub fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 3);
     for b in input.bytes() {
         match b {
@@ -739,6 +749,76 @@ pub async fn search_alternative_source(
     None
 }
 
+pub async fn search_tracks(
+    http: &Client,
+    state: &AppState,
+    raw_query: &str,
+    requested_by: String,
+    requested_by_id: Option<u64>,
+    limit: usize,
+) -> Result<Vec<Track>, String> {
+    let session = state.active_lavalink().ok_or_else(|| {
+        "Lavalink sedang menghubungkan ke node... coba lagi sebentar.".to_string()
+    })?;
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return Err("Masukkan kata kunci pencarian lagu.".to_string());
+    }
+
+    let prefixes: Vec<String> = if query.starts_with("http://") || query.starts_with("https://") {
+        vec![query.to_string()]
+    } else {
+        vec![format!("ytsearch:{query}"), format!("scsearch:{query}")]
+    };
+
+    for identifier in prefixes {
+        let Ok(val) = load_tracks_raw(http, &session, &identifier).await else {
+            continue;
+        };
+        let load_type = val.get("loadType").and_then(Value::as_str).unwrap_or("empty");
+        let mut tracks = Vec::new();
+        match load_type {
+            "search" => {
+                if let Some(arr) = val.get("data").and_then(Value::as_array) {
+                    for item in arr.iter().take(limit) {
+                        if let Some(t) =
+                            parse_lavalink_track(item, requested_by.clone(), requested_by_id)
+                        {
+                            tracks.push(t);
+                        }
+                    }
+                }
+            }
+            "track" => {
+                if let Some(item) = val.get("data") {
+                    if let Some(t) =
+                        parse_lavalink_track(item, requested_by.clone(), requested_by_id)
+                    {
+                        tracks.push(t);
+                    }
+                }
+            }
+            "playlist" => {
+                if let Some(arr) = val.pointer("/data/tracks").and_then(Value::as_array) {
+                    for item in arr.iter().take(limit) {
+                        if let Some(t) =
+                            parse_lavalink_track(item, requested_by.clone(), requested_by_id)
+                        {
+                            tracks.push(t);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+    }
+
+    Err(format!("Tidak ada hasil pencarian untuk `{query}`."))
+}
+
 pub async fn load_tracks(
     http: &Client,
     state: &AppState,
@@ -917,6 +997,18 @@ pub async fn set_volume(
         return Ok(());
     };
     patch_player(http, &session, guild_id, json!({ "volume": volume })).await
+}
+
+pub async fn seek_player(
+    http: &Client,
+    state: &AppState,
+    guild_id: u64,
+    position_ms: u64,
+) -> Result<(), String> {
+    let Some(session) = state.active_lavalink() else {
+        return Err("Lavalink belum terhubung.".to_string());
+    };
+    patch_player(http, &session, guild_id, json!({ "position": position_ms })).await
 }
 
 pub async fn destroy_player(http: &Client, state: &AppState, guild_id: u64) {

@@ -56,6 +56,7 @@ async fn main() {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     dashboard::spawn_dashboard_server(Arc::clone(&state), http.clone(), shutdown_rx.clone());
+    discord::spawn_background_timers(Arc::clone(&state), shutdown_rx.clone());
     music::spawn_lavalink_manager(
         Arc::clone(&state),
         http.clone(),

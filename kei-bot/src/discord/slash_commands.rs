@@ -46,6 +46,106 @@ pub fn guild_commands_schema() -> Value {
             "type": 1
         },
         {
+            "name": "search",
+            "description": "Cari lagu dan pilih dari 5 hasil terbaik (YouTube / SoundCloud)",
+            "type": 1,
+            "options": [
+                {
+                    "name": "query",
+                    "description": "Judul lagu atau artis yang ingin dicari",
+                    "type": 3,
+                    "required": true
+                }
+            ]
+        },
+        {
+            "name": "lyrics",
+            "description": "Tampilkan lirik lagu yang sedang diputar atau berdasarkan judul",
+            "type": 1,
+            "options": [
+                {
+                    "name": "query",
+                    "description": "Judul lagu (kosongkan untuk lagu yang sedang diputar)",
+                    "type": 3,
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "seek",
+            "description": "Lompat ke durasi tertentu (contoh: 1:30, 90, +15, -15)",
+            "type": 1,
+            "options": [
+                {
+                    "name": "time",
+                    "description": "Waktu tujuan (contoh: 1:30, 90, +15, -15)",
+                    "type": 3,
+                    "required": true
+                }
+            ]
+        },
+        {
+            "name": "playlist",
+            "description": "Kelola & putar playlist favorit yang tersimpan permanen",
+            "type": 1,
+            "options": [
+                {
+                    "name": "action",
+                    "description": "Aksi playlist (default: buka panel daftar)",
+                    "type": 3,
+                    "required": false,
+                    "choices": [
+                        { "name": "Buka Panel / Daftar", "value": "list" },
+                        { "name": "Simpan Antrean Saat Ini", "value": "save" },
+                        { "name": "Putar Playlist Tersimpan", "value": "load" },
+                        { "name": "Hapus Playlist", "value": "delete" }
+                    ]
+                },
+                {
+                    "name": "name",
+                    "description": "Nama playlist (wajib untuk save / load / delete)",
+                    "type": 3,
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "timer",
+            "description": "Pasang Sleep Timer (otomatis stop musik / keluar voice)",
+            "type": 1,
+            "options": [
+                {
+                    "name": "minutes",
+                    "description": "Durasi dalam menit (1–480, kosongkan untuk buka panel tombol cepat)",
+                    "type": 4,
+                    "required": false,
+                    "min_value": 1,
+                    "max_value": 480
+                },
+                {
+                    "name": "action",
+                    "description": "Aksi saat timer habis (default: leave)",
+                    "type": 3,
+                    "required": false,
+                    "choices": [
+                        { "name": "Keluar Voice & Stop Musik", "value": "leave" },
+                        { "name": "Stop Musik (Tetap di Voice)", "value": "stop" },
+                        { "name": "Batalkan Timer Aktif", "value": "cancel" }
+                    ]
+                }
+            ]
+        },
+        {
+            "name": "settings",
+            "description": "[Admin/Owner] Atur Public Controls, 24/7 vs Auto-Leave, & Volume Default",
+            "type": 1
+        },
+        {
+            "name": "info",
+            "description": "Lihat statistik bot (ping, uptime, node, server) & tombol Invite",
+            "type": 1
+        },
+        {
             "name": "status",
             "description": "[Admin/Owner] Ubah custom status bot (Listening to / Playing / Watching)",
             "type": 1,
@@ -159,7 +259,7 @@ pub async fn register_guild_commands(
     match put_json_with_retry(http, &state.config.token, &url, &body).await {
         Ok(resp) if resp.status().is_success() => {
             state.log(format!(
-                "[Discord UI] Slash commands (/voice, /leave, /play, /skip, /stop, /queue, /node, /status, /help) synced on guild {guild_id}."
+                "[Discord UI] Slash commands (/voice, /leave, /play, /search, /lyrics, /seek, /playlist, /timer, /skip, /stop, /queue, /node, /settings, /info, /status, /help) synced on guild {guild_id}."
             ));
         }
         Ok(resp) => {

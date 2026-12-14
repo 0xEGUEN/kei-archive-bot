@@ -4,12 +4,12 @@ use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::{
-    discord::rest::DISCORD_API,
+    discord::{panels_extra::build_progress_bar, rest::DISCORD_API},
     music::lavalink,
     state::{format_duration, format_track_duration, AppState, VoiceStatus},
 };
 
-pub const MENU_HUB_TOTAL_PAGES: usize = 4;
+pub const MENU_HUB_TOTAL_PAGES: usize = 5;
 
 pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
     let page = raw_page.min(MENU_HUB_TOTAL_PAGES - 1);
@@ -49,10 +49,10 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
 
     let (title, color, description, fields) = match page {
         0 => (
-            "🏠 Halaman 1/4 — Ringkasan & Navigasi",
+            "🏠 Halaman 1/5 — Ringkasan & Navigasi",
             0x5865F2u32,
             format!(
-                "Selamat datang di menu interaktif **{bot_name}**!\nGunakan tombol **◀️ Prev / Next ▶️** di bawah untuk melihat semua halaman menu, atau langsung klik shortcut panel di baris ke-2."
+                "Selamat datang di menu interaktif **{bot_name}**!\nGunakan tombol **◀️ Prev / Next ▶️** di bawah untuk melihat semua fitur, atau langsung klik shortcut panel di baris ke-2."
             ),
             json!([
                 { "name": "Status Voice", "value": status_short, "inline": true },
@@ -61,81 +61,97 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                 { "name": "Node Lavalink", "value": format!("{node_name} • Vol `{}%`", state.volume_percent()), "inline": false },
                 {
                     "name": "📑 Daftar Isi Halaman",
-                    "value": "• **Hal 1:** 🏠 Ringkasan & Status Bot\n• **Hal 2:** 🎧 Menu Voice (Always-On 24/7)\n• **Hal 3:** 🎵 Menu Music Player (YouTube / Spotify / SoundCloud)\n• **Hal 4:** 🌐 Menu Lavalink Node, Admin & Web Panel",
+                    "value": "• **Hal 1:** 🏠 Ringkasan & Status Bot\n• **Hal 2:** 🎧 Voice 24/7, Leave & Sleep Timer\n• **Hal 3:** 🎵 Music, Search, Seek & Lyrics\n• **Hal 4:** 💾 Saved Playlists & Lavalink Nodes\n• **Hal 5:** ⚙️ Settings, Info, Admin & Web Panel",
                     "inline": false
                 }
             ]),
         ),
         1 => (
-            "🎧 Halaman 2/4 — Menu Voice (Always-On 24/7)",
+            "🎧 Halaman 2/5 — Voice 24/7, Leave & Sleep Timer",
             0x2ECC71u32,
-            "Kontrol bot agar tetap standby 24/7 di voice channel pilihanmu (auto-reconnect & DAVE E2EE).".to_string(),
+            "Kontrol voice Always-On 24/7 (auto-reconnect & DAVE E2EE) serta jadwal tidur otomatis.".to_string(),
             json!([
                 {
                     "name": "Slash Commands",
-                    "value": "• `/voice` — Buka Voice Control Panel (tombol Join, Leave, Mute, Deafen & dropdown pindah channel)\n• `/leave` — Keluarkan bot dari voice channel & hentikan musik (jeda Always-On)",
+                    "value": "• `/voice` — Buka Voice Panel (Join, Leave, Mute, Deafen & dropdown pindah channel)\n• `/leave` — Keluarkan bot dari voice channel & hentikan musik\n• `/timer [menit] [aksi]` — Buka Sleep Timer atau pasang timer otomatis stop/leave (misal `/timer 30`)",
                     "inline": false
                 },
                 {
                     "name": "Shortcut Tag Bot",
                     "value": format!(
-                        "• `@{bot_name} #nama-voice` — Langsung pindah & stay di voice channel tersebut\n• `@{bot_name} join` — Ikut masuk ke voice channel tempat kamu berada\n• `@{bot_name} leave` (atau `dc` / `keluar`) — Keluar dari voice channel\n• `@{bot_name} voice` — Buka Voice Panel cepat\n• `@{bot_name} ping` — Cek latensi & status bot"
+                        "• `@{bot_name} #nama-voice` — Langsung pindah & stay di voice channel tersebut\n• `@{bot_name} join` — Ikut masuk ke voice channel tempat kamu berada\n• `@{bot_name} leave` (atau `dc` / `keluar`) — Keluar dari voice channel\n• `@{bot_name} timer 30` — Pasang sleep timer 30 menit (atau `@{bot_name} timer` buka panel)"
                     ),
-                    "inline": false
-                },
-                {
-                    "name": "Tips",
-                    "value": "Channel terakhir otomatis tersimpan di `.bin/state.json`, jadi setelah restart bot otomatis balik ke channel yang sama.",
                     "inline": false
                 }
             ]),
         ),
         2 => (
-            "🎵 Halaman 3/4 — Menu Music Player (Lavalink)",
+            "🎵 Halaman 3/5 — Music, Search, Seek & Lyrics",
             0x9B59B6u32,
-            "Putar musik dari **YouTube, YouTube Music, Spotify (track/album/playlist), SoundCloud, Deezer**, atau pencarian judul langsung.".to_string(),
+            "Putar musik dari **YouTube, YT Music, Spotify (track/album/playlist), SoundCloud, Deezer**, cari lagu, lompat durasi, dan baca lirik.".to_string(),
             json!([
                 {
                     "name": "Slash Commands",
-                    "value": "• `/play <judul / link>` — Putar lagu atau tambahkan ke antrean\n• `/skip` — Lewati lagu yang sedang diputar\n• `/stop` — Hentikan musik & kosongkan antrean (tetap stay di voice)\n• `/queue` — Lihat lagu yang sedang diputar & daftar antrean",
+                    "value": "• `/play <judul / link>` — Putar lagu atau tambahkan ke antrean\n• `/search <judul>` — Tampilkan 5 pilihan hasil lagu dalam dropdown\n• `/seek <waktu>` — Lompat ke durasi (contoh: `1:30`, `90`, `+15`, `-15`)\n• `/lyrics [judul]` — Tampilkan lirik lagu yang sedang diputar / judul tertentu\n• `/skip` • `/stop` • `/queue` — Lewati, hentikan, atau lihat daftar antrean",
                     "inline": false
                 },
                 {
                     "name": "Shortcut Tag Bot",
                     "value": format!(
-                        "• `@{bot_name} play <judul / link>` (atau `p <judul>`)\n• `@{bot_name} skip` • `back` • `pause` • `stop` • `queue` • `np`"
+                        "• `@{bot_name} play <judul/link>` • `@{bot_name} search <judul>`\n• `@{bot_name} seek 1:30` • `@{bot_name} lyrics [judul]`\n• `@{bot_name} skip` • `back` • `pause` • `stop` • `queue` • `np`"
                     ),
                     "inline": false
                 },
                 {
                     "name": "Tombol Interaktif MUSIC PANEL",
-                    "value": "Baris 1: `🔉 Down` `⏮️ Back` `⏸️ Pause` `⏭️ Skip` `🔊 Up`\nBaris 2: `🔀 Shuffle` `🔁 Loop` `⏹️ Stop` `♾️ AutoPlay` `📜 Playlist`",
+                    "value": "Baris 1: `🔉 Down` `⏮️ Back` `⏸️ Pause` `⏭️ Skip` `🔊 Up`\nBaris 2: `🔀 Shuffle` `🔁 Loop` `⏹️ Stop` `♾️ AutoPlay` `📜 Playlist`\nBaris 3: `⏪ -15s` `⏩ +15s` `🎤 Lyrics` `💾 Save` `📖 Menu`",
+                    "inline": false
+                }
+            ]),
+        ),
+        3 => (
+            "💾 Halaman 4/5 — Saved Playlists & Lavalink Nodes",
+            0x1DB954u32,
+            "Simpan playlist favoritmu secara permanen dan kelola server audio Lavalink v4.".to_string(),
+            json!([
+                {
+                    "name": "Saved Playlists (`/playlist`)",
+                    "value": format!(
+                        "• `/playlist` atau `@{bot_name} playlist` — Buka panel playlist tersimpan (klik dropdown langsung putar / hapus!)\n• `/playlist action:save name:<nama>` — Simpan lagu & antrean saat ini\n• `/playlist action:load name:<nama>` — Putar playlist tersimpan\n• `/playlist action:delete name:<nama>` — Hapus playlist"
+                    ),
+                    "inline": false
+                },
+                {
+                    "name": "Server Audio Lavalink (`/node`)",
+                    "value": format!(
+                        "• `/node` atau `@{bot_name} node` — Cek node aktif & ganti lewat dropdown\n• Klik **`➕ Tambah Node`** untuk input server Lavalink sendiri (otomatis dites & disimpan!)"
+                    ),
                     "inline": false
                 }
             ]),
         ),
         _ => (
-            "🌐 Halaman 4/4 — Lavalink Node, Admin & Web Panel",
+            "⚙️ Halaman 5/5 — Settings, Info, Admin & Web Panel",
             0xE67E22u32,
-            "Atur server audio Lavalink, custom status bot, sinkronisasi slash command, dan kontrol via Web Dashboard.".to_string(),
+            "Atur perilaku bot secara live tanpa bongkar `.env`, lihat statistik, dan kontrol via browser.".to_string(),
             json!([
                 {
-                    "name": "Server Audio Lavalink",
+                    "name": "Statistik & Pengaturan Live",
                     "value": format!(
-                        "• `/node` atau `@{bot_name} node` — Buka panel Node Lavalink\n• Klik **`➕ Tambah Node`** untuk input server Lavalink sendiri (Host, Port, Password, SSL — otomatis dites & disimpan!)\n• Klik **`🔄 Pindah Node`** atau pilih lewat dropdown kalau audio terasa lag"
+                        "• `/info` atau `@{bot_name} info` — Lihat ping Gateway & Lavalink, uptime, server aktif, & tombol **➕ Invite Bot**\n• `/settings` atau `@{bot_name} settings` — Toggle **Public Controls**, **24/7 vs Auto-Leave**, Default Volume, & Sync Slash Commands"
                     ),
                     "inline": false
                 },
                 {
-                    "name": "Khusus Admin / Owner",
+                    "name": "Khusus Owner / Admin",
                     "value": format!(
-                        "• `/status <text> [type] [online]` — Ubah status bot (*Listening to / Playing / Watching / Competing*)\n• `@{bot_name} resetcmd` — Reset & sinkronisasi ulang semua slash command di server"
+                        "• `/status <text> [type] [online]` — Ubah custom status bot (*Listening to / Playing / Watching*)\n• `@{bot_name} resetcmd` — Reset & sinkronisasi ulang semua slash command"
                     ),
                     "inline": false
                 },
                 {
                     "name": "Web Dashboard",
-                    "value": "Buka alamat IP:PORT server Pterodactyl di browser untuk kontrol Voice, Music, Invite Bot, Admin Presence, & Live Console Log.",
+                    "value": "Buka `IP:PORT` Pterodactyl di browser untuk kontrol Voice, Music, Invite Bot, Admin Presence, & Live Console Log.",
                     "inline": false
                 }
             ]),
@@ -207,26 +223,32 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                     {
                         "type": 2,
                         "style": 2,
-                        "label": "🎛️ Voice Panel",
+                        "label": "🎛️ Voice",
                         "custom_id": "voice:refresh"
                     },
                     {
                         "type": 2,
                         "style": 2,
-                        "label": "🎵 Music Panel",
+                        "label": "🎵 Music",
                         "custom_id": "mp:refresh"
                     },
                     {
                         "type": 2,
                         "style": 2,
-                        "label": "🌐 Node Panel",
-                        "custom_id": "node:refresh"
+                        "label": "💾 Playlist",
+                        "custom_id": "pl:refresh"
                     },
                     {
                         "type": 2,
                         "style": 2,
-                        "label": "📜 Queue",
-                        "custom_id": "mp:queue"
+                        "label": "⏱️ Timer",
+                        "custom_id": "timer:refresh"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "📊 Info",
+                        "custom_id": "info:refresh"
                     }
                 ]
             }
@@ -556,6 +578,7 @@ pub fn build_music_panel(state: &AppState) -> Value {
                 None => format!("`{}`", t.requested_by),
             };
             let dur = format_track_duration(t.duration_secs);
+            let progress = build_progress_bar(state.current_position_ms(), t.duration_secs);
             let status_note = if paused { "⏸️ Paused • " } else { "" };
             let footer_text = format!(
                 "{status_note}Vol: {vol}% • Loop: {loop_label} • AutoPlay: {} • Antrean: {queue_len} • Node: {node_label}",
@@ -565,7 +588,7 @@ pub fn build_music_panel(state: &AppState) -> Value {
             let e = json!({
                 "author": author_obj,
                 "color": if paused { 0xF1C40Fu32 } else { 0x2B2D31u32 },
-                "description": format!("💿 [`{}`]({})", t.title.replace('`', "'"), t.webpage_url),
+                "description": format!("💿 [`{}`]({})\n{progress}", t.title.replace('`', "'"), t.webpage_url),
                 "fields": [
                     {
                         "name": "👤 Requested By",
@@ -685,6 +708,45 @@ pub fn build_music_panel(state: &AppState) -> Value {
                         "style": 2,
                         "label": format!("📜 Playlist ({queue_len})"),
                         "custom_id": "mp:queue"
+                    }
+                ]
+            },
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "⏪ -15s",
+                        "custom_id": "mp:seek_back",
+                        "disabled": !has_music
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "⏩ +15s",
+                        "custom_id": "mp:seek_fwd",
+                        "disabled": !has_music
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🎤 Lyrics",
+                        "custom_id": "mp:lyrics",
+                        "disabled": !has_music
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "💾 Save",
+                        "custom_id": "pl:save_modal",
+                        "disabled": !has_music && queue_len == 0
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "📖 Menu",
+                        "custom_id": "menu:page:0"
                     }
                 ]
             }

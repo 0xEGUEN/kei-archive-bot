@@ -6,17 +6,25 @@ use serde_json::{json, Value};
 use crate::{
     config::{activity_type_label, parse_activity_type, LavalinkNodeConfig, PresenceConfig},
     discord::{
+        panels_extra::{
+            build_info_panel, build_lyrics_panel, build_playlist_panel, build_save_playlist_modal,
+            build_search_panel, build_settings_panel, build_timer_panel,
+        },
         rest::{
             edit_original_interaction, ensure_voice_for_play, send_interaction_callback,
             user_can_control_interaction, user_is_owner_or_admin,
         },
+        slash_commands::reset_and_resync_commands,
         ui_embeds::{
             build_add_node_modal, build_leave_reply, build_menu_hub, build_music_panel,
             build_node_panel, build_queue_embed, build_voice_panel,
         },
     },
     music,
-    state::{format_track_duration, AppState, BotCommand, MusicCommand},
+    state::{
+        format_mm_ss, format_track_duration, parse_seek_input, AppState, BotCommand, MusicCommand,
+        SleepTimerAction,
+    },
 };
 
 pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction: Value) {
@@ -49,10 +57,11 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
                 .await;
         }
         3 => {
-            handle_component(&http, &state, &interaction, id, token, guild_id).await;
+            handle_component(&http, &state, &interaction, id, token, guild_id, user_id, username)
+                .await;
         }
         5 => {
-            handle_modal_submit(&http, &state, &interaction, id, token).await;
+            handle_modal_submit(&http, &state, &interaction, id, token, username).await;
         }
         _ => {}
     }
@@ -325,10 +334,352 @@ async fn handle_slash_command(
             let payload = json!({ "type": 4, "data": build_menu_hub(state, 0) });
             let _ = send_interaction_callback(http, id, token, payload).await;
         }
+        "info" => {
+            let payload = json!({ "type": 4, "data": build_info_panel(state) });
+            let _ = send_interaction_callback(http, id, token, payload).await;
+        }
+        "settings" => {
+            let payload = json!({ "type": 4, "data": build_settings_panel(state) });
+            let _ = send_interaction_callback(http, id, token, payload).await;
+        }
+        "search" => {
+            let query = interaction
+                .pointer("/data/options/0/value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+
+            if send_interaction_callback(http, id, token, json!({ "type": 5 }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
+            match music::lavalink::search_tracks(http, state, &query, username, user_id, 5).await {
+                Ok(tracks) => {
+                    let search_id = state.cache_search(tracks.clone());
+                    edit_original_interaction(
+                        http,
+                        app_id,
+                        token,
+                        build_search_panel(search_id, &query, &tracks),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    edit_original_interaction(
+                        http,
+                        app_id,
+                        token,
+                        json!({ "content": format!("❌ {err}") }),
+                    )
+                    .await;
+                }
+            }
+        }
+        "lyrics" => {
+            let opt_query = interaction
+                .pointer("/data/options/0/value")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let query = match opt_query {
+                Some(q) => q,
+                None => match state.current_track() {
+                    Some(t) => {
+                        if !t.author.is_empty() && !t.author.eq_ignore_ascii_case("Unknown Artist")
+                        {
+                            format!("{} {}", t.author, t.title)
+                        } else {
+                            t.title
+                        }
+                    }
+                    None => {
+                        let _ = send_interaction_callback(
+                            http,
+                            id,
+                            token,
+                            json!({
+                                "type": 4,
+                                "data": {
+                                    "content": "Tidak ada lagu yang sedang diputar. Ketik `/lyrics query:<judul lagu>` untuk mencari lirik.",
+                                    "flags": 64
+                                }
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
+                },
+            };
+
+            if send_interaction_callback(http, id, token, json!({ "type": 5 }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
+            match music::lyrics::fetch_lyrics(http, &query).await {
+                Ok(res) => {
+                    let lid = state.cache_lyrics(res.clone());
+                    edit_original_interaction(http, app_id, token, build_lyrics_panel(lid, &res, 0))
+                        .await;
+                }
+                Err(err) => {
+                    edit_original_interaction(
+                        http,
+                        app_id,
+                        token,
+                        json!({ "content": format!("❌ {err}") }),
+                    )
+                    .await;
+                }
+            }
+        }
+        "seek" => {
+            let raw_time = interaction
+                .pointer("/data/options/0/value")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Some(cur) = state.current_track() else {
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({
+                        "type": 4,
+                        "data": { "content": "Tidak ada musik yang sedang diputar untuk di-seek.", "flags": 64 }
+                    }),
+                )
+                .await;
+                return;
+            };
+            match parse_seek_input(raw_time) {
+                Ok((is_rel, secs)) => {
+                    let target_secs = if is_rel {
+                        let cur_s = (state.current_position_ms() / 1000) as i64;
+                        let max_s = cur.duration_secs.unwrap_or(u64::MAX) as i64;
+                        (cur_s + secs).clamp(0, max_s) as u64
+                    } else {
+                        secs.max(0) as u64
+                    };
+                    if is_rel {
+                        state.send_music(MusicCommand::SeekRelative(secs.saturating_mul(1000)));
+                    } else {
+                        state.send_music(MusicCommand::Seek(target_secs.saturating_mul(1000)));
+                    }
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": { "content": format!("⏩ Lompat ke durasi **`{}`**!", format_mm_ss(target_secs)) }
+                        }),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": { "content": format!("❌ {err}"), "flags": 64 }
+                        }),
+                    )
+                    .await;
+                }
+            }
+        }
+        "playlist" => {
+            let mut action = "list".to_string();
+            let mut pl_name = String::new();
+            if let Some(opts) = interaction.pointer("/data/options").and_then(Value::as_array) {
+                for opt in opts {
+                    let k = opt.get("name").and_then(Value::as_str).unwrap_or("");
+                    let v = opt.get("value").and_then(Value::as_str).unwrap_or("");
+                    match k {
+                        "action" => action = v.to_string(),
+                        "name" => pl_name = v.trim().to_string(),
+                        _ => {}
+                    }
+                }
+            }
+            match action.as_str() {
+                "save" => match state.save_current_playlist(&pl_name, username) {
+                    Ok((saved_name, count)) => {
+                        let _ = send_interaction_callback(
+                            http,
+                            id,
+                            token,
+                            json!({
+                                "type": 4,
+                                "data": { "content": format!("💾 Playlist **`{saved_name}`** berhasil disimpan (**{count} lagu**)! Pakai `/playlist` untuk memutarnya kapan saja.") }
+                            }),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = send_interaction_callback(
+                            http,
+                            id,
+                            token,
+                            json!({ "type": 4, "data": { "content": format!("❌ {err}"), "flags": 64 } }),
+                        )
+                        .await;
+                    }
+                },
+                "load" => {
+                    let Some(pl) = state.get_playlist_by_name(&pl_name) else {
+                        let _ = send_interaction_callback(
+                            http,
+                            id,
+                            token,
+                            json!({
+                                "type": 4,
+                                "data": { "content": format!("❌ Playlist `{pl_name}` tidak ditemukan. Cek daftar lewat `/playlist`."), "flags": 64 }
+                            }),
+                        )
+                        .await;
+                        return;
+                    };
+                    ensure_voice_for_play(state, guild_id, user_id);
+                    if state.target().is_none() {
+                        let _ = send_interaction_callback(
+                            http,
+                            id,
+                            token,
+                            json!({
+                                "type": 4,
+                                "data": { "content": "Masuk voice channel dulu atau pilih channel lewat `/voice` sebelum memuat playlist.", "flags": 64 }
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
+                    let count = pl.tracks.len();
+                    for t in &pl.tracks {
+                        state.send_music(MusicCommand::Enqueue(
+                            t.to_runtime_track(username.clone(), user_id),
+                        ));
+                    }
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": { "content": format!("▶️ Memuat playlist **`{}`** (**{count} lagu**) ke antrean!", pl.name) }
+                        }),
+                    )
+                    .await;
+                }
+                "delete" => {
+                    if !user_can_control_interaction(state, interaction) {
+                        let _ = send_interaction_callback(
+                            http,
+                            id,
+                            token,
+                            json!({
+                                "type": 4,
+                                "data": { "content": "🔒 Hanya Owner / Admin / Manage Channels yang boleh menghapus playlist tersimpan.", "flags": 64 }
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
+                    let msg = if state.delete_playlist(&pl_name) {
+                        format!("🗑️ Playlist **`{pl_name}`** berhasil dihapus.")
+                    } else {
+                        format!("❌ Playlist `{pl_name}` tidak ditemukan.")
+                    };
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({ "type": 4, "data": { "content": msg, "flags": 64 } }),
+                    )
+                    .await;
+                }
+                _ => {
+                    let payload = json!({ "type": 4, "data": build_playlist_panel(state) });
+                    let _ = send_interaction_callback(http, id, token, payload).await;
+                }
+            }
+        }
+        "timer" => {
+            let mut mins_opt: Option<u64> = None;
+            let mut action_opt: Option<String> = None;
+            if let Some(opts) = interaction.pointer("/data/options").and_then(Value::as_array) {
+                for opt in opts {
+                    let k = opt.get("name").and_then(Value::as_str).unwrap_or("");
+                    match k {
+                        "minutes" => mins_opt = opt.get("value").and_then(Value::as_u64),
+                        "action" => {
+                            action_opt = opt.get("value").and_then(Value::as_str).map(String::from)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if action_opt.as_deref() == Some("cancel") {
+                if !user_can_control_interaction(state, interaction) {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({ "type": 4, "data": { "content": "🔒 Perlu izin Owner / Admin / Manage Channels untuk membatalkan timer.", "flags": 64 } }),
+                    )
+                    .await;
+                    return;
+                }
+                let cleared = state.clear_sleep_timer();
+                let msg = if cleared {
+                    "✅ Sleep Timer berhasil dibatalkan."
+                } else {
+                    "⚪ Tidak ada Sleep Timer yang sedang aktif."
+                };
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({ "type": 4, "data": { "content": msg } }),
+                )
+                .await;
+                return;
+            }
+            if let Some(mins) = mins_opt {
+                if !user_can_control_interaction(state, interaction) {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({ "type": 4, "data": { "content": "🔒 Perlu izin Owner / Admin / Manage Channels untuk memasang Sleep Timer.", "flags": 64 } }),
+                    )
+                    .await;
+                    return;
+                }
+                let act = if action_opt.as_deref() == Some("stop") {
+                    SleepTimerAction::StopMusic
+                } else {
+                    SleepTimerAction::LeaveVoice
+                };
+                state.set_sleep_timer(mins.clamp(1, 480), act, username);
+            }
+            let payload = json!({ "type": 4, "data": build_timer_panel(state) });
+            let _ = send_interaction_callback(http, id, token, payload).await;
+        }
         _ => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_component(
     http: &Client,
     state: &Arc<AppState>,
@@ -336,6 +687,8 @@ async fn handle_component(
     id: &str,
     token: &str,
     guild_id: Option<u64>,
+    user_id: Option<u64>,
+    username: String,
 ) {
     let custom_id = interaction
         .pointer("/data/custom_id")
@@ -345,7 +698,13 @@ async fn handle_component(
     let is_public_btn = custom_id.starts_with("music:")
         || custom_id.starts_with("mp:")
         || custom_id.starts_with("node:")
-        || custom_id.starts_with("menu:");
+        || custom_id.starts_with("menu:")
+        || custom_id.starts_with("search:")
+        || custom_id.starts_with("lyrics:")
+        || custom_id.starts_with("pl:")
+        || custom_id.starts_with("timer:")
+        || custom_id.starts_with("set:")
+        || custom_id.starts_with("info:");
     if !is_public_btn
         && custom_id != "voice:refresh"
         && !user_can_control_interaction(state, interaction)
@@ -372,6 +731,288 @@ async fn handle_component(
                 state.log_err(format!("[Discord UI] {err}"));
             }
         }
+        return;
+    }
+
+    if custom_id == "info:refresh" {
+        let payload = json!({ "type": 7, "data": build_info_panel(state) });
+        let _ = send_interaction_callback(http, id, token, payload).await;
+        return;
+    }
+
+    if let Some(search_id_str) = custom_id.strip_prefix("search:pick:") {
+        let search_id = search_id_str.parse::<u64>().unwrap_or(0);
+        let idx = interaction
+            .pointer("/data/values/0")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let Some(mut track) = state.get_search_track(search_id, idx) else {
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({
+                    "type": 4,
+                    "data": { "content": "❌ Hasil pencarian sudah kedaluwarsa, silakan jalankan `/search` lagi.", "flags": 64 }
+                }),
+            )
+            .await;
+            return;
+        };
+        track.requested_by = username;
+        track.requested_by_id = user_id;
+        ensure_voice_for_play(state, guild_id, user_id);
+        if state.target().is_none() {
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({
+                    "type": 4,
+                    "data": { "content": "Masuk voice channel dulu atau pilih channel lewat `/voice` sebelum memutar lagu.", "flags": 64 }
+                }),
+            )
+            .await;
+            return;
+        }
+        let title = track.title.clone();
+        let url = track.webpage_url.clone();
+        let dur = format_track_duration(track.duration_secs);
+        let was_playing = state.current_track().is_some();
+        let pos = state.queue_snapshot().len() + 1;
+        state.send_music(MusicCommand::Enqueue(track));
+
+        if was_playing {
+            let payload = json!({
+                "type": 7,
+                "data": {
+                    "embeds": [{
+                        "title": "➕ Dipilih dari Pencarian",
+                        "color": 0x2ECC71u32,
+                        "description": format!("Antrean **#{pos}**:\n💿 [{title}]({url}) `({dur})`")
+                    }],
+                    "components": []
+                }
+            });
+            let _ = send_interaction_callback(http, id, token, payload).await;
+        } else {
+            if let (Some(ch), Some(mid)) = (
+                interaction
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok()),
+                interaction
+                    .pointer("/message/id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                state.set_music_panel_target(ch, mid);
+            }
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            let payload = json!({ "type": 7, "data": build_music_panel(state) });
+            let _ = send_interaction_callback(http, id, token, payload).await;
+        }
+        return;
+    }
+
+    if custom_id.starts_with("lyrics:") {
+        let parts: Vec<&str> = custom_id.split(':').collect();
+        if parts.len() == 4 {
+            let lid = parts[2].parse::<u64>().unwrap_or(0);
+            let page = parts[3].parse::<usize>().unwrap_or(0);
+            if let Some(res) = state.get_lyrics(lid) {
+                let payload = json!({ "type": 7, "data": build_lyrics_panel(lid, &res, page) });
+                let _ = send_interaction_callback(http, id, token, payload).await;
+                return;
+            }
+        }
+        let _ = send_interaction_callback(
+            http,
+            id,
+            token,
+            json!({ "type": 4, "data": { "content": "Lirik sudah kedaluwarsa, jalankan `/lyrics` lagi.", "flags": 64 } }),
+        )
+        .await;
+        return;
+    }
+
+    if custom_id.starts_with("pl:") {
+        match custom_id {
+            "pl:save_modal" => {
+                let _ = send_interaction_callback(http, id, token, build_save_playlist_modal()).await;
+                return;
+            }
+            "pl:refresh" => {
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({ "type": 7, "data": build_playlist_panel(state) }),
+                )
+                .await;
+                return;
+            }
+            "pl:load" => {
+                let chosen = interaction
+                    .pointer("/data/values/0")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Some(pl) = state.get_playlist_by_name(chosen) else {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({ "type": 4, "data": { "content": "❌ Playlist tidak ditemukan.", "flags": 64 } }),
+                    )
+                    .await;
+                    return;
+                };
+                ensure_voice_for_play(state, guild_id, user_id);
+                if state.target().is_none() {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({ "type": 4, "data": { "content": "Masuk voice channel dulu atau pilih channel lewat `/voice`.", "flags": 64 } }),
+                    )
+                    .await;
+                    return;
+                }
+                let count = pl.tracks.len();
+                for t in &pl.tracks {
+                    state.send_music(MusicCommand::Enqueue(
+                        t.to_runtime_track(username.clone(), user_id),
+                    ));
+                }
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({
+                        "type": 4,
+                        "data": { "content": format!("▶️ Playlist **`{}`** (**{count} lagu**) dimasukkan ke antrean!", pl.name) }
+                    }),
+                )
+                .await;
+                return;
+            }
+            "pl:delete" => {
+                if !user_can_control_interaction(state, interaction) {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({ "type": 4, "data": { "content": "🔒 Hanya Owner / Admin / Manage Channels yang boleh menghapus playlist.", "flags": 64 } }),
+                    )
+                    .await;
+                    return;
+                }
+                if let Some(chosen) = interaction
+                    .pointer("/data/values/0")
+                    .and_then(Value::as_str)
+                {
+                    state.delete_playlist(chosen);
+                }
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({ "type": 7, "data": build_playlist_panel(state) }),
+                )
+                .await;
+                return;
+            }
+            _ => return,
+        }
+    }
+
+    if custom_id.starts_with("timer:") {
+        if custom_id != "timer:refresh" && !user_can_control_interaction(state, interaction) {
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 4, "data": { "content": "🔒 Perlu izin Owner / Admin / Manage Channels untuk mengatur Sleep Timer.", "flags": 64 } }),
+            )
+            .await;
+            return;
+        }
+        if custom_id == "timer:cancel" {
+            state.clear_sleep_timer();
+        } else if let Some(rest) = custom_id.strip_prefix("timer:set:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() == 2 {
+                if let Ok(mins) = parts[0].parse::<u64>() {
+                    let act = if parts[1] == "stop" {
+                        SleepTimerAction::StopMusic
+                    } else {
+                        SleepTimerAction::LeaveVoice
+                    };
+                    state.set_sleep_timer(mins.clamp(1, 480), act, username);
+                }
+            }
+        }
+        let _ = send_interaction_callback(
+            http,
+            id,
+            token,
+            json!({ "type": 7, "data": build_timer_panel(state) }),
+        )
+        .await;
+        return;
+    }
+
+    if custom_id.starts_with("set:") {
+        if custom_id != "set:refresh" && !user_is_owner_or_admin(state, interaction) {
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 4, "data": { "content": "🔒 Hanya Owner Bot / Server Administrator yang boleh mengubah Settings.", "flags": 64 } }),
+            )
+            .await;
+            return;
+        }
+        match custom_id {
+            "set:public" => {
+                let on = state.toggle_public_controls();
+                state.log(format!("[Settings] Public Controls -> {on}"));
+            }
+            "set:autoleave" => {
+                let on = state.toggle_auto_leave_empty();
+                state.log(format!("[Settings] Auto-Leave Empty -> {on}"));
+            }
+            "set:vol" => {
+                let vol = state.cycle_default_volume();
+                state.send_music(MusicCommand::SetVolume(vol));
+                state.log(format!("[Settings] Default Volume -> {vol}%"));
+            }
+            "set:resync" => {
+                let http_c = http.clone();
+                let st_c = Arc::clone(state);
+                tokio::spawn(async move {
+                    let _ = reset_and_resync_commands(&http_c, &st_c, guild_id).await;
+                });
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({ "type": 4, "data": { "content": "🔄 Slash command sedang di-sync ulang di server ini!", "flags": 64 } }),
+                )
+                .await;
+                return;
+            }
+            "set:refresh" => {}
+            _ => return,
+        }
+        let _ = send_interaction_callback(
+            http,
+            id,
+            token,
+            json!({ "type": 7, "data": build_settings_panel(state) }),
+        )
+        .await;
         return;
     }
 
@@ -469,7 +1110,59 @@ async fn handle_component(
             return;
         }
 
+        if custom_id == "mp:lyrics" {
+            let Some(cur) = state.current_track() else {
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({ "type": 4, "data": { "content": "Tidak ada lagu yang sedang diputar.", "flags": 64 } }),
+                )
+                .await;
+                return;
+            };
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 5, "data": { "flags": 64 } }),
+            )
+            .await;
+            let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
+            let q = if !cur.author.is_empty() && !cur.author.eq_ignore_ascii_case("Unknown Artist")
+            {
+                format!("{} {}", cur.author, cur.title)
+            } else {
+                cur.title
+            };
+            match music::lyrics::fetch_lyrics(http, &q).await {
+                Ok(res) => {
+                    let lid = state.cache_lyrics(res.clone());
+                    edit_original_interaction(http, app_id, token, build_lyrics_panel(lid, &res, 0))
+                        .await;
+                }
+                Err(err) => {
+                    edit_original_interaction(
+                        http,
+                        app_id,
+                        token,
+                        json!({ "content": format!("❌ {err}") }),
+                    )
+                    .await;
+                }
+            }
+            return;
+        }
+
         match custom_id {
+            "mp:seek_back" => {
+                state.send_music(MusicCommand::SeekRelative(-15_000));
+                tokio::time::sleep(Duration::from_millis(160)).await;
+            }
+            "mp:seek_fwd" => {
+                state.send_music(MusicCommand::SeekRelative(15_000));
+                tokio::time::sleep(Duration::from_millis(160)).await;
+            }
             "mp:vol_down" => {
                 state.send_music(MusicCommand::VolumeDown);
                 tokio::time::sleep(Duration::from_millis(120)).await;
@@ -601,11 +1294,41 @@ async fn handle_modal_submit(
     interaction: &Value,
     id: &str,
     token: &str,
+    username: String,
 ) {
     let custom_id = interaction
         .pointer("/data/custom_id")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if custom_id == "pl:save_submit" {
+        let name = extract_modal_field(interaction, "name");
+        match state.save_current_playlist(&name, username) {
+            Ok((saved_name, count)) => {
+                let mut panel = build_playlist_panel(state);
+                panel["content"] = json!(format!(
+                    "✅ Playlist **`{saved_name}`** (**{count} lagu**) berhasil disimpan!"
+                ));
+                panel["flags"] = json!(64);
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({ "type": 4, "data": panel }),
+                )
+                .await;
+            }
+            Err(err) => {
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({ "type": 4, "data": { "content": format!("❌ {err}"), "flags": 64 } }),
+                )
+                .await;
+            }
+        }
+        return;
+    }
     if custom_id != "node:add_submit" {
         return;
     }

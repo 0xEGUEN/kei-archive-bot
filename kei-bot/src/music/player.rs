@@ -101,6 +101,7 @@ pub fn spawn_music_player(
                 if let Ok(mut np) = state.now_playing.write() {
                     *np = None;
                 }
+                state.reset_track_position();
                 state.music_paused.store(false, Ordering::Relaxed);
                 sync_music_panel(&http, &state).await;
 
@@ -160,16 +161,27 @@ pub fn spawn_music_player(
                                 }
                                 sync_music_panel(&http, &state).await;
                             }
+                            Some(MusicCommand::SetVolume(vol)) => {
+                                let v = state.set_volume_percent(vol);
+                                if let Some(gid) = state.guild_id() {
+                                    let _ = lavalink::set_volume(&http, &state, gid, v).await;
+                                }
+                                sync_music_panel(&http, &state).await;
+                            }
                             Some(MusicCommand::Stop) => {
                                 if let Ok(mut q) = state.music_queue.write() {
                                     q.clear();
                                 }
+                                state.reset_track_position();
                                 if let Some(gid) = state.guild_id() {
                                     let _ = lavalink::stop_player(&http, &state, gid).await;
                                 }
                                 sync_music_panel(&http, &state).await;
                             }
-                            Some(MusicCommand::Skip) | Some(MusicCommand::TogglePause) => {}
+                            Some(MusicCommand::Skip)
+                            | Some(MusicCommand::TogglePause)
+                            | Some(MusicCommand::Seek(_))
+                            | Some(MusicCommand::SeekRelative(_)) => {}
                             None => break,
                         }
                     }
@@ -258,6 +270,7 @@ pub fn spawn_music_player(
             };
 
             state.music_paused.store(false, Ordering::Relaxed);
+            state.set_track_position(0);
             if let Ok(mut np) = state.now_playing.write() {
                 *np = Some(track.clone());
             }
@@ -294,6 +307,7 @@ pub fn spawn_music_player(
                     ev = lavalink_event_rx.recv() => {
                         match ev {
                             Some(LavalinkEvent::TrackStart) => {
+                                state.set_track_position(0);
                                 sync_music_panel(&http, &state).await;
                             }
                             Some(LavalinkEvent::TrackEnd { reason }) => {
@@ -363,8 +377,10 @@ pub fn spawn_music_player(
                                 break;
                             }
                             Some(MusicCommand::TogglePause) => {
+                                let frozen_pos = state.current_position_ms();
                                 let now_paused = !state.music_paused.load(Ordering::Relaxed);
                                 state.music_paused.store(now_paused, Ordering::Relaxed);
+                                state.set_track_position(frozen_pos);
                                 let _ = lavalink::set_paused(&http, &state, guild_id, now_paused).await;
                                 state.log(format!(
                                     "[Music] {}.",
@@ -383,6 +399,37 @@ pub fn spawn_music_player(
                                 let _ = lavalink::set_volume(&http, &state, guild_id, vol).await;
                                 state.log(format!("[Music] Volume: {vol}%"));
                                 sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::SetVolume(vol)) => {
+                                let v = state.set_volume_percent(vol);
+                                let _ = lavalink::set_volume(&http, &state, guild_id, v).await;
+                                state.log(format!("[Music] Volume: {v}%"));
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::Seek(target_ms)) => {
+                                let max_ms = track
+                                    .duration_secs
+                                    .map(|s| s.saturating_mul(1000))
+                                    .unwrap_or(u64::MAX);
+                                let clamped = target_ms.min(max_ms.saturating_sub(500));
+                                if lavalink::seek_player(&http, &state, guild_id, clamped).await.is_ok() {
+                                    state.set_track_position(clamped);
+                                    state.log(format!("[Music] Seeked to {}s.", clamped / 1000));
+                                    sync_music_panel(&http, &state).await;
+                                }
+                            }
+                            Some(MusicCommand::SeekRelative(delta_ms)) => {
+                                let cur = state.current_position_ms() as i64;
+                                let max_ms = track
+                                    .duration_secs
+                                    .map(|s| s.saturating_mul(1000) as i64)
+                                    .unwrap_or(i64::MAX);
+                                let next = (cur + delta_ms).clamp(0, (max_ms - 500).max(0)) as u64;
+                                if lavalink::seek_player(&http, &state, guild_id, next).await.is_ok() {
+                                    state.set_track_position(next);
+                                    state.log(format!("[Music] Seeked to {}s.", next / 1000));
+                                    sync_music_panel(&http, &state).await;
+                                }
                             }
                             Some(MusicCommand::Shuffle) => {
                                 if let Ok(mut q) = state.music_queue.write() {
