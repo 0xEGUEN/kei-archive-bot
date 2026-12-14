@@ -21,14 +21,22 @@ pub struct LavalinkNodeConfig {
 }
 
 impl LavalinkNodeConfig {
+    fn authority(&self) -> String {
+        if (self.secure && self.port == 443) || (!self.secure && self.port == 80) {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
     pub fn http_base(&self) -> String {
         let scheme = if self.secure { "https" } else { "http" };
-        format!("{scheme}://{}:{}", self.host, self.port)
+        format!("{scheme}://{}", self.authority())
     }
 
     pub fn ws_url(&self) -> String {
         let scheme = if self.secure { "wss" } else { "ws" };
-        format!("{scheme}://{}:{}/v4/websocket", self.host, self.port)
+        format!("{scheme}://{}/v4/websocket", self.authority())
     }
 }
 

@@ -39,13 +39,6 @@ fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
             secure: true,
         },
         LavalinkNodeConfig {
-            name: "vinster-ssl".to_string(),
-            host: "freelavalinkvinster.in".to_string(),
-            port: 443,
-            password: "youshallnotpass".to_string(),
-            secure: true,
-        },
-        LavalinkNodeConfig {
             name: "naig-ssl".to_string(),
             host: "lavalink.naig.me".to_string(),
             port: 443,
@@ -71,13 +64,6 @@ fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
             host: "lavalink.triniumhost.com".to_string(),
             port: 2333,
             password: "kirito".to_string(),
-            secure: false,
-        },
-        LavalinkNodeConfig {
-            name: "vinster-9018".to_string(),
-            host: "freelavalinkvinster.in".to_string(),
-            port: 9018,
-            password: "youshallnotpass".to_string(),
             secure: false,
         },
     ]
@@ -294,7 +280,8 @@ async fn run_node_session(
         "User-Id",
         HeaderValue::from_str(&bot_id.to_string()).map_err(|e| format!("Invalid User-Id: {e}"))?,
     );
-    headers.insert("Client-Name", HeaderValue::from_static("kei-bot/2.0"));
+    headers.insert("Client-Name", HeaderValue::from_static("Lavalink-Client/4.0.0"));
+    headers.insert("User-Agent", HeaderValue::from_static("Lavalink-Client/4.0.0"));
 
     let mut ws_cfg = WebSocketConfig::default();
     ws_cfg.max_message_size = Some(4 * 1024 * 1024);
