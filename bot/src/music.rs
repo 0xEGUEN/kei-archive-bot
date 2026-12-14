@@ -28,11 +28,24 @@ use tokio::{
 use crate::state::{AppState, BotCommand, MusicCommand, OpusFrame, Track};
 
 const YTDLP_LOCAL_PATH: &str = ".bin/yt-dlp";
+const YTDLP_TMP_PATH: &str = ".bin/yt-dlp.tmp";
 
-static YTDLP_DOWNLOAD_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+static YTDLP_OP_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
 
-fn ytdlp_lock() -> &'static Mutex<()> {
-    YTDLP_DOWNLOAD_LOCK.get_or_init(|| Mutex::new(()))
+fn ytdlp_op_lock() -> &'static Mutex<()> {
+    YTDLP_OP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn cleanup_local_ytdlp(state: &AppState) {
+    let mut removed = false;
+    for path in [YTDLP_LOCAL_PATH, YTDLP_TMP_PATH] {
+        if Path::new(path).is_file() && fs::remove_file(path).is_ok() {
+            removed = true;
+        }
+    }
+    if removed {
+        state.log("[Music] Deleted temporary .bin/yt-dlp to free storage.");
+    }
 }
 
 fn is_direct_opus_url(query: &str) -> Option<&'static str> {
@@ -78,30 +91,26 @@ fn ytdlp_release_asset() -> Option<&'static str> {
     }
 }
 
-async fn ensure_ytdlp(http: &Client, state: &AppState) -> Result<PathBuf, String> {
+/// Returns `(path, is_local_temp_binary)`
+async fn ensure_ytdlp(http: &Client, state: &AppState) -> Result<(PathBuf, bool), String> {
     // 1. Check PATH first
     if let Ok(out) = Command::new("yt-dlp").arg("--version").output().await {
         if out.status.success() {
-            return Ok(PathBuf::from("yt-dlp"));
+            return Ok((PathBuf::from("yt-dlp"), false));
         }
     }
 
     // 2. Check cached .bin/yt-dlp
     let local = PathBuf::from(YTDLP_LOCAL_PATH);
     if local.is_file() && fs::metadata(&local).map(|m| m.len() > 1_000_000).unwrap_or(false) {
-        return Ok(local);
+        return Ok((local, true));
     }
 
     // 3. Auto-download standalone yt-dlp on Linux
-    let _guard = ytdlp_lock().lock().await;
-    if local.is_file() && fs::metadata(&local).map(|m| m.len() > 1_000_000).unwrap_or(false) {
-        return Ok(local);
-    }
-
     let asset = ytdlp_release_asset()
         .ok_or_else(|| "yt-dlp tidak ditemukan di PATH. Install yt-dlp dulu di sistem ini.".to_string())?;
     let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
-    state.log(format!("[Music] Downloading standalone {asset} (sekali saja)..."));
+    state.log(format!("[Music] Downloading temporary {asset}..."));
 
     if let Some(parent) = local.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Gagal membuat folder .bin: {e}"))?;
@@ -121,7 +130,7 @@ async fn ensure_ytdlp(http: &Client, state: &AppState) -> Result<PathBuf, String
         .map_err(|_| "Download body yt-dlp timeout".to_string())?
         .map_err(|e| format!("Gagal membaca file yt-dlp: {e}"))?;
 
-    let tmp = PathBuf::from(".bin/yt-dlp.tmp");
+    let tmp = PathBuf::from(YTDLP_TMP_PATH);
     fs::write(&tmp, &bytes).map_err(|e| format!("Gagal menyimpan yt-dlp: {e}"))?;
 
     #[cfg(unix)]
@@ -139,7 +148,7 @@ async fn ensure_ytdlp(http: &Client, state: &AppState) -> Result<PathBuf, String
         "[Music] yt-dlp siap ({:.1} MB).",
         bytes.len() as f64 / (1024.0 * 1024.0)
     ));
-    Ok(local)
+    Ok((local, true))
 }
 
 async fn run_ytdlp_resolve(
@@ -152,6 +161,7 @@ async fn run_ytdlp_resolve(
     cmd.args([
         "--no-playlist",
         "--no-warnings",
+        "--no-cache-dir",
         "--no-check-certificates",
         "-f",
         "251/250/249/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=ogg]",
@@ -216,7 +226,11 @@ pub async fn resolve_track(
         });
     }
 
-    let ytdlp_bin = ensure_ytdlp(http, state).await?;
+    // Serialize yt-dlp download -> resolve -> cleanup so concurrent /play calls never race
+    // and only 1 yt-dlp process runs at a time (protects 512 MB RAM & frees ~41 MB disk right after)
+    let _op_guard = ytdlp_op_lock().lock().await;
+
+    let (ytdlp_bin, is_local_temp) = ensure_ytdlp(http, state).await?;
     let target = if query.starts_with("http://") || query.starts_with("https://") {
         query.to_string()
     } else {
@@ -226,7 +240,7 @@ pub async fn resolve_track(
     let cookies = state.config.ytdlp_cookies.as_deref();
 
     // Try mobile/vr clients first (zero JS-runtime needed for format 251 Opus), fallback to default
-    let val = match run_ytdlp_resolve(
+    let resolve_res = match run_ytdlp_resolve(
         &ytdlp_bin,
         &target,
         cookies,
@@ -234,7 +248,7 @@ pub async fn resolve_track(
     )
     .await
     {
-        Ok(v) => v,
+        Ok(v) => Ok(v),
         Err(first_err) => {
             state.log_err(format!("[Music] First yt-dlp attempt failed ({first_err}), retrying default..."));
             run_ytdlp_resolve(&ytdlp_bin, &target, cookies, None)
@@ -247,9 +261,15 @@ pub async fn resolve_track(
                     } else {
                         format!("Gagal mencari lagu: {second_err}")
                     }
-                })?
+                })
         }
     };
+
+    if is_local_temp && !state.config.ytdlp_keep_binary {
+        cleanup_local_ytdlp(state);
+    }
+
+    let val = resolve_res?;
 
     let entry = if let Some(first) = val.pointer("/entries/0") {
         first
@@ -484,6 +504,9 @@ pub fn spawn_music_player(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
+        if !state.config.ytdlp_keep_binary {
+            cleanup_local_ytdlp(&state);
+        }
         let mut active_cancel: Option<Arc<AtomicBool>> = None;
         let mut active_handle: Option<tokio::task::JoinHandle<()>> = None;
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();

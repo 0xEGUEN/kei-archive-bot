@@ -27,6 +27,7 @@ pub struct Config {
     pub web_password: Option<String>,
     pub public_controls: bool,
     pub ytdlp_cookies: Option<String>,
+    pub ytdlp_keep_binary: bool,
     pub owner_id: Option<u64>,
     pub default_presence: PresenceConfig,
 }
@@ -534,6 +535,7 @@ pub fn load_config() -> Result<Config, String> {
         web_password,
         public_controls: parse_bool_env("PUBLIC_CONTROLS", false),
         ytdlp_cookies,
+        ytdlp_keep_binary: parse_bool_env("YTDLP_KEEP_BINARY", false),
         owner_id,
         default_presence: PresenceConfig {
             online_status,

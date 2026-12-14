@@ -2,6 +2,7 @@
 /bot/target/
 /.bin/
 .env
+cookies.txt
 Cargo.lock
 bot/Cargo.lock
 upload-pterodactyl.zip
