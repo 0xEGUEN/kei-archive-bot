@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
@@ -295,8 +295,17 @@ async fn run_node_session(
     .map_err(|_| "WebSocket connect timeout".to_string())?
     .map_err(|e| format!("WebSocket connect error: {e}"))?;
 
+    state.lavalink_force_switch.store(false, Ordering::Relaxed);
+    let mut switch_check = tokio::time::interval(Duration::from_millis(500));
+
     loop {
         tokio::select! {
+            _ = switch_check.tick() => {
+                if state.lavalink_force_switch.swap(false, Ordering::Relaxed) {
+                    let _ = ws.close(None).await;
+                    return Err("Voice connection failed on this node (HTTP 500), switching to next node...".to_string());
+                }
+            }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     let _ = ws.close(None).await;
@@ -667,31 +676,73 @@ pub async fn update_player_voice(
     let Some(session) = state.active_lavalink() else {
         return Err("Lavalink belum terhubung".to_string());
     };
-    let clean_endpoint = endpoint
+    let raw_ep = endpoint
         .trim_start_matches("wss://")
         .trim_start_matches("https://")
         .split('/')
         .next()
         .unwrap_or(endpoint);
+    let no_port_ep = raw_ep
+        .trim_end_matches(":443")
+        .trim_end_matches(":80");
 
-    patch_player(
+    // 1. Try standard Koe/Lavalink v4 format without trailing :443/:80 port
+    let res = patch_player(
         http,
         &session,
         guild_id,
         json!({
             "voice": {
                 "token": token,
-                "endpoint": clean_endpoint,
+                "endpoint": no_port_ep,
                 "sessionId": session_id,
                 "channelId": channel_id.to_string()
             }
         }),
     )
-    .await?;
+    .await;
+
+    let final_ep = match res {
+        Ok(()) => no_port_ep,
+        Err(first_err) if raw_ep != no_port_ep => {
+            state.log_err(format!(
+                "[Lavalink] Voice update without port failed ({first_err}), retrying with raw endpoint '{raw_ep}'..."
+            ));
+            match patch_player(
+                http,
+                &session,
+                guild_id,
+                json!({
+                    "voice": {
+                        "token": token,
+                        "endpoint": raw_ep,
+                        "sessionId": session_id,
+                        "channelId": channel_id.to_string()
+                    }
+                }),
+            )
+            .await
+            {
+                Ok(()) => raw_ep,
+                Err(second_err) => {
+                    if second_err.contains("500") || second_err.contains("Failed to connect to voice") {
+                        state.lavalink_force_switch.store(true, Ordering::Relaxed);
+                    }
+                    return Err(second_err);
+                }
+            }
+        }
+        Err(err) => {
+            if err.contains("500") || err.contains("Failed to connect to voice") {
+                state.lavalink_force_switch.store(true, Ordering::Relaxed);
+            }
+            return Err(err);
+        }
+    };
 
     state.log(format!(
         "[Lavalink] Sent voice credentials to {} (guild={}, ch={}, ep={}).",
-        session.name, guild_id, channel_id, clean_endpoint
+        session.name, guild_id, channel_id, final_ep
     ));
     Ok(())
 }
