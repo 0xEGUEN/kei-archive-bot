@@ -32,17 +32,10 @@ const PUBLIC_LAVALINK_LIST_URL: &str = "https://lavalink-list.ajieblogs.eu.org/A
 fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
     vec![
         LavalinkNodeConfig {
-            name: "nodelink-1".to_string(),
-            host: "nodelink.triniumhost.com".to_string(),
+            name: "trinium-ssl".to_string(),
+            host: "lavalink-v4.triniumhost.com".to_string(),
             port: 443,
             password: "free".to_string(),
-            secure: true,
-        },
-        LavalinkNodeConfig {
-            name: "nodelink-2".to_string(),
-            host: "nodelink-02.triniumhost.com".to_string(),
-            port: 443,
-            password: "trinium".to_string(),
             secure: true,
         },
         LavalinkNodeConfig {
@@ -60,13 +53,6 @@ fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
             secure: true,
         },
         LavalinkNodeConfig {
-            name: "trinium-ssl".to_string(),
-            host: "lavalink-v4.triniumhost.com".to_string(),
-            port: 443,
-            password: "free".to_string(),
-            secure: true,
-        },
-        LavalinkNodeConfig {
             name: "trinium-4333".to_string(),
             host: "lavalink.triniumhost.com".to_string(),
             port: 4333,
@@ -79,6 +65,20 @@ fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
             port: 2333,
             password: "kirito".to_string(),
             secure: false,
+        },
+        LavalinkNodeConfig {
+            name: "nodelink-2".to_string(),
+            host: "nodelink-02.triniumhost.com".to_string(),
+            port: 443,
+            password: "trinium".to_string(),
+            secure: true,
+        },
+        LavalinkNodeConfig {
+            name: "nodelink-1".to_string(),
+            host: "nodelink.triniumhost.com".to_string(),
+            port: 443,
+            password: "free".to_string(),
+            secure: true,
         },
     ]
 }
@@ -424,11 +424,13 @@ async fn run_node_session(
                                         state.log_err(format!(
                                             "[Lavalink] Discord voice socket closed (code {code}, remote={by_remote}): {reason}"
                                         ));
-                                        if code == 4017 {
-                                            return Err(
-                                                "Node does not support Discord DAVE E2EE (code 4017), switching node..."
-                                                    .to_string(),
-                                            );
+                                        if code == 4017
+                                            || code >= 5000
+                                            || reason.contains("worker_failed")
+                                        {
+                                            return Err(format!(
+                                                "Node voice worker error (code {code}: {reason}), switching to next node..."
+                                            ));
                                         }
                                         // Do NOT call JoinOrReconnect here — Discord Gateway VOICE_STATE_UPDATE
                                         // already handles actual kicks/disconnects without causing leave/rejoin loops.
