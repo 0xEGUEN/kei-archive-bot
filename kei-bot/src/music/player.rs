@@ -280,6 +280,7 @@ pub fn spawn_music_player(
             let mut stopped = false;
             let mut skipped = false;
             let mut went_back = false;
+            let mut track_failed = false;
 
             loop {
                 tokio::select! {
@@ -301,6 +302,7 @@ pub fn spawn_music_player(
                                     continue;
                                 }
                                 if reason == "loadFailed" {
+                                    track_failed = true;
                                     state.log_err(format!(
                                         "[Music] Lavalink gagal memuat stream untuk '{}'.",
                                         track.title
@@ -309,7 +311,8 @@ pub fn spawn_music_player(
                                 break;
                             }
                             Some(LavalinkEvent::TrackException { message }) => {
-                                state.log_err(format!("[Music] Lavalink exception: {message}"));
+                                track_failed = true;
+                                state.log_err(format!("[Music] Track error: {message}"));
                                 break;
                             }
                             None => break,
@@ -404,6 +407,34 @@ pub fn spawn_music_player(
                             }
                         }
                     }
+                }
+            }
+
+            if track_failed
+                && !stopped
+                && !skipped
+                && !went_back
+                && (track.webpage_url.contains("youtube.com")
+                    || track.webpage_url.contains("youtu.be"))
+            {
+                state.log(format!(
+                    "[Music] YouTube dibatasi/gagal untuk '{}', mencoba fallback SoundCloud/Deezer...",
+                    track.title
+                ));
+                if let Some(alt) = lavalink::search_alternative_source(
+                    &http,
+                    &state,
+                    &track.title,
+                    track.requested_by.clone(),
+                    track.requested_by_id,
+                )
+                .await
+                {
+                    state.log(format!("[Music] Fallback ketemu: {}", alt.title));
+                    if let Ok(mut q) = state.music_queue.write() {
+                        q.push_front(alt);
+                    }
+                    continue;
                 }
             }
 

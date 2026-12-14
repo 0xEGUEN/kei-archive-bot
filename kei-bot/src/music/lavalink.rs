@@ -32,6 +32,13 @@ const PUBLIC_LAVALINK_LIST_URL: &str = "https://lavalink-list.ajieblogs.eu.org/A
 fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
     vec![
         LavalinkNodeConfig {
+            name: "millohost-id".to_string(),
+            host: "lava-v4.millohost.my.id".to_string(),
+            port: 443,
+            password: "https://discord.gg/mjS5J2K3ep".to_string(),
+            secure: true,
+        },
+        LavalinkNodeConfig {
             name: "naig-ssl".to_string(),
             host: "lavalink.naig.me".to_string(),
             port: 443,
@@ -44,13 +51,6 @@ fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
             port: 2333,
             password: "kirito".to_string(),
             secure: false,
-        },
-        LavalinkNodeConfig {
-            name: "millohost-id".to_string(),
-            host: "lava-v4.millohost.my.id".to_string(),
-            port: 443,
-            password: "https://discord.gg/mjS5J2K3ep".to_string(),
-            secure: true,
         },
         LavalinkNodeConfig {
             name: "trinium-ssl".to_string(),
@@ -466,13 +466,19 @@ async fn run_node_session(
                                         let _ = event_tx.send(LavalinkEvent::TrackEnd { reason });
                                     }
                                     "TrackExceptionEvent" => {
-                                        let message = val
+                                        let raw_msg = val
                                             .pointer("/exception/message")
                                             .and_then(Value::as_str)
-                                            .unwrap_or("Track playback failed")
-                                            .to_string();
-                                        state.log_err(format!("[Lavalink] Track exception: {message}"));
-                                        let _ = event_tx.send(LavalinkEvent::TrackException { message });
+                                            .unwrap_or("Track playback failed");
+                                        let short_msg = raw_msg
+                                            .lines()
+                                            .take(2)
+                                            .collect::<Vec<_>>()
+                                            .join(" | ");
+                                        state.log_err(format!("[Lavalink] Track exception: {short_msg}"));
+                                        let _ = event_tx.send(LavalinkEvent::TrackException {
+                                            message: short_msg,
+                                        });
                                     }
                                     "WebSocketClosedEvent" => {
                                         let code = val.get("code").and_then(Value::as_u64).unwrap_or(0);
@@ -678,6 +684,41 @@ fn parse_load_result(
         }
         other => Err(format!("Respons Lavalink tidak dikenali: {other}")),
     }
+}
+
+pub async fn search_alternative_source(
+    http: &Client,
+    state: &AppState,
+    title: &str,
+    requested_by: String,
+    requested_by_id: Option<u64>,
+) -> Option<Track> {
+    let session = state.active_lavalink()?;
+    // Strip bracketed tags like (Official Video), [Lyrics], | Subtitles
+    let clean = title
+        .split('|')
+        .next()
+        .unwrap_or(title)
+        .replace("Nightcore - ", "")
+        .trim()
+        .to_string();
+    let q = if clean.len() >= 3 { clean } else { title.trim().to_string() };
+
+    for prefix in ["scsearch:", "dzsearch:"] {
+        let id = format!("{prefix}{q}");
+        if let Ok(val) = load_tracks_raw(http, &session, &id).await {
+            if let Ok(res) = parse_load_result(&val, requested_by.clone(), requested_by_id) {
+                let candidate = match res {
+                    ResolvedInput::Single(t) => Some(t),
+                    ResolvedInput::Playlist { mut tracks, .. } => tracks.drain(..).next(),
+                };
+                if let Some(t) = candidate {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub async fn load_tracks(
