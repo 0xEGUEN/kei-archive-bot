@@ -278,7 +278,267 @@ async fn run_ytdlp_resolve(
     Ok(val)
 }
 
-pub async fn resolve_track(
+pub enum ResolvedInput {
+    Single(Track),
+    Playlist { name: String, tracks: Vec<Track> },
+}
+
+fn normalize_youtube_music_url(query: &str) -> String {
+    let lower = query.to_ascii_lowercase();
+    if lower.contains("music.youtube.com/watch") {
+        // Extract v=<video_id> so yt-dlp plays the exact song cleanly without YTM mix quirks
+        if let Some(q_idx) = query.find('?') {
+            for pair in query[q_idx + 1..].split('&') {
+                if let Some(vid) = pair.strip_prefix("v=") {
+                    let clean_vid = vid.split('#').next().unwrap_or(vid).trim();
+                    if !clean_vid.is_empty() {
+                        return format!("https://www.youtube.com/watch?v={clean_vid}");
+                    }
+                }
+            }
+        }
+    }
+    query.to_string()
+}
+
+fn is_spotify_url(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    lower.contains("open.spotify.com/")
+        || lower.contains("spotify.link/")
+        || lower.contains("spoti.fi/")
+        || lower.contains("spotify.app.link/")
+}
+
+fn parse_spotify_kind_and_id(url: &str) -> Option<(&'static str, String)> {
+    let clean = url.split('?').next().unwrap_or(url).split('#').next().unwrap_or(url);
+    let segments: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    for (i, seg) in segments.iter().enumerate() {
+        let kind = match *seg {
+            "track" => Some("track"),
+            "album" => Some("album"),
+            "playlist" => Some("playlist"),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            if let Some(id) = segments.get(i + 1) {
+                let id_clean = id.trim();
+                if !id_clean.is_empty() {
+                    return Some((k, id_clean.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_next_data_json(html: &str) -> Option<Value> {
+    let marker = "<script id=\"__NEXT_DATA__\"";
+    let start = html.find(marker)?;
+    let after_tag = &html[start..];
+    let gt = after_tag.find('>')? + 1;
+    let body = &after_tag[gt..];
+    let end = body.find("</script>")?;
+    serde_json::from_str::<Value>(&body[..end]).ok()
+}
+
+async fn resolve_spotify_input(
+    http: &Client,
+    state: &AppState,
+    raw_url: &str,
+    requested_by: String,
+) -> Result<ResolvedInput, String> {
+    let mut final_url = raw_url.to_string();
+
+    // Follow short links (spotify.link / spoti.fi)
+    if parse_spotify_kind_and_id(&final_url).is_none() {
+        if let Ok(resp) = timeout(
+            Duration::from_secs(12),
+            http.get(&final_url)
+                .header("User-Agent", "Mozilla/5.0")
+                .send(),
+        )
+        .await
+        {
+            if let Ok(r) = resp {
+                final_url = r.url().to_string();
+            }
+        }
+    }
+
+    let (kind, id) = parse_spotify_kind_and_id(&final_url)
+        .ok_or_else(|| "Link Spotify tidak dikenali (gunakan link track, album, atau playlist Spotify).".to_string())?;
+
+    let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
+    let html = timeout(
+        Duration::from_secs(15),
+        http.get(&embed_url)
+            .header("User-Agent", "Mozilla/5.0")
+            .send(),
+    )
+    .await
+    .map_err(|_| "Timeout saat mengambil metadata Spotify".to_string())?
+    .map_err(|e| format!("Gagal mengakses Spotify: {e}"))?
+    .text()
+    .await
+    .map_err(|e| format!("Gagal membaca halaman Spotify: {e}"))?;
+
+    let next_data = extract_next_data_json(&html);
+    let entity = next_data
+        .as_ref()
+        .and_then(|v| v.pointer("/props/pageProps/state/data/entity"));
+
+    match kind {
+        "track" => {
+            let (title, artists) = if let Some(ent) = entity {
+                let name = ent
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .replace('\u{00A0}', " ");
+                let artist_list: Vec<String> = ent
+                    .get("artists")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|a| a.get("name").and_then(Value::as_str))
+                            .map(|s| s.replace('\u{00A0}', " "))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (name, artist_list.join(", "))
+            } else {
+                // Fallback to Spotify oEmbed
+                let oembed_url = format!("https://open.spotify.com/oembed?url={final_url}");
+                let oe = http
+                    .get(&oembed_url)
+                    .send()
+                    .await
+                    .ok()
+                    .and_then(|r| Some(r));
+                let title = if let Some(r) = oe {
+                    r.json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("title").and_then(Value::as_str).map(String::from))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                (title, String::new())
+            };
+
+            if title.is_empty() {
+                return Err("Gagal mengambil judul lagu dari link Spotify tersebut.".to_string());
+            }
+
+            let search_query = if artists.is_empty() {
+                format!("{title} audio")
+            } else {
+                format!("{artists} - {title} audio")
+            };
+
+            state.log(format!(
+                "[Music] Spotify track detected: '{title}' by '{artists}' -> searching YouTube..."
+            ));
+            let mut track = resolve_ytdlp_track(http, state, &search_query, requested_by).await?;
+            track.title = if artists.is_empty() {
+                title
+            } else {
+                format!("{title} — {artists}")
+            };
+            track.webpage_url = final_url;
+            Ok(ResolvedInput::Single(track))
+        }
+        "album" | "playlist" => {
+            let ent = entity.ok_or_else(|| {
+                "Gagal membaca daftar lagu Spotify (pastikan playlist bersifat publik).".to_string()
+            })?;
+            let list_name = ent
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Spotify Playlist")
+                .replace('\u{00A0}', " ");
+            let track_items = ent
+                .get("trackList")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "Daftar lagu Spotify kosong atau privat.".to_string())?;
+
+            let mut tracks = Vec::new();
+            for item in track_items.iter().take(25) {
+                let Some(t) = item.get("title").and_then(Value::as_str) else {
+                    continue;
+                };
+                let title = t.replace('\u{00A0}', " ");
+                let artist = item
+                    .get("subtitle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .replace('\u{00A0}', " ");
+                let dur_secs = item
+                    .get("duration")
+                    .and_then(Value::as_u64)
+                    .map(|ms| ms / 1000);
+                let display_title = if artist.is_empty() {
+                    title.clone()
+                } else {
+                    format!("{title} — {artist}")
+                };
+                let search_q = if artist.is_empty() {
+                    format!("{title} audio")
+                } else {
+                    format!("{artist} - {title} audio")
+                };
+
+                tracks.push(Track {
+                    title: display_title,
+                    webpage_url: final_url.clone(),
+                    stream_url: String::new(),
+                    lazy_query: Some(search_q),
+                    ext: "webm".to_string(),
+                    duration_secs: dur_secs,
+                    requested_by: requested_by.clone(),
+                    user_agent: None,
+                });
+            }
+
+            if tracks.is_empty() {
+                return Err("Tidak ada lagu yang bisa dibaca dari link Spotify tersebut.".to_string());
+            }
+
+            state.log(format!(
+                "[Music] Loaded {} track(s) from Spotify '{list_name}' (lazy resolve).",
+                tracks.len()
+            ));
+            Ok(ResolvedInput::Playlist {
+                name: list_name,
+                tracks,
+            })
+        }
+        _ => Err("Jenis link Spotify tidak didukung.".to_string()),
+    }
+}
+
+pub async fn resolve_input(
+    http: &Client,
+    state: &AppState,
+    raw_query: &str,
+    requested_by: String,
+) -> Result<ResolvedInput, String> {
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return Err("Masukkan judul lagu, link YouTube / YouTube Music, atau link Spotify.".to_string());
+    }
+
+    if is_spotify_url(query) {
+        return resolve_spotify_input(http, state, query, requested_by).await;
+    }
+
+    let normalized = normalize_youtube_music_url(query);
+    let track = resolve_ytdlp_track(http, state, &normalized, requested_by).await?;
+    Ok(ResolvedInput::Single(track))
+}
+
+async fn resolve_ytdlp_track(
     http: &Client,
     state: &AppState,
     raw_query: &str,
@@ -301,6 +561,7 @@ pub async fn resolve_track(
             title,
             webpage_url: query.to_string(),
             stream_url: query.to_string(),
+            lazy_query: None,
             ext: ext.to_string(),
             duration_secs: None,
             requested_by,
@@ -403,6 +664,7 @@ pub async fn resolve_track(
         title,
         webpage_url,
         stream_url,
+        lazy_query: None,
         ext,
         duration_secs,
         requested_by,
@@ -616,7 +878,7 @@ pub fn spawn_music_player(
                     .ok()
                     .and_then(|mut q| q.pop_front());
 
-                if let Some(track) = next_track {
+                if let Some(mut track) = next_track {
                     state.music_paused.store(false, Ordering::Relaxed);
                     if let Ok(mut np) = state.now_playing.write() {
                         *np = Some(track.clone());
@@ -624,7 +886,6 @@ pub fn spawn_music_player(
                     if state.is_muted() {
                         state.send_cmd(BotCommand::SetMute(false));
                     }
-                    state.log(format!("[Music] Now playing: {}", track.title));
 
                     let cancel = Arc::new(AtomicBool::new(false));
                     active_cancel = Some(Arc::clone(&cancel));
@@ -634,6 +895,39 @@ pub fn spawn_music_player(
                     let done_tx_c = done_tx.clone();
 
                     active_handle = Some(tokio::spawn(async move {
+                        if track.stream_url.is_empty() {
+                            if let Some(ref lq) = track.lazy_query {
+                                st_c.log(format!("[Music] Resolving stream for: {}", track.title));
+                                match resolve_ytdlp_track(&http_c, &st_c, lq, track.requested_by.clone()).await {
+                                    Ok(resolved) => {
+                                        track.stream_url = resolved.stream_url;
+                                        track.ext = resolved.ext;
+                                        track.user_agent = resolved.user_agent;
+                                        if track.duration_secs.is_none() {
+                                            track.duration_secs = resolved.duration_secs;
+                                        }
+                                        if let Ok(mut np) = st_c.now_playing.write() {
+                                            *np = Some(track.clone());
+                                        }
+                                    }
+                                    Err(err) => {
+                                        st_c.log_err(format!(
+                                            "[Music] Failed resolving '{}': {err}",
+                                            track.title
+                                        ));
+                                        let _ = done_tx_c.send(());
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+
+                        if cancel.load(Ordering::Relaxed) {
+                            let _ = done_tx_c.send(());
+                            return;
+                        }
+
+                        st_c.log(format!("[Music] Now playing: {}", track.title));
                         if let Err(err) = stream_track_opus(&http_c, &track, &opus_tx_c, cancel).await {
                             st_c.log_err(format!("[Music] Playback error ({}): {err}", track.title));
                         }

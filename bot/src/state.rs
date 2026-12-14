@@ -55,6 +55,7 @@ pub struct Track {
     pub title: String,
     pub webpage_url: String,
     pub stream_url: String,
+    pub lazy_query: Option<String>,
     pub ext: String,
     pub duration_secs: Option<u64>,
     pub requested_by: String,

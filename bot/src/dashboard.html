@@ -296,7 +296,7 @@
     </div>
 
     <div class="card">
-      <h2>🎵 Music Player (YouTube / Opus)</h2>
+      <h2>🎵 Music Player (YouTube / YT Music / Spotify)</h2>
       <div class="now-playing">
         <div id="nowPlayingText" style="font-size:0.92rem;color:var(--muted);">Tidak ada musik diputar.</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -306,7 +306,7 @@
         </div>
       </div>
       <div class="channel-row" style="margin-top:0;">
-        <input type="text" id="musicInput" placeholder="Cari judul lagu atau paste link YouTube..." onkeydown="if(event.key==='Enter') playMusic()" />
+        <input type="text" id="musicInput" placeholder="Judul lagu, link YouTube / YT Music, atau Spotify..." onkeydown="if(event.key==='Enter') playMusic()" />
         <button class="success" onclick="playMusic()">▶️ Play / Antre</button>
       </div>
       <div class="queue-list" id="queueList"></div>

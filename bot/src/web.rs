@@ -267,17 +267,26 @@ async fn handle_client(
                         let http_c = http.clone();
                         tokio::spawn(async move {
                             st_c.log(format!("[Music] Searching via Web UI: {query}"));
-                            match music::resolve_track(&http_c, &st_c, &query, "Web UI".to_string()).await {
-                                Ok(track) => {
+                            match music::resolve_input(&http_c, &st_c, &query, "Web UI".to_string()).await {
+                                Ok(music::ResolvedInput::Single(track)) => {
                                     st_c.log(format!("[Music] Queued: {}", track.title));
                                     st_c.send_music(MusicCommand::Enqueue(track));
+                                }
+                                Ok(music::ResolvedInput::Playlist { name, tracks }) => {
+                                    st_c.log(format!(
+                                        "[Music] Queued {} track(s) from Spotify '{name}'",
+                                        tracks.len()
+                                    ));
+                                    for track in tracks {
+                                        st_c.send_music(MusicCommand::Enqueue(track));
+                                    }
                                 }
                                 Err(err) => {
                                     st_c.log_err(format!("[Music] {err}"));
                                 }
                             }
                         });
-                        Ok("Mencari lagu di YouTube... pantau status di Now Playing / Log.")
+                        Ok("Memproses lagu / playlist (YouTube, YT Music, Spotify)... pantau di Now Playing / Log.")
                     }
                 }
                 "music_pause" => {

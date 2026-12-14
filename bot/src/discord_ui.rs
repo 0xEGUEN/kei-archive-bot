@@ -33,12 +33,12 @@ pub fn guild_commands_schema() -> Value {
         },
         {
             "name": "play",
-            "description": "Putar musik dari judul atau link YouTube",
+            "description": "Putar musik dari judul, YouTube, YouTube Music, atau Spotify",
             "type": 1,
             "options": [
                 {
                     "name": "query",
-                    "description": "Judul lagu atau link YouTube / stream Opus",
+                    "description": "Judul lagu, link YouTube / YouTube Music, atau link Spotify",
                     "type": 3,
                     "required": true
                 }
@@ -790,8 +790,8 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
                         return;
                     }
 
-                    match music::resolve_track(&http, &state, &query, username).await {
-                        Ok(track) => {
+                    match music::resolve_input(&http, &state, &query, username).await {
+                        Ok(music::ResolvedInput::Single(track)) => {
                             let title = track.title.clone();
                             let url = track.webpage_url.clone();
                             let dur = format_track_duration(track.duration_secs);
@@ -815,6 +815,25 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
                                         "title": if was_playing { "➕ Ditambahkan ke Antrean" } else { "🎵 Now Playing" },
                                         "color": 0x2ECC71u32,
                                         "description": desc
+                                    }]
+                                }),
+                            )
+                            .await;
+                        }
+                        Ok(music::ResolvedInput::Playlist { name, tracks }) => {
+                            let count = tracks.len();
+                            for track in tracks {
+                                state.send_music(MusicCommand::Enqueue(track));
+                            }
+                            edit_original_interaction(
+                                &http,
+                                app_id,
+                                token,
+                                json!({
+                                    "embeds": [{
+                                        "title": "📀 Playlist / Album Spotify Ditambahkan",
+                                        "color": 0x1DB954u32,
+                                        "description": format!("**{name}** — **{count} lagu** dimasukkan ke antrean! Cek daftar dengan `/queue`.")
                                     }]
                                 }),
                             )
@@ -1151,8 +1170,8 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
             return;
         }
 
-        match music::resolve_track(&http, &state, query, author_name).await {
-            Ok(track) => {
+        match music::resolve_input(&http, &state, query, author_name).await {
+            Ok(music::ResolvedInput::Single(track)) => {
                 let title = track.title.clone();
                 let url = track.webpage_url.clone();
                 let dur = format_track_duration(track.duration_secs);
@@ -1175,6 +1194,26 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
                             "title": if was_playing { "➕ Ditambahkan ke Antrean" } else { "🎵 Now Playing" },
                             "color": 0x2ECC71u32,
                             "description": desc
+                        }]
+                    }),
+                )
+                .await;
+            }
+            Ok(music::ResolvedInput::Playlist { name, tracks }) => {
+                let count = tracks.len();
+                for track in tracks {
+                    state.send_music(MusicCommand::Enqueue(track));
+                }
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({
+                        "embeds": [{
+                            "title": "📀 Playlist / Album Spotify Ditambahkan",
+                            "color": 0x1DB954u32,
+                            "description": format!("**{name}** — **{count} lagu** dimasukkan ke antrean! Cek daftar dengan `/queue`.")
                         }]
                     }),
                 )
