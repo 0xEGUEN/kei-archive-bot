@@ -1,12 +1,15 @@
 # Discord Always-On Voice Bot (Rust)
 
-Bot Discord ringan berbasis Rust murni (`serenity` + `songbird` gateway + voice WebSocket/UDP + `davey` DAVE E2EE) untuk stay 24/7 di satu voice channel tertentu. Dirancang agar bisa langsung dijalankan di **Pterodactyl / container Rust standar** tanpa perlu install `cmake` atau `libopus-dev`.
+Bot Discord ultra-ringan berbasis Rust murni (tanpa `serenity`, `songbird`, `cmake`, maupun `libopus`) untuk stay 24/7 di satu voice channel dengan dukungan Discord Gateway v10, Voice Gateway v8, UDP IP Discovery, dan DAVE E2EE (`davey`).
 
-## Fitur
-- **Tanpa `cmake` / `libopus`:** Tidak memakai audio driver berat, jadi cepat di-compile dan hemat RAM saat `cargo run --release`.
-- **DAVE E2EE Ready:** Mendukung Discord Voice Gateway v8 + protokol DAVE (`davey`).
-- **Auto-Reconnect:** Exponential backoff (`5s`–`60s`) jika koneksi terputus atau bot di-kick/dipindah dari voice channel target.
-- **Pterodactyl-Friendly:** Mendukung environment variable langsung dari panel maupun file `.env`, aman untuk `git pull` otomatis (`Cargo.lock` di-ignore agar tidak konflik saat auto-update), serta menangani `SIGINT` dan `SIGTERM`.
+Dirancang agar muat dan stabil di hosting gratis berspesifikasi kecil seperti **Pterodactyl 512 MB RAM / 1 GB Disk / 100% CPU**.
+
+## Optimasi Resource
+- **Tanpa library berat:** Langsung berbicara ke Discord Gateway v10 & Voice Gateway v8 lewat `tokio-tungstenite` + `rustls` + `davey`.
+- **Aman compile di 512 MB RAM:** `.cargo/config.toml` membatasi `jobs = 1` dan `[profile.release]` memakai `opt-level = 1`, `lto = false`, `debug = false`, `incremental = false`, `panic = "abort"`, `strip = true`.
+- **Hemat RAM saat jalan:** Runtime Tokio single-threaded (`current_thread`).
+- **Auto-reconnect:** Exponential backoff (`5s`–`60s`) jika gateway/voice putus atau bot di-kick/dipindah channel.
+- **Pterodactyl-friendly:** Mendukung `.env` maupun Environment Variables panel, `Cargo.lock` di-ignore agar `git pull` otomatis tidak konflik, serta mendukung `SIGINT` dan `SIGTERM`.
 
 ## Cara Setup
 
@@ -18,16 +21,15 @@ Bot Discord ringan berbasis Rust murni (`serenity` + `songbird` gateway + voice 
      - Bot Permissions: `View Channels`, `Connect`
    - Invite bot ke server kamu.
 
-2. **Ambil `GUILD_ID` dan `VOICE_CHANNEL_ID`**
-   - Aktifkan **Developer Mode** di Discord (**Settings -> Advanced**).
-   - Klik kanan server -> **Copy Server ID** (`GUILD_ID`).
-   - Klik kanan voice channel tujuan -> **Copy Channel ID** (`VOICE_CHANNEL_ID`).
+2. **Konfigurasi Environment**
+   Isi `.env` (salin dari `.env.example`) atau set Environment Variables:
+   - `DISCORD_TOKEN`
+   - `GUILD_ID`
+   - `VOICE_CHANNEL_ID`
+   - `SELF_MUTE` (opsional, default `true`)
+   - `SELF_DEAF` (opsional, default `true`)
 
-3. **Konfigurasi Environment**
-   - Buat file `.env` (salin dari `.env.example`) **atau** langsung isi environment variable `DISCORD_TOKEN`, `GUILD_ID`, `VOICE_CHANNEL_ID` (opsional `SELF_MUTE`, `SELF_DEAF`) di panel hosting.
-
-4. **Jalankan (Pterodactyl / Linux / Windows)**
-   Startup command Pterodactyl:
+3. **Jalankan**
    ```bash
    if [[ -d .git ]] && [[ 1 == "1" ]]; then git pull; fi; cargo run --release
    ```

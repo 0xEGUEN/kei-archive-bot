@@ -2,7 +2,7 @@
 name = "discord-voice-always-on"
 version = "0.1.0"
 edition = "2021"
-description = "Lightweight pure-Rust always-on Discord voice channel bot"
+description = "Ultra-lightweight pure-Rust always-on Discord voice channel bot"
 
 [dependencies]
 davey = "0.1"
@@ -10,25 +10,15 @@ dotenvy = "0.15"
 futures-util = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = "1"
-serenity = { version = "0.12", default-features = false, features = [
-    "cache",
-    "client",
-    "gateway",
-    "http",
-    "model",
-    "rustls_backend",
-    "utils",
-] }
 serenity-voice-model = "0.3"
-songbird = { version = "0.6", default-features = false, features = [
-    "gateway",
-    "serenity",
-] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 1
+debug = false
 lto = false
 codegen-units = 16
+incremental = false
+panic = "abort"
 strip = true

@@ -17,7 +17,6 @@ use serenity_voice_model::{
     },
     serialize_binary_event, Event as VoiceEvent, ProtocolData,
 };
-use songbird::ConnectionInfo;
 use tokio::{
     net::{TcpStream, UdpSocket},
     sync::watch,
@@ -34,6 +33,16 @@ const PREFERRED_MODES: [&str; 2] = [
     "aead_aes256_gcm_rtpsize",
     "aead_xchacha20_poly1305_rtpsize",
 ];
+
+#[derive(Clone, Debug)]
+pub struct VoiceConnectionInfo {
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub user_id: u64,
+    pub session_id: String,
+    pub token: String,
+    pub endpoint: String,
+}
 
 async fn send_json(ws: &mut WsStream, event: &VoiceEvent) -> Result<(), String> {
     let payload = serde_json::to_string(event).map_err(|e| format!("JSON encode error: {e}"))?;
@@ -69,8 +78,8 @@ async fn udp_ip_discovery(ip: IpAddr, port: u16, ssrc: u32) -> Result<(UdpSocket
         .map_err(|e| format!("UDP connect error: {e}"))?;
 
     let mut req = [0u8; 74];
-    req[0..2].copy_from_slice(&1u16.to_be_bytes()); // Request
-    req[2..4].copy_from_slice(&70u16.to_be_bytes()); // Length
+    req[0..2].copy_from_slice(&1u16.to_be_bytes());
+    req[2..4].copy_from_slice(&70u16.to_be_bytes());
     req[4..8].copy_from_slice(&ssrc.to_be_bytes());
 
     udp.send(&req)
@@ -111,7 +120,12 @@ struct DaveState {
 }
 
 impl DaveState {
-    fn new(user_id: u64, channel_id: u64, protocol_version: u16, session: Option<davey::DaveSession>) -> Self {
+    fn new(
+        user_id: u64,
+        channel_id: u64,
+        protocol_version: u16,
+        session: Option<davey::DaveSession>,
+    ) -> Self {
         let mut recognized_user_ids = HashSet::new();
         recognized_user_ids.insert(VoiceUserId(user_id));
 
@@ -135,8 +149,9 @@ impl DaveState {
                     .create_key_package()
                     .map_err(|e| format!("DAVE key package error: {e:?}"))?
             } else {
-                let mut session = davey::DaveSession::new(version, self.user_id, self.channel_id, None)
-                    .map_err(|e| format!("DAVE init error: {e:?}"))?;
+                let mut session =
+                    davey::DaveSession::new(version, self.user_id, self.channel_id, None)
+                        .map_err(|e| format!("DAVE init error: {e:?}"))?;
                 let kp = session
                     .create_key_package()
                     .map_err(|e| format!("DAVE key package error: {e:?}"))?;
@@ -144,7 +159,11 @@ impl DaveState {
                 kp
             };
 
-            send_binary(ws, &VoiceEvent::DaveMlsKeyPackage(DaveMlsKeyPackage { key_package })).await?;
+            send_binary(
+                ws,
+                &VoiceEvent::DaveMlsKeyPackage(DaveMlsKeyPackage { key_package }),
+            )
+            .await?;
         } else if let Some(ref mut session) = self.session {
             let _ = session.reset();
             session.set_passthrough_mode(true, Some(10));
@@ -309,7 +328,7 @@ impl DaveState {
 }
 
 pub async fn run_voice_session(
-    info: ConnectionInfo,
+    info: VoiceConnectionInfo,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let url = format!("wss://{}/?v={GATEWAY_VERSION}", info.endpoint);
@@ -325,17 +344,13 @@ pub async fn run_voice_session(
     .map_err(|_| "Voice WebSocket connect timed out".to_string())?
     .map_err(|e| format!("Voice WebSocket connect error: {e}"))?;
 
-    let user_id: u64 = info.user_id.0.into();
-    let guild_id: u64 = info.guild_id.0.into();
-    let channel_id: u64 = info.channel_id.0.into();
-
     send_json(
         &mut ws,
         &VoiceEvent::from(Identify {
-            server_id: VoiceGuildId(guild_id),
+            server_id: VoiceGuildId(info.guild_id),
             session_id: info.session_id.clone(),
             token: info.token.clone(),
-            user_id: VoiceUserId(user_id),
+            user_id: VoiceUserId(info.user_id),
             max_dave_protocol_version: Some(davey::DAVE_PROTOCOL_VERSION),
         }),
     )
@@ -347,9 +362,12 @@ pub async fn run_voice_session(
 
     let handshake_deadline = Instant::now() + Duration::from_secs(15);
     while hello.is_none() || ready.is_none() {
-        let Some(event) = timeout(handshake_deadline.saturating_duration_since(Instant::now()), recv_event(&mut ws))
-            .await
-            .map_err(|_| "Voice handshake timed out waiting for Hello/Ready".to_string())??
+        let Some(event) = timeout(
+            handshake_deadline.saturating_duration_since(Instant::now()),
+            recv_event(&mut ws),
+        )
+        .await
+        .map_err(|_| "Voice handshake timed out waiting for Hello/Ready".to_string())??
         else {
             continue;
         };
@@ -389,9 +407,12 @@ pub async fn run_voice_session(
 
     let desc_deadline = Instant::now() + Duration::from_secs(15);
     let session_desc = loop {
-        let Some(event) = timeout(desc_deadline.saturating_duration_since(Instant::now()), recv_event(&mut ws))
-            .await
-            .map_err(|_| "Voice handshake timed out waiting for SessionDescription".to_string())??
+        let Some(event) = timeout(
+            desc_deadline.saturating_duration_since(Instant::now()),
+            recv_event(&mut ws),
+        )
+        .await
+        .map_err(|_| "Voice handshake timed out waiting for SessionDescription".to_string())??
         else {
             continue;
         };
@@ -403,7 +424,7 @@ pub async fn run_voice_session(
     };
 
     let dave_session = if let Some(version) = NonZeroU16::new(session_desc.dave_protocol_version) {
-        let mut session = davey::DaveSession::new(version, user_id, channel_id, None)
+        let mut session = davey::DaveSession::new(version, info.user_id, info.channel_id, None)
             .map_err(|e| format!("DAVE init error: {e:?}"))?;
         let key_package = session
             .create_key_package()
@@ -419,8 +440,8 @@ pub async fn run_voice_session(
     };
 
     let mut dave = DaveState::new(
-        user_id,
-        channel_id,
+        info.user_id,
+        info.channel_id,
         session_desc.dave_protocol_version,
         dave_session,
     );
@@ -430,8 +451,8 @@ pub async fn run_voice_session(
     }
 
     println!(
-        "[Voice] Voice session ready (endpoint: {}, DAVE v{}).",
-        info.endpoint, session_desc.dave_protocol_version
+        "[Voice] Connected and staying always-on in channel {} (endpoint: {}, DAVE v{}).",
+        info.channel_id, info.endpoint, session_desc.dave_protocol_version
     );
 
     let heartbeat_interval = Duration::from_secs_f64((hello.heartbeat_interval / 1000.0).max(1.0));
