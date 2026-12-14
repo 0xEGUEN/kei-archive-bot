@@ -1,0 +1,227 @@
+use std::{sync::Arc, time::Duration};
+
+use reqwest::Client;
+use serde_json::{json, Value};
+
+use crate::{discord::DISCORD_API, state::AppState};
+
+pub fn guild_commands_schema() -> Value {
+    json!([
+        {
+            "name": "voice",
+            "description": "Buka menu kontrol Always-On Voice & Music Bot",
+            "type": 1
+        },
+        {
+            "name": "play",
+            "description": "Putar musik dari judul, YouTube, YouTube Music, atau Spotify",
+            "type": 1,
+            "options": [
+                {
+                    "name": "query",
+                    "description": "Judul lagu, link YouTube / YouTube Music, atau link Spotify",
+                    "type": 3,
+                    "required": true
+                }
+            ]
+        },
+        {
+            "name": "skip",
+            "description": "Lewati lagu yang sedang diputar",
+            "type": 1
+        },
+        {
+            "name": "stop",
+            "description": "Hentikan musik & kosongkan antrean (tetap stay di voice)",
+            "type": 1
+        },
+        {
+            "name": "queue",
+            "description": "Lihat lagu yang sedang diputar & antrean musik",
+            "type": 1
+        },
+        {
+            "name": "status",
+            "description": "[Admin/Owner] Ubah custom status bot (Listening to / Playing / Watching)",
+            "type": 1,
+            "options": [
+                {
+                    "name": "text",
+                    "description": "Teks status (contoh: /voice | /play atau m!help)",
+                    "type": 3,
+                    "required": true
+                },
+                {
+                    "name": "type",
+                    "description": "Jenis aktivitas (default: Listening to)",
+                    "type": 3,
+                    "required": false,
+                    "choices": [
+                        { "name": "Listening to", "value": "listening" },
+                        { "name": "Playing", "value": "playing" },
+                        { "name": "Watching", "value": "watching" },
+                        { "name": "Competing in", "value": "competing" },
+                        { "name": "Custom", "value": "custom" }
+                    ]
+                },
+                {
+                    "name": "online",
+                    "description": "Status online bot (default: online)",
+                    "type": 3,
+                    "required": false,
+                    "choices": [
+                        { "name": "Online (Hijau)", "value": "online" },
+                        { "name": "Idle (Kuning)", "value": "idle" },
+                        { "name": "Do Not Disturb (Merah)", "value": "dnd" },
+                        { "name": "Invisible (Abu-abu)", "value": "invisible" }
+                    ]
+                }
+            ]
+        }
+    ])
+}
+
+async fn put_json_with_retry(
+    http: &Client,
+    token: &str,
+    url: &str,
+    body: &Value,
+) -> Result<reqwest::Response, String> {
+    for attempt in 0..3 {
+        let resp = http
+            .put(url)
+            .header("Authorization", format!("Bot {token}"))
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP error: {e}"))?;
+
+        if resp.status().as_u16() == 429 && attempt < 2 {
+            let wait_secs = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("retry_after").and_then(Value::as_f64))
+                .unwrap_or(2.0)
+                .clamp(0.5, 10.0);
+            tokio::time::sleep(Duration::from_secs_f64(wait_secs + 0.2)).await;
+            continue;
+        }
+
+        return Ok(resp);
+    }
+
+    Err("Rate limited after retries".to_string())
+}
+
+pub async fn clear_global_commands(
+    http: &Client,
+    state: &Arc<AppState>,
+    app_id: u64,
+) -> Result<(), String> {
+    let url = format!("{DISCORD_API}/applications/{app_id}/commands");
+    let resp = put_json_with_retry(http, &state.config.token, &url, &json!([])).await?;
+
+    if resp.status().is_success() {
+        state.log("[Discord UI] Cleared stale global slash commands.");
+        Ok(())
+    } else {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        Err(format!("Clear global commands failed ({status}): {text}"))
+    }
+}
+
+pub async fn register_guild_commands(
+    http: &Client,
+    state: &Arc<AppState>,
+    app_id: u64,
+    guild_id: u64,
+) {
+    let url = format!("{DISCORD_API}/applications/{app_id}/guilds/{guild_id}/commands");
+    let body = guild_commands_schema();
+
+    match put_json_with_retry(http, &state.config.token, &url, &body).await {
+        Ok(resp) if resp.status().is_success() => {
+            state.log(format!(
+                "[Discord UI] Slash commands (/voice, /play, /skip, /stop, /queue, /status) synced on guild {guild_id}."
+            ));
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            state.log_err(format!(
+                "[Discord UI] Failed to register commands on {guild_id} ({status}): {text}"
+            ));
+        }
+        Err(err) => {
+            state.log_err(format!("[Discord UI] Error registering commands: {err}"));
+        }
+    }
+}
+
+pub async fn reset_and_resync_commands(
+    http: &Client,
+    state: &Arc<AppState>,
+    only_guild: Option<u64>,
+) -> Result<usize, String> {
+    let app_id = state
+        .application_id
+        .read()
+        .ok()
+        .and_then(|g| *g)
+        .ok_or_else(|| "Application ID belum tersedia (bot belum login).".to_string())?;
+
+    if let Err(err) = clear_global_commands(http, state, app_id).await {
+        state.log_err(format!("[Discord UI] {err}"));
+    }
+
+    let guild_ids: Vec<u64> = match only_guild {
+        Some(gid) => vec![gid],
+        None => state
+            .guild_names
+            .read()
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default(),
+    };
+
+    if guild_ids.is_empty() {
+        return Err("Bot belum terdeteksi di server manapun.".to_string());
+    }
+
+    let body = guild_commands_schema();
+    let mut synced = 0usize;
+    let mut last_err: Option<String> = None;
+
+    for gid in guild_ids {
+        let url = format!("{DISCORD_API}/applications/{app_id}/guilds/{gid}/commands");
+        match put_json_with_retry(http, &state.config.token, &url, &body).await {
+            Ok(resp) if resp.status().is_success() => {
+                synced += 1;
+                state.log(format!(
+                    "[Discord UI] Atomic bulk-synced all slash commands on guild {gid}."
+                ));
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                let msg = format!("Guild {gid} gagal ({status}): {text}");
+                state.log_err(format!("[Discord UI] {msg}"));
+                last_err = Some(msg);
+            }
+            Err(err) => {
+                let msg = format!("Guild {gid} error: {err}");
+                state.log_err(format!("[Discord UI] {msg}"));
+                last_err = Some(msg);
+            }
+        }
+    }
+
+    if synced == 0 {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+
+    Ok(synced)
+}

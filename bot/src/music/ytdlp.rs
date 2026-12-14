@@ -1,0 +1,400 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Duration,
+};
+
+use reqwest::Client;
+use serde_json::Value;
+use tokio::{process::Command, sync::Mutex, time::timeout};
+
+use crate::state::{AppState, Track};
+
+const YTDLP_LOCAL_PATH: &str = ".bin/yt-dlp";
+const YTDLP_TMP_PATH: &str = ".bin/yt-dlp.tmp";
+const QJS_LOCAL_PATH: &str = ".bin/qjs";
+const QJS_TMP_PATH: &str = ".bin/qjs.tmp";
+
+static YTDLP_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn ytdlp_op_lock() -> &'static Mutex<()> {
+    YTDLP_OP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn cleanup_local_ytdlp(state: &AppState) {
+    let mut removed = false;
+    for path in [YTDLP_LOCAL_PATH, YTDLP_TMP_PATH, QJS_LOCAL_PATH, QJS_TMP_PATH] {
+        if Path::new(path).is_file() && fs::remove_file(path).is_ok() {
+            removed = true;
+        }
+    }
+    if removed {
+        state.log("[Music] Deleted temporary yt-dlp/qjs binaries to free storage.");
+    }
+}
+
+fn is_direct_opus_url(query: &str) -> Option<&'static str> {
+    let lower = query.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    let path_part = lower.split('?').next().unwrap_or(&lower);
+    if path_part.ends_with(".ogg") || path_part.ends_with(".opus") {
+        Some("ogg")
+    } else if path_part.ends_with(".webm") || path_part.ends_with(".mkv") {
+        Some("webm")
+    } else {
+        None
+    }
+}
+
+fn is_musl_linux() -> bool {
+    if Path::new("/etc/alpine-release").exists() {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir("/lib") {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("ld-musl") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ytdlp_release_asset() -> Option<&'static str> {
+    if env::consts::OS != "linux" {
+        return None;
+    }
+    let musl = is_musl_linux();
+    match (env::consts::ARCH, musl) {
+        ("x86_64", false) => Some("yt-dlp_linux"),
+        ("x86_64", true) => Some("yt-dlp_musllinux"),
+        ("aarch64", false) => Some("yt-dlp_linux_aarch64"),
+        ("aarch64", true) => Some("yt-dlp_musllinux_aarch64"),
+        _ => None,
+    }
+}
+
+fn qjs_release_asset() -> Option<&'static str> {
+    if env::consts::OS != "linux" {
+        return None;
+    }
+    match env::consts::ARCH {
+        "x86_64" => Some("qjs-linux-x86_64"),
+        "aarch64" => Some("qjs-linux-aarch64"),
+        _ => None,
+    }
+}
+
+async fn ensure_js_runtime(http: &Client, state: &AppState) -> Option<String> {
+    if let Ok(out) = Command::new("deno").arg("--version").output().await {
+        if out.status.success() {
+            return Some("deno".to_string());
+        }
+    }
+    if let Ok(out) = Command::new("qjs").arg("--help").output().await {
+        if out.status.success() {
+            return Some("quickjs".to_string());
+        }
+    }
+    if let Ok(out) = Command::new("node").arg("--version").output().await {
+        if out.status.success() {
+            return Some("node".to_string());
+        }
+    }
+
+    let local = PathBuf::from(QJS_LOCAL_PATH);
+    if local.is_file() && fs::metadata(&local).map(|m| m.len() > 100_000).unwrap_or(false) {
+        let abs = fs::canonicalize(&local).unwrap_or(local);
+        return Some(format!("quickjs:{}", abs.display()));
+    }
+
+    let asset = qjs_release_asset()?;
+    let url = format!("https://github.com/quickjs-ng/quickjs/releases/latest/download/{asset}");
+    state.log(format!("[Music] Downloading temporary JS runtime {asset} (~2.4 MB)..."));
+
+    if let Some(parent) = local.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let resp = timeout(Duration::from_secs(60), http.get(&url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = timeout(Duration::from_secs(60), resp.bytes())
+        .await
+        .ok()?
+        .ok()?;
+
+    let tmp = PathBuf::from(QJS_TMP_PATH);
+    fs::write(&tmp, &bytes).ok()?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(&tmp) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(&tmp, perms);
+        }
+    }
+
+    fs::rename(&tmp, &local).ok()?;
+    let abs = fs::canonicalize(&local).unwrap_or(local);
+    Some(format!("quickjs:{}", abs.display()))
+}
+
+async fn ensure_ytdlp(http: &Client, state: &AppState) -> Result<(PathBuf, bool), String> {
+    if let Ok(out) = Command::new("yt-dlp").arg("--version").output().await {
+        if out.status.success() {
+            return Ok((PathBuf::from("yt-dlp"), false));
+        }
+    }
+
+    let local = PathBuf::from(YTDLP_LOCAL_PATH);
+    if local.is_file() && fs::metadata(&local).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        return Ok((local, true));
+    }
+
+    let asset = ytdlp_release_asset().ok_or_else(|| {
+        "yt-dlp tidak ditemukan di PATH. Install yt-dlp dulu di sistem ini.".to_string()
+    })?;
+    let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
+    state.log(format!("[Music] Downloading temporary {asset}..."));
+
+    if let Some(parent) = local.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Gagal membuat folder .bin: {e}"))?;
+    }
+
+    let resp = timeout(Duration::from_secs(120), http.get(&url).send())
+        .await
+        .map_err(|_| "Download yt-dlp timeout".to_string())?
+        .map_err(|e| format!("Gagal download yt-dlp: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Download yt-dlp HTTP {}", resp.status()));
+    }
+
+    let bytes = timeout(Duration::from_secs(120), resp.bytes())
+        .await
+        .map_err(|_| "Download body yt-dlp timeout".to_string())?
+        .map_err(|e| format!("Gagal membaca file yt-dlp: {e}"))?;
+
+    let tmp = PathBuf::from(YTDLP_TMP_PATH);
+    fs::write(&tmp, &bytes).map_err(|e| format!("Gagal menyimpan yt-dlp: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&tmp)
+            .map_err(|e| format!("metadata error: {e}"))?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp, perms).map_err(|e| format!("chmod error: {e}"))?;
+    }
+
+    fs::rename(&tmp, &local).map_err(|e| format!("Gagal memindahkan yt-dlp: {e}"))?;
+    state.log(format!(
+        "[Music] yt-dlp siap ({:.1} MB).",
+        bytes.len() as f64 / (1024.0 * 1024.0)
+    ));
+    Ok((local, true))
+}
+
+async fn run_ytdlp_resolve(
+    ytdlp_bin: &Path,
+    target: &str,
+    cookies: Option<&str>,
+    js_runtime: Option<&str>,
+    extractor_args: Option<&str>,
+) -> Result<Value, String> {
+    let mut cmd = Command::new(ytdlp_bin);
+    cmd.args([
+        "--no-playlist",
+        "--no-warnings",
+        "--no-cache-dir",
+        "--no-check-certificates",
+        "-f",
+        "251/250/249/ba[acodec=opus]/ba[ext=webm]/ba[ext=ogg]",
+        "--dump-single-json",
+    ]);
+
+    if let Some(rt) = js_runtime {
+        cmd.args(["--no-js-runtimes", "--js-runtimes", rt]);
+        cmd.args(["--remote-components", "ejs:github"]);
+    }
+    if let Some(c) = cookies {
+        cmd.args(["--cookies", c]);
+    }
+    if let Some(ea) = extractor_args {
+        cmd.args(["--extractor-args", ea]);
+    }
+
+    cmd.arg(target);
+
+    let output = timeout(Duration::from_secs(55), cmd.output())
+        .await
+        .map_err(|_| "Pencarian YouTube timeout (55 detik)".to_string())?
+        .map_err(|e| format!("Gagal menjalankan yt-dlp: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first_err = stderr
+            .lines()
+            .find(|l| l.contains("ERROR"))
+            .unwrap_or(stderr.trim());
+        return Err(first_err.chars().take(240).collect());
+    }
+
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Output JSON yt-dlp tidak valid: {e}"))
+}
+
+pub async fn resolve_ytdlp_track(
+    http: &Client,
+    state: &AppState,
+    raw_query: &str,
+    requested_by: String,
+    requested_by_id: Option<u64>,
+) -> Result<Track, String> {
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return Err("Masukkan judul lagu atau link YouTube.".to_string());
+    }
+
+    if let Some(ext) = is_direct_opus_url(query) {
+        let title = query
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.split('?').next())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Direct Audio Stream")
+            .to_string();
+        return Ok(Track {
+            title,
+            author: "Direct Stream".to_string(),
+            thumbnail: None,
+            webpage_url: query.to_string(),
+            stream_url: query.to_string(),
+            lazy_query: None,
+            ext: ext.to_string(),
+            duration_secs: None,
+            requested_by,
+            requested_by_id,
+            user_agent: None,
+        });
+    }
+
+    let _op_guard = ytdlp_op_lock().lock().await;
+
+    let (ytdlp_bin, is_local_temp) = ensure_ytdlp(http, state).await?;
+    let js_runtime = ensure_js_runtime(http, state).await;
+    let target = if query.starts_with("http://") || query.starts_with("https://") {
+        query.to_string()
+    } else {
+        format!("ytsearch1:{query}")
+    };
+
+    let cookies = state.config.ytdlp_cookies.as_deref();
+
+    let resolve_res = match run_ytdlp_resolve(
+        &ytdlp_bin,
+        &target,
+        cookies,
+        js_runtime.as_deref(),
+        None,
+    )
+    .await
+    {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            state.log_err(format!(
+                "[Music] First yt-dlp attempt failed ({first_err}), retrying with web/tv clients..."
+            ));
+            run_ytdlp_resolve(
+                &ytdlp_bin,
+                &target,
+                cookies,
+                js_runtime.as_deref(),
+                Some("youtube:player_client=tv,web,mweb"),
+            )
+            .await
+            .map_err(|second_err| {
+                if second_err.contains("Sign in") || second_err.contains("bot") {
+                    format!(
+                        "YouTube memblokir IP VPS sementara ({second_err}). Upload file `cookies.txt` ke folder server untuk mengatasinya."
+                    )
+                } else {
+                    format!("Gagal mencari lagu: {second_err}")
+                }
+            })
+        }
+    };
+
+    if is_local_temp && !state.config.ytdlp_keep_binary {
+        cleanup_local_ytdlp(state);
+    }
+
+    let val = resolve_res?;
+    let entry = val.pointer("/entries/0").unwrap_or(&val);
+
+    let stream_url = entry
+        .get("url")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| "Tidak ditemukan stream audio Opus untuk lagu ini.".to_string())?;
+
+    let title = entry
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown Title")
+        .to_string();
+    let author = entry
+        .get("artist")
+        .or_else(|| entry.get("channel"))
+        .or_else(|| entry.get("uploader"))
+        .and_then(Value::as_str)
+        .unwrap_or("YouTube")
+        .to_string();
+    let thumbnail = entry
+        .get("thumbnail")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let webpage_url = entry
+        .get("webpage_url")
+        .or_else(|| entry.get("original_url"))
+        .and_then(Value::as_str)
+        .unwrap_or(query)
+        .to_string();
+    let duration_secs = entry
+        .get("duration")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
+    let ext = entry
+        .get("ext")
+        .and_then(Value::as_str)
+        .unwrap_or("webm")
+        .to_string();
+    let user_agent = entry
+        .pointer("/http_headers/User-Agent")
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    Ok(Track {
+        title,
+        author,
+        thumbnail,
+        webpage_url: webpage_url.clone(),
+        stream_url,
+        lazy_query: Some(webpage_url),
+        ext,
+        duration_secs,
+        requested_by,
+        requested_by_id,
+        user_agent,
+    })
+}

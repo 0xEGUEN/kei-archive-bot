@@ -1,0 +1,72 @@
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::{discord::store_voice_channels_from_slice, state::AppState};
+
+pub fn ingest_guild_create(state: &AppState, d: &Value) -> Option<u64> {
+    let guild_id = d.get("id").and_then(Value::as_str)?.parse::<u64>().ok()?;
+
+    if let Some(name) = d.get("name").and_then(Value::as_str) {
+        if let Ok(mut names) = state.guild_names.write() {
+            names.insert(guild_id, name.to_string());
+        }
+    }
+
+    if let Some(owner_id) = d
+        .get("owner_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        if let Ok(mut owners) = state.guild_owners.write() {
+            owners.insert(guild_id, owner_id);
+        }
+    }
+
+    if let Some(roles) = d.get("roles").and_then(Value::as_array) {
+        let mut map = HashMap::new();
+        for role in roles {
+            if let (Some(rid), Some(perms)) = (
+                role.get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok()),
+                role.get("permissions")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                map.insert(rid, perms);
+            }
+        }
+        if let Ok(mut all_roles) = state.guild_roles.write() {
+            all_roles.insert(guild_id, map);
+        }
+    }
+
+    if let Some(channels) = d.get("channels").and_then(Value::as_array) {
+        store_voice_channels_from_slice(state, guild_id, channels);
+    }
+
+    if let Some(vstates) = d.get("voice_states").and_then(Value::as_array) {
+        if let Ok(mut user_vc) = state.user_voice_channels.write() {
+            for vs in vstates {
+                let uid = vs
+                    .get("user_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok());
+                let cid = vs
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok());
+                if let Some(u) = uid {
+                    if let Some(c) = cid {
+                        user_vc.insert((guild_id, u), c);
+                    } else {
+                        user_vc.remove(&(guild_id, u));
+                    }
+                }
+            }
+        }
+    }
+
+    Some(guild_id)
+}

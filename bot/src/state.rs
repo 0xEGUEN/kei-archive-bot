@@ -1,7 +1,5 @@
 use std::{
     collections::{HashMap, VecDeque},
-    env, fs,
-    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         RwLock,
@@ -9,35 +7,11 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+use crate::config::{load_saved_state, write_saved_state, Config, PresenceConfig};
+
 const MAX_LOG_LINES: usize = 80;
-const STATE_FILE: &str = ".bin/state.json";
-
-#[derive(Clone)]
-pub struct Config {
-    pub token: String,
-    pub guild_id: Option<u64>,
-    pub voice_channel_id: Option<u64>,
-    pub self_mute: bool,
-    pub self_deaf: bool,
-    pub web_enabled: bool,
-    pub web_port: u16,
-    pub web_password: Option<String>,
-    pub public_controls: bool,
-    pub ytdlp_cookies: Option<String>,
-    pub ytdlp_keep_binary: bool,
-    pub owner_id: Option<u64>,
-    pub default_presence: PresenceConfig,
-}
-
-#[derive(Clone, Debug)]
-pub struct PresenceConfig {
-    pub online_status: String,
-    pub activity_type: u8,
-    pub activity_text: String,
-}
 
 #[derive(Clone, Debug)]
 pub enum BotCommand {
@@ -103,45 +77,6 @@ pub enum VoiceStatus {
     Disconnected {
         reason: String,
     },
-}
-
-#[derive(Default)]
-struct SavedState {
-    guild_id: Option<u64>,
-    channel_id: Option<u64>,
-    self_mute: Option<bool>,
-    self_deaf: Option<bool>,
-    online_status: Option<String>,
-    activity_type: Option<u8>,
-    activity_text: Option<String>,
-}
-
-fn load_saved_state() -> SavedState {
-    let Ok(raw) = fs::read_to_string(STATE_FILE) else {
-        return SavedState::default();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return SavedState::default();
-    };
-    SavedState {
-        guild_id: val
-            .get("guild_id")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
-        channel_id: val
-            .get("channel_id")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
-        self_mute: val.get("self_mute").and_then(Value::as_bool),
-        self_deaf: val.get("self_deaf").and_then(Value::as_bool),
-        online_status: val
-            .get("online_status")
-            .and_then(Value::as_str)
-            .map(String::from),
-        activity_type: val.get("activity_type").and_then(Value::as_u64).map(|v| v as u8),
-        activity_text: val
-            .get("activity_text")
-            .and_then(Value::as_str)
-            .map(String::from),
-    }
 }
 
 pub struct AppState {
@@ -251,40 +186,29 @@ impl AppState {
     }
 
     pub fn persist_state(&self) {
-        let gid = self.guild_id();
-        let cid = self.channel_id();
         let p = self.get_presence();
-        let data = json!({
-            "guild_id": gid.map(|v| v.to_string()),
-            "channel_id": cid.map(|v| v.to_string()),
-            "self_mute": self.is_muted(),
-            "self_deaf": self.is_deafened(),
-            "online_status": p.online_status,
-            "activity_type": p.activity_type,
-            "activity_text": p.activity_text
-        });
-        if let Some(parent) = Path::new(STATE_FILE).parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(STATE_FILE, data.to_string());
+        write_saved_state(
+            self.guild_id(),
+            self.channel_id(),
+            self.is_muted(),
+            self.is_deafened(),
+            &p,
+        );
     }
 
     pub fn log(&self, line: impl Into<String>) {
         let msg = line.into();
         println!("{msg}");
-        let ts = format_utc_hms();
-        let entry = format!("[{ts}] {msg}");
-        if let Ok(mut logs) = self.logs.write() {
-            if logs.len() >= MAX_LOG_LINES {
-                logs.pop_front();
-            }
-            logs.push_back(entry);
-        }
+        self.push_log_entry(msg);
     }
 
     pub fn log_err(&self, line: impl Into<String>) {
         let msg = line.into();
         eprintln!("{msg}");
+        self.push_log_entry(msg);
+    }
+
+    fn push_log_entry(&self, msg: String) {
         let ts = format_utc_hms();
         let entry = format!("[{ts}] {msg}");
         if let Ok(mut logs) = self.logs.write() {
@@ -500,131 +424,4 @@ fn format_utc_hms() -> String {
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     format!("{h:02}:{m:02}:{s:02}Z")
-}
-
-fn parse_bool_env(name: &str, default: bool) -> bool {
-    match env::var(name) {
-        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" | "y" => true,
-            "false" | "0" | "no" | "n" => false,
-            _ => default,
-        },
-        Err(_) => default,
-    }
-}
-
-fn parse_optional_u64_env(name: &str) -> Result<Option<u64>, String> {
-    match env::var(name) {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                trimmed
-                    .parse::<u64>()
-                    .map(Some)
-                    .map_err(|_| format!("{name} '{trimmed}' must be a valid integer ID"))
-            }
-        }
-        Err(_) => Ok(None),
-    }
-}
-
-fn parse_port_env() -> u16 {
-    for key in ["SERVER_PORT", "PORT", "WEB_PORT"] {
-        if let Ok(raw) = env::var(key) {
-            if let Ok(port) = raw.trim().parse::<u16>() {
-                if port > 0 {
-                    return port;
-                }
-            }
-        }
-    }
-    8080
-}
-
-pub fn load_config() -> Result<Config, String> {
-    let token = env::var("DISCORD_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "DISCORD_TOKEN is missing".to_string())?;
-
-    let guild_id = parse_optional_u64_env("GUILD_ID")?;
-    let voice_channel_id = parse_optional_u64_env("VOICE_CHANNEL_ID")?;
-
-    let web_password = env::var("WEB_PASSWORD")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let ytdlp_cookies = env::var("YTDLP_COOKIES")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            if Path::new("cookies.txt").is_file() {
-                Some("cookies.txt".to_string())
-            } else {
-                None
-            }
-        });
-
-    let owner_id = parse_optional_u64_env("OWNER_ID")?;
-    let online_status = env::var("BOT_ONLINE_STATUS")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| matches!(s.as_str(), "online" | "idle" | "dnd" | "invisible"))
-        .unwrap_or_else(|| "online".to_string());
-    let activity_type = env::var("BOT_STATUS_TYPE")
-        .ok()
-        .map(|s| parse_activity_type(&s))
-        .unwrap_or(2); // 2 = Listening to
-    let activity_text = env::var("BOT_STATUS_TEXT")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/voice | /play".to_string());
-
-    Ok(Config {
-        token,
-        guild_id,
-        voice_channel_id,
-        self_mute: parse_bool_env("SELF_MUTE", true),
-        self_deaf: parse_bool_env("SELF_DEAF", true),
-        web_enabled: parse_bool_env("WEB_ENABLED", true),
-        web_port: parse_port_env(),
-        web_password,
-        public_controls: parse_bool_env("PUBLIC_CONTROLS", false),
-        ytdlp_cookies,
-        ytdlp_keep_binary: parse_bool_env("YTDLP_KEEP_BINARY", false),
-        owner_id,
-        default_presence: PresenceConfig {
-            online_status,
-            activity_type,
-            activity_text,
-        },
-    })
-}
-
-pub fn parse_activity_type(raw: &str) -> u8 {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "playing" | "play" => 0,
-        "2" | "listening" | "listen" => 2,
-        "3" | "watching" | "watch" => 3,
-        "4" | "custom" => 4,
-        "5" | "competing" | "compete" => 5,
-        _ => 2,
-    }
-}
-
-pub fn activity_type_label(t: u8) -> &'static str {
-    match t {
-        0 => "Playing",
-        2 => "Listening to",
-        3 => "Watching",
-        4 => "Custom",
-        5 => "Competing in",
-        _ => "Listening to",
-    }
 }

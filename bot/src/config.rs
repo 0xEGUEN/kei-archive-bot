@@ -1,0 +1,220 @@
+use std::{env, fs, path::Path};
+
+use serde_json::{json, Value};
+
+pub const STATE_FILE: &str = ".bin/state.json";
+
+#[derive(Clone, Debug)]
+pub struct PresenceConfig {
+    pub online_status: String,
+    pub activity_type: u8,
+    pub activity_text: String,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub token: String,
+    pub guild_id: Option<u64>,
+    pub voice_channel_id: Option<u64>,
+    pub self_mute: bool,
+    pub self_deaf: bool,
+    pub web_enabled: bool,
+    pub web_port: u16,
+    pub web_password: Option<String>,
+    pub public_controls: bool,
+    pub ytdlp_cookies: Option<String>,
+    pub ytdlp_keep_binary: bool,
+    pub owner_id: Option<u64>,
+    pub default_presence: PresenceConfig,
+}
+
+#[derive(Default)]
+pub struct SavedState {
+    pub guild_id: Option<u64>,
+    pub channel_id: Option<u64>,
+    pub self_mute: Option<bool>,
+    pub self_deaf: Option<bool>,
+    pub online_status: Option<String>,
+    pub activity_type: Option<u8>,
+    pub activity_text: Option<String>,
+}
+
+pub fn load_saved_state() -> SavedState {
+    let Ok(raw) = fs::read_to_string(STATE_FILE) else {
+        return SavedState::default();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return SavedState::default();
+    };
+    SavedState {
+        guild_id: val
+            .get("guild_id")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
+        channel_id: val
+            .get("channel_id")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
+        self_mute: val.get("self_mute").and_then(Value::as_bool),
+        self_deaf: val.get("self_deaf").and_then(Value::as_bool),
+        online_status: val
+            .get("online_status")
+            .and_then(Value::as_str)
+            .map(String::from),
+        activity_type: val
+            .get("activity_type")
+            .and_then(Value::as_u64)
+            .map(|v| v as u8),
+        activity_text: val
+            .get("activity_text")
+            .and_then(Value::as_str)
+            .map(String::from),
+    }
+}
+
+pub fn write_saved_state(
+    guild_id: Option<u64>,
+    channel_id: Option<u64>,
+    self_mute: bool,
+    self_deaf: bool,
+    presence: &PresenceConfig,
+) {
+    let data = json!({
+        "guild_id": guild_id.map(|v| v.to_string()),
+        "channel_id": channel_id.map(|v| v.to_string()),
+        "self_mute": self_mute,
+        "self_deaf": self_deaf,
+        "online_status": presence.online_status,
+        "activity_type": presence.activity_type,
+        "activity_text": presence.activity_text
+    });
+    if let Some(parent) = Path::new(STATE_FILE).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(STATE_FILE, data.to_string());
+}
+
+fn parse_bool_env(name: &str, default: bool) -> bool {
+    match env::var(name) {
+        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "y" => true,
+            "false" | "0" | "no" | "n" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+fn parse_optional_u64_env(name: &str) -> Result<Option<u64>, String> {
+    match env::var(name) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .map(Some)
+                    .map_err(|_| format!("{name} '{trimmed}' must be a valid integer ID"))
+            }
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn parse_port_env() -> u16 {
+    for key in ["SERVER_PORT", "PORT", "WEB_PORT"] {
+        if let Ok(raw) = env::var(key) {
+            if let Ok(port) = raw.trim().parse::<u16>() {
+                if port > 0 {
+                    return port;
+                }
+            }
+        }
+    }
+    8080
+}
+
+pub fn parse_activity_type(raw: &str) -> u8 {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "playing" | "play" => 0,
+        "2" | "listening" | "listen" => 2,
+        "3" | "watching" | "watch" => 3,
+        "4" | "custom" => 4,
+        "5" | "competing" | "compete" => 5,
+        _ => 2,
+    }
+}
+
+pub fn activity_type_label(t: u8) -> &'static str {
+    match t {
+        0 => "Playing",
+        2 => "Listening to",
+        3 => "Watching",
+        4 => "Custom",
+        5 => "Competing in",
+        _ => "Listening to",
+    }
+}
+
+pub fn load_config() -> Result<Config, String> {
+    let token = env::var("DISCORD_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "DISCORD_TOKEN is missing".to_string())?;
+
+    let guild_id = parse_optional_u64_env("GUILD_ID")?;
+    let voice_channel_id = parse_optional_u64_env("VOICE_CHANNEL_ID")?;
+
+    let web_password = env::var("WEB_PASSWORD")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let ytdlp_cookies = env::var("YTDLP_COOKIES")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if Path::new("cookies.txt").is_file() {
+                Some("cookies.txt".to_string())
+            } else {
+                None
+            }
+        });
+
+    let owner_id = parse_optional_u64_env("OWNER_ID")?;
+    let online_status = env::var("BOT_ONLINE_STATUS")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "online" | "idle" | "dnd" | "invisible"))
+        .unwrap_or_else(|| "online".to_string());
+    let activity_type = env::var("BOT_STATUS_TYPE")
+        .ok()
+        .map(|s| parse_activity_type(&s))
+        .unwrap_or(2);
+    let activity_text = env::var("BOT_STATUS_TEXT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/voice | /play".to_string());
+
+    Ok(Config {
+        token,
+        guild_id,
+        voice_channel_id,
+        self_mute: parse_bool_env("SELF_MUTE", true),
+        self_deaf: parse_bool_env("SELF_DEAF", true),
+        web_enabled: parse_bool_env("WEB_ENABLED", true),
+        web_port: parse_port_env(),
+        web_password,
+        public_controls: parse_bool_env("PUBLIC_CONTROLS", false),
+        ytdlp_cookies,
+        ytdlp_keep_binary: parse_bool_env("YTDLP_KEEP_BINARY", false),
+        owner_id,
+        default_presence: PresenceConfig {
+            online_status,
+            activity_type,
+            activity_text,
+        },
+    })
+}
