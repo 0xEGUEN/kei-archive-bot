@@ -11,8 +11,8 @@ use crate::{
             user_can_control_interaction, user_is_owner_or_admin,
         },
         ui_embeds::{
-            build_add_node_modal, build_menu_hub, build_music_panel, build_node_panel,
-            build_queue_embed, build_voice_panel,
+            build_add_node_modal, build_leave_reply, build_menu_hub, build_music_panel,
+            build_node_panel, build_queue_embed, build_voice_panel,
         },
     },
     music,
@@ -79,6 +79,35 @@ async fn handle_slash_command(
             let payload = json!({
                 "type": 4,
                 "data": build_voice_panel(state)
+            });
+            if let Err(err) = send_interaction_callback(http, id, token, payload).await {
+                state.log_err(format!("[Discord UI] {err}"));
+            }
+        }
+        "leave" => {
+            if !user_can_control_interaction(state, interaction) {
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({
+                        "type": 4,
+                        "data": {
+                            "content": "Kamu perlu permission **Manage Channels / Move Members / Administrator** (atau Owner bot) untuk mengeluarkan bot dari voice channel.",
+                            "flags": 64
+                        }
+                    }),
+                )
+                .await;
+                return;
+            }
+            let prev_ch = state.channel_id();
+            let was_active = state.target().is_some() && !state.is_paused();
+            state.send_cmd(BotCommand::Leave(guild_id));
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let payload = json!({
+                "type": 4,
+                "data": build_leave_reply(state, prev_ch, was_active)
             });
             if let Err(err) = send_interaction_callback(http, id, token, payload).await {
                 state.log_err(format!("[Discord UI] {err}"));
@@ -494,7 +523,7 @@ async fn handle_component(
             tokio::time::sleep(Duration::from_millis(180)).await;
         }
         "voice:leave" => {
-            state.send_cmd(BotCommand::Leave);
+            state.send_cmd(BotCommand::Leave(guild_id));
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
         "voice:mute" => {

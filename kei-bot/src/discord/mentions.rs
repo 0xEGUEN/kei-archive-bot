@@ -11,8 +11,8 @@ use crate::{
         },
         slash_commands::reset_and_resync_commands,
         ui_embeds::{
-            build_menu_hub, build_music_panel, build_node_panel, build_queue_embed,
-            build_voice_panel,
+            build_leave_reply, build_menu_hub, build_music_panel, build_node_panel,
+            build_queue_embed, build_voice_panel,
         },
     },
     music,
@@ -377,6 +377,38 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         return;
     }
 
+    // 5b. `@Bot leave` / `@Bot dc` / `@Bot disconnect` / `@Bot keluar`
+    if matches!(
+        cleaned_lower.as_str(),
+        "leave" | "dc" | "disconnect" | "keluar" | "out"
+    ) {
+        if !user_can_control_message(&state, guild_id, &msg) {
+            send_channel_reply(
+                &http,
+                &state,
+                channel_id,
+                message_id,
+                json!({ "content": "Kamu perlu permission **Manage Channels / Move Members / Administrator** (atau Owner bot) untuk mengeluarkan bot dari voice channel." }),
+            )
+            .await;
+            return;
+        }
+
+        let prev_ch = state.channel_id();
+        let was_active = state.target().is_some() && !state.is_paused();
+        state.send_cmd(BotCommand::Leave(Some(guild_id)));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        send_channel_reply(
+            &http,
+            &state,
+            channel_id,
+            message_id,
+            build_leave_reply(&state, prev_ch, was_active),
+        )
+        .await;
+        return;
+    }
+
     // 6. `@Bot help/menu/voice/node` or default Ping/Status card with quick menu buttons
     let payload = if matches!(cleaned_lower.as_str(), "help" | "list" | "menus" | "commands" | "menu") {
         build_menu_hub(&state, 0)
@@ -425,7 +457,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
                     "title": title,
                     "color": 0x5865F2u32,
                     "description": format!(
-                        "**Status:** {status_short}\n**Channel:** {voice_ch}\n**Node:** {node_str} • **Uptime:** `{uptime}`\n\n• **`/help`** atau **`@{bot_name} menu`** — buka daftar semua menu (per halaman)\n• **`/play <judul/link>`** atau **`@{bot_name} play <judul>`** — putar YouTube / YT Music / Spotify / SoundCloud\n• **`@{bot_name} #nama-voice`** / **`@{bot_name} join`** — pindah voice channel"
+                        "**Status:** {status_short}\n**Channel:** {voice_ch}\n**Node:** {node_str} • **Uptime:** `{uptime}`\n\n• **`/help`** atau **`@{bot_name} menu`** — buka daftar semua menu (per halaman)\n• **`/play <judul/link>`** atau **`@{bot_name} play <judul>`** — putar YouTube / YT Music / Spotify / SoundCloud\n• **`@{bot_name} #nama-voice`** / **`@{bot_name} join`** / **`/leave`** — masuk atau keluar voice channel"
                     )
                 }
             ],

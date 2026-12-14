@@ -144,7 +144,7 @@ pub fn handle_action(state: &Arc<AppState>, http: &HttpClient, req_json: &Value)
             Ok("Meminta bot untuk join / reconnect...")
         }
         "leave" => {
-            state.send_cmd(BotCommand::Leave);
+            state.send_cmd(BotCommand::Leave(None));
             Ok("Bot keluar dari voice (mode jeda).")
         }
         "mute" => {

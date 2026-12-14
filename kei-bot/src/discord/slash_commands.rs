@@ -13,6 +13,11 @@ pub fn guild_commands_schema() -> Value {
             "type": 1
         },
         {
+            "name": "leave",
+            "description": "Keluarkan bot dari voice channel & hentikan musik",
+            "type": 1
+        },
+        {
             "name": "play",
             "description": "Putar musik dari judul, YouTube, YouTube Music, atau Spotify",
             "type": 1,
@@ -154,7 +159,7 @@ pub async fn register_guild_commands(
     match put_json_with_retry(http, &state.config.token, &url, &body).await {
         Ok(resp) if resp.status().is_success() => {
             state.log(format!(
-                "[Discord UI] Slash commands (/voice, /play, /skip, /stop, /queue, /status) synced on guild {guild_id}."
+                "[Discord UI] Slash commands (/voice, /leave, /play, /skip, /stop, /queue, /node, /status, /help) synced on guild {guild_id}."
             ));
         }
         Ok(resp) => {

@@ -73,13 +73,13 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
             json!([
                 {
                     "name": "Slash Commands",
-                    "value": "• `/voice` — Buka Voice Control Panel (tombol Join, Leave, Mute, Deafen & dropdown pindah channel)",
+                    "value": "• `/voice` — Buka Voice Control Panel (tombol Join, Leave, Mute, Deafen & dropdown pindah channel)\n• `/leave` — Keluarkan bot dari voice channel & hentikan musik (jeda Always-On)",
                     "inline": false
                 },
                 {
                     "name": "Shortcut Tag Bot",
                     "value": format!(
-                        "• `@{bot_name} #nama-voice` — Langsung pindah & stay di voice channel tersebut\n• `@{bot_name} join` — Ikut masuk ke voice channel tempat kamu berada\n• `@{bot_name} voice` — Buka Voice Panel cepat\n• `@{bot_name} ping` — Cek latensi & status bot"
+                        "• `@{bot_name} #nama-voice` — Langsung pindah & stay di voice channel tersebut\n• `@{bot_name} join` — Ikut masuk ke voice channel tempat kamu berada\n• `@{bot_name} leave` (atau `dc` / `keluar`) — Keluar dari voice channel\n• `@{bot_name} voice` — Buka Voice Panel cepat\n• `@{bot_name} ping` — Cek latensi & status bot"
                     ),
                     "inline": false
                 },
@@ -231,6 +231,68 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                 ]
             }
         ]
+    })
+}
+
+pub fn build_leave_reply(state: &AppState, prev_channel: Option<u64>, was_active: bool) -> Value {
+    let bot_name = state
+        .bot_username
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "Bot".to_string());
+    let has_target = state.target().is_some();
+
+    let (title, color, desc) = if was_active {
+        let ch_text = prev_channel
+            .map(|id| format!("<#{id}>"))
+            .unwrap_or_else(|| "voice channel".to_string());
+        (
+            "👋 Keluar dari Voice Channel",
+            0x95A5A6u32,
+            format!(
+                "Bot telah keluar dari {ch_text} dan musik dihentikan (mode Always-On dijeda).\nPakai **`/voice`**, **`@{bot_name} join`**, atau **`@{bot_name} #nama-voice`** kapan saja untuk masuk lagi."
+            ),
+        )
+    } else {
+        (
+            "⚪ Sudah di Luar Voice Channel",
+            0x95A5A6u32,
+            format!(
+                "Bot memang sedang tidak berada di voice channel.\nPakai **`/voice`**, **`@{bot_name} join`**, atau **`@{bot_name} #nama-voice`** untuk masuk ke voice channel."
+            ),
+        )
+    };
+
+    json!({
+        "embeds": [{
+            "title": title,
+            "color": color,
+            "description": desc
+        }],
+        "components": [{
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 3,
+                    "label": "▶️ Join Kembali",
+                    "custom_id": "voice:join",
+                    "disabled": !has_target
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "🎛️ Voice Panel",
+                    "custom_id": "voice:refresh"
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "📖 Menu",
+                    "custom_id": "menu:page:0"
+                }
+            ]
+        }]
     })
 }
 

@@ -62,6 +62,7 @@ pub struct SavedState {
     pub channel_id: Option<u64>,
     pub self_mute: Option<bool>,
     pub self_deaf: Option<bool>,
+    pub paused: Option<bool>,
     pub online_status: Option<String>,
     pub activity_type: Option<u8>,
     pub activity_text: Option<String>,
@@ -118,6 +119,7 @@ pub fn load_saved_state() -> SavedState {
             .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
         self_mute: val.get("self_mute").and_then(Value::as_bool),
         self_deaf: val.get("self_deaf").and_then(Value::as_bool),
+        paused: val.get("paused").and_then(Value::as_bool),
         online_status: val
             .get("online_status")
             .and_then(Value::as_str)
@@ -139,6 +141,7 @@ pub fn write_saved_state(
     channel_id: Option<u64>,
     self_mute: bool,
     self_deaf: bool,
+    paused: bool,
     presence: &PresenceConfig,
     custom_nodes: &[LavalinkNodeConfig],
 ) {
@@ -159,6 +162,7 @@ pub fn write_saved_state(
         "channel_id": channel_id.map(|v| v.to_string()),
         "self_mute": self_mute,
         "self_deaf": self_deaf,
+        "paused": paused,
         "online_status": presence.online_status,
         "activity_type": presence.activity_type,
         "activity_text": presence.activity_text,

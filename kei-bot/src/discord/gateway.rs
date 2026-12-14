@@ -163,9 +163,11 @@ pub async fn run_gateway_session(
     cmd_rx: &mut mpsc::UnboundedReceiver<BotCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    if state.target().is_some() && !state.is_paused() {
+    if state.is_paused() {
+        state.set_status(VoiceStatus::Paused);
+    } else if state.target().is_some() {
         state.set_status(VoiceStatus::Connecting);
-    } else if state.target().is_none() {
+    } else {
         state.set_status(VoiceStatus::Idle);
     }
 
@@ -268,6 +270,7 @@ pub async fn run_gateway_session(
                             continue;
                         };
                         state.paused.store(false, Ordering::Relaxed);
+                        state.persist_state();
                         state.set_status(VoiceStatus::Connecting);
                         rejoin_at = None;
                         if let Some(old) = active_voice.take() {
@@ -283,10 +286,12 @@ pub async fn run_gateway_session(
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         send_voice_state(&mut ws, gid, Some(ch), state.is_muted(), state.is_deafened()).await?;
                     }
-                    BotCommand::Leave => {
+                    BotCommand::Leave(fallback_gid) => {
                         state.paused.store(true, Ordering::Relaxed);
+                        state.persist_state();
                         state.set_status(VoiceStatus::Paused);
                         rejoin_at = None;
+                        state.send_music(crate::state::MusicCommand::Stop);
                         if let Some(old) = active_voice.take() {
                             old.stop().await;
                         }
@@ -295,9 +300,16 @@ pub async fn run_gateway_session(
                         pending.endpoint = None;
                         state.log("[UI] Leaving voice channel (paused).");
                         state.set_lavalink_voice_connected(false);
-                        if let Some(gid) = state.guild_id() {
+                        let primary_gid = state.guild_id();
+                        if let Some(gid) = primary_gid {
                             lavalink::destroy_player(&http, &state, gid).await;
                             send_voice_state(&mut ws, gid, None, state.is_muted(), state.is_deafened()).await?;
+                        }
+                        if let Some(fgid) = fallback_gid {
+                            if Some(fgid) != primary_gid {
+                                lavalink::destroy_player(&http, &state, fgid).await;
+                                let _ = send_voice_state(&mut ws, fgid, None, state.is_muted(), state.is_deafened()).await;
+                            }
                         }
                     }
                     BotCommand::SetTarget { guild_id: new_gid, channel_id: new_ch } => {

@@ -18,7 +18,7 @@ const MAX_LOG_LINES: usize = 80;
 #[derive(Clone, Debug)]
 pub enum BotCommand {
     JoinOrReconnect,
-    Leave,
+    Leave(Option<u64>),
     SetTarget { guild_id: u64, channel_id: u64 },
     ToggleMute,
     SetMute(bool),
@@ -150,6 +150,7 @@ impl AppState {
         let channel_id = saved.channel_id.or(config.voice_channel_id).unwrap_or(0);
         let mute = saved.self_mute.unwrap_or(config.self_mute);
         let deaf = saved.self_deaf.unwrap_or(config.self_deaf);
+        let paused = saved.paused.unwrap_or(false);
         let presence = PresenceConfig {
             online_status: saved
                 .online_status
@@ -162,7 +163,9 @@ impl AppState {
                 .unwrap_or_else(|| config.default_presence.activity_text.clone()),
         };
 
-        let initial_status = if guild_id != 0 && channel_id != 0 {
+        let initial_status = if paused {
+            VoiceStatus::Paused
+        } else if guild_id != 0 && channel_id != 0 {
             VoiceStatus::Connecting
         } else {
             VoiceStatus::Idle
@@ -180,7 +183,7 @@ impl AppState {
             target_channel_id: AtomicU64::new(channel_id),
             self_mute: AtomicBool::new(mute),
             self_deaf: AtomicBool::new(deaf),
-            paused: AtomicBool::new(false),
+            paused: AtomicBool::new(paused),
             gateway_ping_ms: AtomicU64::new(0),
             voice_status: RwLock::new(initial_status),
             voice_channels: RwLock::new(HashMap::new()),
@@ -238,6 +241,7 @@ impl AppState {
             self.channel_id(),
             self.is_muted(),
             self.is_deafened(),
+            self.is_paused(),
             &p,
             &custom_nodes,
         );
