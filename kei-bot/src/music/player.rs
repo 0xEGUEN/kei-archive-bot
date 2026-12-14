@@ -229,12 +229,13 @@ pub fn spawn_music_player(
                 continue;
             };
 
-            // Auto-unmute while playing music
+            // Auto-unmute while playing music (wait briefly so Discord processes OP 4 before first audio frame)
             if was_muted_before_music.is_none() {
                 let prev = state.is_muted();
                 was_muted_before_music = Some(prev);
                 if prev {
                     state.send_cmd(BotCommand::SetMute(false));
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
 

@@ -10,7 +10,7 @@ use crate::{
             edit_original_interaction, ensure_voice_for_play, send_interaction_callback,
             user_can_control_interaction, user_is_owner_or_admin,
         },
-        ui_embeds::{build_music_panel, build_queue_embed, build_voice_panel},
+        ui_embeds::{build_music_panel, build_node_panel, build_queue_embed, build_voice_panel},
     },
     music,
     state::{format_track_duration, AppState, BotCommand, MusicCommand},
@@ -282,6 +282,10 @@ async fn handle_slash_command(
             )
             .await;
         }
+        "node" => {
+            let payload = json!({ "type": 4, "data": build_node_panel(state) });
+            let _ = send_interaction_callback(http, id, token, payload).await;
+        }
         _ => {}
     }
 }
@@ -299,7 +303,8 @@ async fn handle_component(
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    let is_music_btn = custom_id.starts_with("music:") || custom_id.starts_with("mp:");
+    let is_music_btn =
+        custom_id.starts_with("music:") || custom_id.starts_with("mp:") || custom_id.starts_with("node:");
     if !is_music_btn
         && custom_id != "voice:refresh"
         && !user_can_control_interaction(state, interaction)
@@ -312,6 +317,30 @@ async fn handle_component(
             }
         });
         let _ = send_interaction_callback(http, id, token, denied).await;
+        return;
+    }
+
+    if custom_id.starts_with("node:") {
+        match custom_id {
+            "node:next" => {
+                state.request_lavalink_node(None);
+                tokio::time::sleep(Duration::from_millis(900)).await;
+            }
+            "node:select" => {
+                if let Some(chosen) = interaction
+                    .pointer("/data/values/0")
+                    .and_then(Value::as_str)
+                {
+                    state.log(format!("[Lavalink] Switching node to '{chosen}' via /node menu..."));
+                    state.request_lavalink_node(Some(chosen.to_string()));
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                }
+            }
+            "node:refresh" => {}
+            _ => return,
+        }
+        let payload = json!({ "type": 7, "data": build_node_panel(state) });
+        let _ = send_interaction_callback(http, id, token, payload).await;
         return;
     }
 

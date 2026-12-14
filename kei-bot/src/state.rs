@@ -126,6 +126,7 @@ pub struct AppState {
     pub lavalink: RwLock<Option<LavalinkSession>>,
     pub lavalink_voice_connected: AtomicBool,
     pub lavalink_force_switch: AtomicBool,
+    pub lavalink_preferred_node: RwLock<Option<String>>,
     pub presence: RwLock<PresenceConfig>,
     pub logs: RwLock<VecDeque<String>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCommand>,
@@ -186,7 +187,7 @@ impl AppState {
             music_queue: RwLock::new(VecDeque::new()),
             music_history: RwLock::new(VecDeque::new()),
             music_paused: AtomicBool::new(false),
-            volume: AtomicU16::new(80),
+            volume: AtomicU16::new(100),
             loop_mode: AtomicU8::new(0),
             autoplay: AtomicBool::new(false),
             music_panel_channel_id: AtomicU64::new(0),
@@ -194,6 +195,7 @@ impl AppState {
             lavalink: RwLock::new(None),
             lavalink_voice_connected: AtomicBool::new(false),
             lavalink_force_switch: AtomicBool::new(false),
+            lavalink_preferred_node: RwLock::new(None),
             presence: RwLock::new(presence),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             cmd_tx,
@@ -424,6 +426,17 @@ impl AppState {
     pub fn set_lavalink_voice_connected(&self, connected: bool) {
         self.lavalink_voice_connected
             .store(connected, Ordering::Relaxed);
+    }
+
+    pub fn request_lavalink_node(&self, node_name: Option<String>) {
+        if let Ok(mut guard) = self.lavalink_preferred_node.write() {
+            *guard = node_name;
+        }
+        self.lavalink_force_switch.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_preferred_lavalink_node(&self) -> Option<String> {
+        self.lavalink_preferred_node.write().ok()?.take()
     }
 
     pub fn volume_percent(&self) -> u16 {

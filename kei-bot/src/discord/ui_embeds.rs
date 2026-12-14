@@ -5,8 +5,92 @@ use serde_json::{json, Value};
 
 use crate::{
     discord::rest::DISCORD_API,
+    music::lavalink,
     state::{format_duration, format_track_duration, AppState, VoiceStatus},
 };
+
+pub fn build_node_panel(state: &AppState) -> Value {
+    let active = state.active_lavalink();
+    let voice_ok = state.is_lavalink_voice_connected();
+    let nodes = lavalink::available_nodes(state);
+
+    let (active_name, active_url, color) = match &active {
+        Some(s) => (
+            format!("🟢 `{}`", s.name),
+            format!("`{}`", s.base_url),
+            if voice_ok { 0x2ECC71u32 } else { 0xF1C40Fu32 },
+        ),
+        None => (
+            "🟡 *Menghubungkan...*".to_string(),
+            "`-`".to_string(),
+            0xE67E22u32,
+        ),
+    };
+
+    let options: Vec<Value> = nodes
+        .iter()
+        .take(25)
+        .map(|n| {
+            let is_cur = active.as_ref().map(|a| a.name == n.name).unwrap_or(false);
+            json!({
+                "label": if is_cur { format!("{} (Aktif)", n.name) } else { n.name.clone() },
+                "value": n.name,
+                "description": format!("{}:{} ({})", n.host, n.port, if n.secure { "SSL" } else { "HTTP" }),
+                "default": is_cur
+            })
+        })
+        .collect();
+
+    let mut components = vec![json!({
+        "type": 1,
+        "components": [
+            {
+                "type": 2,
+                "style": 1,
+                "label": "🔄 Pindah Node Berikutnya",
+                "custom_id": "node:next"
+            },
+            {
+                "type": 2,
+                "style": 2,
+                "label": "🔃 Refresh",
+                "custom_id": "node:refresh"
+            }
+        ]
+    })];
+
+    if !options.is_empty() {
+        components.push(json!({
+            "type": 1,
+            "components": [
+                {
+                    "type": 3,
+                    "custom_id": "node:select",
+                    "placeholder": "Pilih server audio Lavalink...",
+                    "options": options
+                }
+            ]
+        }));
+    }
+
+    json!({
+        "embeds": [
+            {
+                "title": "🌐 Server Audio (Lavalink Node Panel)",
+                "color": color,
+                "description": "Kalau suara terasa putus-putus, ganti ke node lain lewat dropdown di bawah.",
+                "fields": [
+                    { "name": "Node Aktif", "value": active_name, "inline": true },
+                    { "name": "Voice Audio", "value": if voice_ok { "🟢 Terhubung" } else { "⚪ Standby" }, "inline": true },
+                    { "name": "Volume", "value": format!("`{}%`", state.volume_percent()), "inline": true },
+                    { "name": "Endpoint", "value": active_url, "inline": false }
+                ],
+                "footer": { "text": "Tip: Volume 100% adalah mode paling lancar (tanpa re-encode)." }
+            }
+        ],
+        "components": components
+    })
+}
 
 pub fn build_queue_embed(state: &AppState) -> Value {
     let now = state.current_track();

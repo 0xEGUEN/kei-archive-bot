@@ -32,18 +32,18 @@ const PUBLIC_LAVALINK_LIST_URL: &str = "https://lavalink-list.ajieblogs.eu.org/A
 fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
     vec![
         LavalinkNodeConfig {
-            name: "trinium-ssl".to_string(),
-            host: "lavalink-v4.triniumhost.com".to_string(),
-            port: 443,
-            password: "free".to_string(),
-            secure: true,
-        },
-        LavalinkNodeConfig {
             name: "naig-ssl".to_string(),
             host: "lavalink.naig.me".to_string(),
             port: 443,
             password: "naig1229".to_string(),
             secure: true,
+        },
+        LavalinkNodeConfig {
+            name: "trinium-2333".to_string(),
+            host: "lavalink.triniumhost.com".to_string(),
+            port: 2333,
+            password: "kirito".to_string(),
+            secure: false,
         },
         LavalinkNodeConfig {
             name: "millohost-id".to_string(),
@@ -53,17 +53,17 @@ fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
             secure: true,
         },
         LavalinkNodeConfig {
+            name: "trinium-ssl".to_string(),
+            host: "lavalink-v4.triniumhost.com".to_string(),
+            port: 443,
+            password: "free".to_string(),
+            secure: true,
+        },
+        LavalinkNodeConfig {
             name: "trinium-4333".to_string(),
             host: "lavalink.triniumhost.com".to_string(),
             port: 4333,
             password: "free".to_string(),
-            secure: false,
-        },
-        LavalinkNodeConfig {
-            name: "trinium-2333".to_string(),
-            host: "lavalink.triniumhost.com".to_string(),
-            port: 2333,
-            password: "kirito".to_string(),
             secure: false,
         },
         LavalinkNodeConfig {
@@ -81,6 +81,24 @@ fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
             secure: true,
         },
     ]
+}
+
+pub fn available_nodes(state: &AppState) -> Vec<LavalinkNodeConfig> {
+    let mut list = Vec::new();
+    let mut seen = HashSet::new();
+    for node in state
+        .config
+        .lavalink_nodes
+        .iter()
+        .cloned()
+        .chain(default_verified_nodes())
+    {
+        let key = format!("{}:{}", node.host.to_ascii_lowercase(), node.port);
+        if seen.insert(key) {
+            list.push(node);
+        }
+    }
+    list
 }
 
 async fn build_node_pool(http: &Client, state: &AppState) -> Vec<LavalinkNodeConfig> {
@@ -152,11 +170,13 @@ async fn build_node_pool(http: &Client, state: &AppState) -> Vec<LavalinkNodeCon
     pool
 }
 
-async fn probe_node(http: &Client, node: &LavalinkNodeConfig) -> bool {
-    let url = format!("{}/v4/info", node.http_base());
+async fn probe_node(http: &Client, node: &LavalinkNodeConfig, skip_overloaded: bool) -> bool {
+    let info_url = format!("{}/v4/info", node.http_base());
     let Ok(Ok(resp)) = timeout(
-        Duration::from_secs(5),
-        http.get(&url).header("Authorization", &node.password).send(),
+        Duration::from_secs(4),
+        http.get(&info_url)
+            .header("Authorization", &node.password)
+            .send(),
     )
     .await
     else {
@@ -165,11 +185,44 @@ async fn probe_node(http: &Client, node: &LavalinkNodeConfig) -> bool {
     if !resp.status().is_success() {
         return false;
     }
-    timeout(Duration::from_secs(5), resp.json::<Value>())
+    if timeout(Duration::from_secs(4), resp.json::<Value>())
         .await
         .ok()
         .and_then(Result::ok)
-        .is_some()
+        .is_none()
+    {
+        return false;
+    }
+
+    if skip_overloaded {
+        let stats_url = format!("{}/v4/stats", node.http_base());
+        if let Ok(Ok(sresp)) = timeout(
+            Duration::from_secs(3),
+            http.get(&stats_url)
+                .header("Authorization", &node.password)
+                .send(),
+        )
+        .await
+        {
+            if sresp.status().is_success() {
+                if let Ok(Ok(st)) = timeout(Duration::from_secs(3), sresp.json::<Value>()).await {
+                    let sys_load = st
+                        .pointer("/cpu/systemLoad")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let lava_load = st
+                        .pointer("/cpu/lavalinkLoad")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    if sys_load > 0.90 || lava_load > 0.80 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    true
 }
 
 pub fn spawn_lavalink_manager(
@@ -211,42 +264,53 @@ pub fn spawn_lavalink_manager(
                 continue;
             }
 
+            if let Some(preferred) = state.take_preferred_lavalink_node() {
+                if let Some(pos) = pool.iter().position(|n| n.name == preferred) {
+                    node_idx = pos;
+                }
+            }
+
             let mut connected_any = false;
-            for offset in 0..pool.len() {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                let idx = (node_idx + offset) % pool.len();
-                let node = &pool[idx];
-
-                if !probe_node(&http, node).await {
-                    continue;
-                }
-
-                state.log(format!(
-                    "[Lavalink] Connecting to {} ({}:{})...",
-                    node.name, node.host, node.port
-                ));
-
-                match run_node_session(
-                    node,
-                    bot_id,
-                    Arc::clone(&state),
-                    event_tx.clone(),
-                    shutdown_rx.clone(),
-                )
-                .await
-                {
-                    Ok(()) => {
-                        connected_any = true;
-                        break;
+            'passes: for skip_overloaded in [true, false] {
+                for offset in 0..pool.len() {
+                    if *shutdown_rx.borrow() {
+                        break 'passes;
                     }
-                    Err(err) => {
-                        state.set_lavalink(None);
-                        state.log_err(format!("[Lavalink] Node {} disconnected: {err}", node.name));
-                        node_idx = (idx + 1) % pool.len();
-                        connected_any = true;
-                        break;
+                    let idx = (node_idx + offset) % pool.len();
+                    let node = &pool[idx];
+
+                    if !probe_node(&http, node, skip_overloaded).await {
+                        continue;
+                    }
+
+                    state.log(format!(
+                        "[Lavalink] Connecting to {} ({}:{})...",
+                        node.name, node.host, node.port
+                    ));
+
+                    match run_node_session(
+                        node,
+                        bot_id,
+                        Arc::clone(&state),
+                        event_tx.clone(),
+                        shutdown_rx.clone(),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            connected_any = true;
+                            break 'passes;
+                        }
+                        Err(err) => {
+                            state.set_lavalink(None);
+                            state.log_err(format!(
+                                "[Lavalink] Node {} disconnected: {err}",
+                                node.name
+                            ));
+                            node_idx = (idx + 1) % pool.len();
+                            connected_any = true;
+                            break 'passes;
+                        }
                     }
                 }
             }
