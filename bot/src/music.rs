@@ -29,6 +29,8 @@ use crate::state::{AppState, BotCommand, MusicCommand, OpusFrame, Track};
 
 const YTDLP_LOCAL_PATH: &str = ".bin/yt-dlp";
 const YTDLP_TMP_PATH: &str = ".bin/yt-dlp.tmp";
+const QJS_LOCAL_PATH: &str = ".bin/qjs";
+const QJS_TMP_PATH: &str = ".bin/qjs.tmp";
 
 static YTDLP_OP_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
 
@@ -38,14 +40,89 @@ fn ytdlp_op_lock() -> &'static Mutex<()> {
 
 pub fn cleanup_local_ytdlp(state: &AppState) {
     let mut removed = false;
-    for path in [YTDLP_LOCAL_PATH, YTDLP_TMP_PATH] {
+    for path in [YTDLP_LOCAL_PATH, YTDLP_TMP_PATH, QJS_LOCAL_PATH, QJS_TMP_PATH] {
         if Path::new(path).is_file() && fs::remove_file(path).is_ok() {
             removed = true;
         }
     }
     if removed {
-        state.log("[Music] Deleted temporary .bin/yt-dlp to free storage.");
+        state.log("[Music] Deleted temporary yt-dlp/qjs binaries to free storage.");
     }
+}
+
+fn qjs_release_asset() -> Option<&'static str> {
+    if env::consts::OS != "linux" {
+        return None;
+    }
+    match env::consts::ARCH {
+        "x86_64" => Some("qjs-linux-x86_64"),
+        "aarch64" => Some("qjs-linux-aarch64"),
+        _ => None,
+    }
+}
+
+async fn ensure_js_runtime(http: &Client, state: &AppState) -> Option<String> {
+    // 1. Check existing JS runtimes in PATH
+    if let Ok(out) = Command::new("deno").arg("--version").output().await {
+        if out.status.success() {
+            return Some("deno".to_string());
+        }
+    }
+    if let Ok(out) = Command::new("qjs").arg("--help").output().await {
+        if out.status.success() {
+            return Some("quickjs".to_string());
+        }
+    }
+    if let Ok(out) = Command::new("node").arg("--version").output().await {
+        if out.status.success() {
+            return Some("node".to_string());
+        }
+    }
+
+    // 2. Check cached .bin/qjs
+    let local = PathBuf::from(QJS_LOCAL_PATH);
+    if local.is_file() && fs::metadata(&local).map(|m| m.len() > 100_000).unwrap_or(false) {
+        let abs = fs::canonicalize(&local).unwrap_or(local);
+        return Some(format!("quickjs:{}", abs.display()));
+    }
+
+    // 3. Download lightweight QuickJS-NG (~2.4 MB) on Linux so yt-dlp can solve YouTube JS challenges
+    let asset = qjs_release_asset()?;
+    let url = format!("https://github.com/quickjs-ng/quickjs/releases/latest/download/{asset}");
+    state.log(format!("[Music] Downloading temporary JS runtime {asset} (~2.4 MB)..."));
+
+    if let Some(parent) = local.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let resp = timeout(Duration::from_secs(60), http.get(&url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = timeout(Duration::from_secs(60), resp.bytes())
+        .await
+        .ok()?
+        .ok()?;
+
+    let tmp = PathBuf::from(QJS_TMP_PATH);
+    fs::write(&tmp, &bytes).ok()?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(&tmp) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(&tmp, perms);
+        }
+    }
+
+    fs::rename(&tmp, &local).ok()?;
+    let abs = fs::canonicalize(&local).unwrap_or(local);
+    Some(format!("quickjs:{}", abs.display()))
 }
 
 fn is_direct_opus_url(query: &str) -> Option<&'static str> {
@@ -155,6 +232,7 @@ async fn run_ytdlp_resolve(
     ytdlp_bin: &Path,
     target: &str,
     cookies: Option<&str>,
+    js_runtime: Option<&str>,
     extractor_args: Option<&str>,
 ) -> Result<Value, String> {
     let mut cmd = Command::new(ytdlp_bin);
@@ -164,10 +242,14 @@ async fn run_ytdlp_resolve(
         "--no-cache-dir",
         "--no-check-certificates",
         "-f",
-        "251/250/249/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=ogg]",
+        "251/250/249/ba[acodec=opus]/ba[ext=webm]/ba[ext=ogg]",
         "--dump-single-json",
     ]);
 
+    if let Some(rt) = js_runtime {
+        cmd.args(["--no-js-runtimes", "--js-runtimes", rt]);
+        cmd.args(["--remote-components", "ejs:github"]);
+    }
     if let Some(c) = cookies {
         cmd.args(["--cookies", c]);
     }
@@ -177,9 +259,9 @@ async fn run_ytdlp_resolve(
 
     cmd.arg(target);
 
-    let output = timeout(Duration::from_secs(35), cmd.output())
+    let output = timeout(Duration::from_secs(55), cmd.output())
         .await
-        .map_err(|_| "Pencarian YouTube timeout (35 detik)".to_string())?
+        .map_err(|_| "Pencarian YouTube timeout (55 detik)".to_string())?
         .map_err(|e| format!("Gagal menjalankan yt-dlp: {e}"))?;
 
     if !output.status.success() {
@@ -231,6 +313,7 @@ pub async fn resolve_track(
     let _op_guard = ytdlp_op_lock().lock().await;
 
     let (ytdlp_bin, is_local_temp) = ensure_ytdlp(http, state).await?;
+    let js_runtime = ensure_js_runtime(http, state).await;
     let target = if query.starts_with("http://") || query.starts_with("https://") {
         query.to_string()
     } else {
@@ -239,29 +322,38 @@ pub async fn resolve_track(
 
     let cookies = state.config.ytdlp_cookies.as_deref();
 
-    // Try mobile/vr clients first (zero JS-runtime needed for format 251 Opus), fallback to default
+    // Primary attempt: default YouTube clients with JS runtime (QuickJS/Deno/Node) so format 251 Opus is unlocked
     let resolve_res = match run_ytdlp_resolve(
         &ytdlp_bin,
         &target,
         cookies,
-        Some("youtube:player_client=android_vr,android,web"),
+        js_runtime.as_deref(),
+        None,
     )
     .await
     {
         Ok(v) => Ok(v),
         Err(first_err) => {
-            state.log_err(format!("[Music] First yt-dlp attempt failed ({first_err}), retrying default..."));
-            run_ytdlp_resolve(&ytdlp_bin, &target, cookies, None)
-                .await
-                .map_err(|second_err| {
-                    if second_err.contains("Sign in") || second_err.contains("bot") {
-                        format!(
-                            "YouTube memblokir IP VPS sementara ({second_err}). Upload file `cookies.txt` ke folder server untuk mengatasinya."
-                        )
-                    } else {
-                        format!("Gagal mencari lagu: {second_err}")
-                    }
-                })
+            state.log_err(format!(
+                "[Music] First yt-dlp attempt failed ({first_err}), retrying with web/tv clients..."
+            ));
+            run_ytdlp_resolve(
+                &ytdlp_bin,
+                &target,
+                cookies,
+                js_runtime.as_deref(),
+                Some("youtube:player_client=tv,web,mweb"),
+            )
+            .await
+            .map_err(|second_err| {
+                if second_err.contains("Sign in") || second_err.contains("bot") {
+                    format!(
+                        "YouTube memblokir IP VPS sementara ({second_err}). Upload file `cookies.txt` ke folder server untuk mengatasinya."
+                    )
+                } else {
+                    format!("Gagal mencari lagu: {second_err}")
+                }
+            })
         }
     };
 
