@@ -1,10 +1,14 @@
 use std::{
-    env, fs,
+    env,
+    fs::{self, File},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::OnceLock,
     time::Duration,
 };
 
+use flate2::read::DeflateDecoder;
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::Value;
 use tokio::{process::Command, sync::Mutex, time::timeout};
@@ -13,8 +17,11 @@ use crate::state::{AppState, Track};
 
 const YTDLP_LOCAL_PATH: &str = ".bin/yt-dlp";
 const YTDLP_TMP_PATH: &str = ".bin/yt-dlp.tmp";
+const DENO_LOCAL_PATH: &str = ".bin/deno";
+const DENO_ZIP_PATH: &str = ".bin/deno.zip";
 const QJS_LOCAL_PATH: &str = ".bin/qjs";
 const QJS_TMP_PATH: &str = ".bin/qjs.tmp";
+const YTDLP_CACHE_DIR: &str = ".bin/ytdlp-cache";
 
 static YTDLP_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -24,13 +31,70 @@ fn ytdlp_op_lock() -> &'static Mutex<()> {
 
 pub fn cleanup_local_ytdlp(state: &AppState) {
     let mut removed = false;
-    for path in [YTDLP_LOCAL_PATH, YTDLP_TMP_PATH, QJS_LOCAL_PATH, QJS_TMP_PATH] {
+    for path in [
+        YTDLP_LOCAL_PATH,
+        YTDLP_TMP_PATH,
+        DENO_LOCAL_PATH,
+        DENO_ZIP_PATH,
+        QJS_LOCAL_PATH,
+        QJS_TMP_PATH,
+    ] {
         if Path::new(path).is_file() && fs::remove_file(path).is_ok() {
             removed = true;
         }
     }
+    if Path::new(YTDLP_CACHE_DIR).is_dir() && fs::remove_dir_all(YTDLP_CACHE_DIR).is_ok() {
+        removed = true;
+    }
     if removed {
-        state.log("[Music] Deleted temporary yt-dlp/qjs binaries to free storage.");
+        state.log("[Music] Deleted temporary yt-dlp/js-runtime/cache files to free storage.");
+    }
+}
+
+fn find_cookies_file(state: &AppState) -> Option<String> {
+    if let Some(configured) = state.config.ytdlp_cookies.as_deref() {
+        if Path::new(configured).is_file() {
+            return Some(configured.to_string());
+        }
+    }
+    for candidate in [
+        "cookies.txt",
+        ".bin/cookies.txt",
+        "youtube_cookies.txt",
+        "www.youtube.com_cookies.txt",
+    ] {
+        if Path::new(candidate).is_file() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn inspect_cookies_file(path: &str, state: &AppState) {
+    if let Ok(content) = fs::read_to_string(path) {
+        let cookie_lines = content
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with('#')
+            })
+            .count();
+        let has_auth = content.contains("SAPISID")
+            || content.contains("__Secure-3PSID")
+            || content.contains("LOGIN_INFO");
+        if cookie_lines == 0 {
+            state.log_err(format!(
+                "[Music] Warning: cookies file '{path}' looks empty!"
+            ));
+        } else if !has_auth {
+            state.log_err(format!(
+                "[Music] Warning: cookies file '{path}' ({cookie_lines} entries) does not appear to contain YouTube login session cookies."
+            ));
+        } else {
+            state.log(format!(
+                "[Music] Using cookies file '{path}' ({cookie_lines} entries)."
+            ));
+        }
     }
 }
 
@@ -77,6 +141,17 @@ fn ytdlp_release_asset() -> Option<&'static str> {
     }
 }
 
+fn deno_release_asset() -> Option<&'static str> {
+    if env::consts::OS != "linux" || is_musl_linux() {
+        return None;
+    }
+    match env::consts::ARCH {
+        "x86_64" => Some("deno-x86_64-unknown-linux-gnu.zip"),
+        "aarch64" => Some("deno-aarch64-unknown-linux-gnu.zip"),
+        _ => None,
+    }
+}
+
 fn qjs_release_asset() -> Option<&'static str> {
     if env::consts::OS != "linux" {
         return None;
@@ -88,23 +163,170 @@ fn qjs_release_asset() -> Option<&'static str> {
     }
 }
 
-async fn ensure_js_runtime(http: &Client, state: &AppState) -> Option<String> {
-    if let Ok(out) = Command::new("deno").arg("--version").output().await {
-        if out.status.success() {
-            return Some("deno".to_string());
-        }
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o755);
+        let _ = fs::set_permissions(path, perms);
     }
-    if let Ok(out) = Command::new("qjs").arg("--help").output().await {
-        if out.status.success() {
-            return Some("quickjs".to_string());
-        }
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) {}
+
+async fn download_to_file(
+    http: &Client,
+    url: &str,
+    dest: &Path,
+    timeout_secs: u64,
+) -> Result<u64, String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Gagal membuat folder: {e}"))?;
     }
-    if let Ok(out) = Command::new("node").arg("--version").output().await {
-        if out.status.success() {
-            return Some("node".to_string());
+
+    let resp = timeout(Duration::from_secs(timeout_secs), http.get(url).send())
+        .await
+        .map_err(|_| "Download timeout".to_string())?
+        .map_err(|e| format!("Gagal download: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Download HTTP {}", resp.status()));
+    }
+
+    let file = File::create(dest).map_err(|e| format!("Gagal membuat file: {e}"))?;
+    let mut writer = BufWriter::new(file);
+    let mut total: u64 = 0;
+
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = timeout(Duration::from_secs(45), stream.next())
+        .await
+        .map_err(|_| "Download stream timeout".to_string())?
+    {
+        let chunk = chunk_res.map_err(|e| format!("Gagal membaca stream: {e}"))?;
+        writer
+            .write_all(&chunk)
+            .map_err(|e| format!("Gagal menulis file: {e}"))?;
+        total += chunk.len() as u64;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("Gagal flush file: {e}"))?;
+
+    Ok(total)
+}
+
+fn extract_first_zip_entry(zip_path: &Path, out_path: &Path) -> Result<u64, String> {
+    let mut file = File::open(zip_path).map_err(|e| format!("Open zip error: {e}"))?;
+    let mut header = [0u8; 30];
+    file.read_exact(&mut header)
+        .map_err(|e| format!("Read zip header error: {e}"))?;
+
+    if &header[0..4] != b"PK\x03\x04" {
+        return Err("Invalid ZIP signature".to_string());
+    }
+
+    let method = u16::from_le_bytes([header[8], header[9]]);
+    let comp_size = u32::from_le_bytes([header[18], header[19], header[20], header[21]]) as u64;
+    let name_len = u16::from_le_bytes([header[26], header[27]]) as u64;
+    let extra_len = u16::from_le_bytes([header[28], header[29]]) as u64;
+    let data_offset = 30 + name_len + extra_len;
+
+    file.seek(SeekFrom::Start(data_offset))
+        .map_err(|e| format!("Seek zip error: {e}"))?;
+
+    let out_file = File::create(out_path).map_err(|e| format!("Create output error: {e}"))?;
+    let mut writer = BufWriter::new(out_file);
+
+    let written = match method {
+        0 => {
+            let mut reader = BufReader::new(file).take(comp_size);
+            io::copy(&mut reader, &mut writer).map_err(|e| format!("Extract stored error: {e}"))?
+        }
+        8 => {
+            let mut decoder = DeflateDecoder::new(BufReader::new(file));
+            io::copy(&mut decoder, &mut writer)
+                .map_err(|e| format!("Extract deflate error: {e}"))?
+        }
+        other => return Err(format!("Unsupported ZIP compression method: {other}")),
+    };
+
+    writer
+        .flush()
+        .map_err(|e| format!("Flush extracted file error: {e}"))?;
+    Ok(written)
+}
+
+async fn ensure_local_deno(http: &Client, state: &AppState) -> Option<String> {
+    let local = PathBuf::from(DENO_LOCAL_PATH);
+    if local.is_file() && fs::metadata(&local).map(|m| m.len() > 10_000_000).unwrap_or(false) {
+        let abs = fs::canonicalize(&local).unwrap_or(local);
+        return Some(format!("deno:{}", abs.display()));
+    }
+
+    let asset = deno_release_asset()?;
+    let url = format!("https://github.com/denoland/deno/releases/latest/download/{asset}");
+    state.log(format!(
+        "[Music] Downloading temporary fast JS runtime {asset}..."
+    ));
+
+    let zip_path = PathBuf::from(DENO_ZIP_PATH);
+    if let Err(err) = download_to_file(http, &url, &zip_path, 90).await {
+        let _ = fs::remove_file(&zip_path);
+        state.log_err(format!("[Music] Deno download failed: {err}"));
+        return None;
+    }
+
+    let extract_res = tokio::task::spawn_blocking({
+        let zp = zip_path.clone();
+        let lp = local.clone();
+        move || extract_first_zip_entry(&zp, &lp)
+    })
+    .await;
+    let _ = fs::remove_file(&zip_path);
+
+    match extract_res {
+        Ok(Ok(bytes)) if bytes > 10_000_000 => {}
+        Ok(Err(err)) => {
+            let _ = fs::remove_file(&local);
+            state.log_err(format!(
+                "[Music] Failed to extract Deno archive ({err}), falling back to QuickJS."
+            ));
+            return None;
+        }
+        _ => {
+            let _ = fs::remove_file(&local);
+            state.log_err("[Music] Deno extraction incomplete, falling back to QuickJS.");
+            return None;
         }
     }
 
+    make_executable(&local);
+
+    // Verify deno actually runs on this container's libc
+    let ok = timeout(
+        Duration::from_secs(10),
+        Command::new(&local).arg("--version").output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map(|o| o.status.success())
+    .unwrap_or(false);
+
+    if !ok {
+        let _ = fs::remove_file(&local);
+        state.log_err("[Music] Deno failed compatibility check on this host, falling back to QuickJS.");
+        return None;
+    }
+
+    let abs = fs::canonicalize(&local).unwrap_or(local);
+    state.log("[Music] Deno JS runtime ready.");
+    Some(format!("deno:{}", abs.display()))
+}
+
+async fn ensure_local_qjs(http: &Client, state: &AppState) -> Option<String> {
     let local = PathBuf::from(QJS_LOCAL_PATH);
     if local.is_file() && fs::metadata(&local).map(|m| m.len() > 100_000).unwrap_or(false) {
         let abs = fs::canonicalize(&local).unwrap_or(local);
@@ -113,40 +335,52 @@ async fn ensure_js_runtime(http: &Client, state: &AppState) -> Option<String> {
 
     let asset = qjs_release_asset()?;
     let url = format!("https://github.com/quickjs-ng/quickjs/releases/latest/download/{asset}");
-    state.log(format!("[Music] Downloading temporary JS runtime {asset} (~2.4 MB)..."));
-
-    if let Some(parent) = local.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
-    let resp = timeout(Duration::from_secs(60), http.get(&url).send())
-        .await
-        .ok()?
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = timeout(Duration::from_secs(60), resp.bytes())
-        .await
-        .ok()?
-        .ok()?;
+    state.log(format!(
+        "[Music] Downloading fallback JS runtime {asset} (~2.4 MB)..."
+    ));
 
     let tmp = PathBuf::from(QJS_TMP_PATH);
-    fs::write(&tmp, &bytes).ok()?;
+    if download_to_file(http, &url, &tmp, 60).await.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    make_executable(&tmp);
+    fs::rename(&tmp, &local).ok()?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(&tmp) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = fs::set_permissions(&tmp, perms);
+    let abs = fs::canonicalize(&local).unwrap_or(local);
+    Some(format!("quickjs:{}", abs.display()))
+}
+
+async fn ensure_js_runtime(http: &Client, state: &AppState) -> Option<String> {
+    // Prefer fast JIT runtimes installed on the system first
+    if let Ok(out) = Command::new("deno").arg("--version").output().await {
+        if out.status.success() {
+            return Some("deno".to_string());
+        }
+    }
+    if let Ok(out) = Command::new("node").arg("--version").output().await {
+        if out.status.success() {
+            return Some("node".to_string());
+        }
+    }
+    if let Ok(out) = Command::new("bun").arg("--version").output().await {
+        if out.status.success() {
+            return Some("bun".to_string());
         }
     }
 
-    fs::rename(&tmp, &local).ok()?;
-    let abs = fs::canonicalize(&local).unwrap_or(local);
-    Some(format!("quickjs:{}", abs.display()))
+    // Download temporary Deno (V8 JIT, solves YouTube EJS in ~1-2s instead of timing out)
+    if let Some(deno) = ensure_local_deno(http, state).await {
+        return Some(deno);
+    }
+
+    // Fallback to system or local QuickJS
+    if let Ok(out) = Command::new("qjs").arg("--help").output().await {
+        if out.status.success() {
+            return Some("quickjs".to_string());
+        }
+    }
+    ensure_local_qjs(http, state).await
 }
 
 async fn ensure_ytdlp(http: &Client, state: &AppState) -> Result<(PathBuf, bool), String> {
@@ -167,41 +401,17 @@ async fn ensure_ytdlp(http: &Client, state: &AppState) -> Result<(PathBuf, bool)
     let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
     state.log(format!("[Music] Downloading temporary {asset}..."));
 
-    if let Some(parent) = local.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Gagal membuat folder .bin: {e}"))?;
-    }
-
-    let resp = timeout(Duration::from_secs(120), http.get(&url).send())
-        .await
-        .map_err(|_| "Download yt-dlp timeout".to_string())?
-        .map_err(|e| format!("Gagal download yt-dlp: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("Download yt-dlp HTTP {}", resp.status()));
-    }
-
-    let bytes = timeout(Duration::from_secs(120), resp.bytes())
-        .await
-        .map_err(|_| "Download body yt-dlp timeout".to_string())?
-        .map_err(|e| format!("Gagal membaca file yt-dlp: {e}"))?;
-
     let tmp = PathBuf::from(YTDLP_TMP_PATH);
-    fs::write(&tmp, &bytes).map_err(|e| format!("Gagal menyimpan yt-dlp: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&tmp)
-            .map_err(|e| format!("metadata error: {e}"))?
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&tmp, perms).map_err(|e| format!("chmod error: {e}"))?;
-    }
+    let size = download_to_file(http, &url, &tmp, 120).await.map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Gagal download yt-dlp: {e}")
+    })?;
+    make_executable(&tmp);
 
     fs::rename(&tmp, &local).map_err(|e| format!("Gagal memindahkan yt-dlp: {e}"))?;
     state.log(format!(
         "[Music] yt-dlp siap ({:.1} MB).",
-        bytes.len() as f64 / (1024.0 * 1024.0)
+        size as f64 / (1024.0 * 1024.0)
     ));
     Ok((local, true))
 }
@@ -212,13 +422,20 @@ async fn run_ytdlp_resolve(
     cookies: Option<&str>,
     js_runtime: Option<&str>,
     extractor_args: Option<&str>,
+    timeout_secs: u64,
 ) -> Result<Value, String> {
+    let _ = fs::create_dir_all(YTDLP_CACHE_DIR);
+
     let mut cmd = Command::new(ytdlp_bin);
+    cmd.kill_on_drop(true);
     cmd.args([
         "--no-playlist",
         "--no-warnings",
-        "--no-cache-dir",
+        "--cache-dir",
+        YTDLP_CACHE_DIR,
         "--no-check-certificates",
+        "--socket-timeout",
+        "15",
         "-f",
         "251/250/249/ba[acodec=opus]/ba[ext=webm]/ba[ext=ogg]",
         "--dump-single-json",
@@ -237,9 +454,9 @@ async fn run_ytdlp_resolve(
 
     cmd.arg(target);
 
-    let output = timeout(Duration::from_secs(55), cmd.output())
+    let output = timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
-        .map_err(|_| "Pencarian YouTube timeout (55 detik)".to_string())?
+        .map_err(|_| format!("Pencarian YouTube timeout ({timeout_secs} detik)"))?
         .map_err(|e| format!("Gagal menjalankan yt-dlp: {e}"))?;
 
     if !output.status.success() {
@@ -293,46 +510,112 @@ pub async fn resolve_ytdlp_track(
     let _op_guard = ytdlp_op_lock().lock().await;
 
     let (ytdlp_bin, is_local_temp) = ensure_ytdlp(http, state).await?;
-    let js_runtime = ensure_js_runtime(http, state).await;
+    let cookies_owned = find_cookies_file(state);
+    let cookies = cookies_owned.as_deref();
+    if let Some(c) = cookies {
+        inspect_cookies_file(c, state);
+    }
+
     let target = if query.starts_with("http://") || query.starts_with("https://") {
         query.to_string()
     } else {
         format!("ytsearch1:{query}")
     };
 
-    let cookies = state.config.ytdlp_cookies.as_deref();
+    let resolve_res = if let Some(cookie_path) = cookies {
+        // With cookies: use fast JS runtime (Deno/Node/Bun, fallback QuickJS) + default web/tv clients
+        let js_runtime = ensure_js_runtime(http, state).await;
+        let timeout_secs = if js_runtime
+            .as_deref()
+            .map(|r| r.starts_with("quickjs"))
+            .unwrap_or(false)
+        {
+            90
+        } else {
+            50
+        };
 
-    let resolve_res = match run_ytdlp_resolve(
-        &ytdlp_bin,
-        &target,
-        cookies,
-        js_runtime.as_deref(),
-        None,
-    )
-    .await
-    {
-        Ok(v) => Ok(v),
-        Err(first_err) => {
-            state.log_err(format!(
-                "[Music] First yt-dlp attempt failed ({first_err}), retrying with web/tv clients..."
-            ));
-            run_ytdlp_resolve(
-                &ytdlp_bin,
-                &target,
-                cookies,
-                js_runtime.as_deref(),
-                Some("youtube:player_client=tv,web,mweb"),
-            )
-            .await
-            .map_err(|second_err| {
-                if second_err.contains("Sign in") || second_err.contains("bot") {
-                    format!(
-                        "YouTube memblokir IP VPS sementara ({second_err}). Upload file `cookies.txt` ke folder server untuk mengatasinya."
-                    )
+        match run_ytdlp_resolve(
+            &ytdlp_bin,
+            &target,
+            Some(cookie_path),
+            js_runtime.as_deref(),
+            None,
+            timeout_secs,
+        )
+        .await
+        {
+            Ok(v) => Ok(v),
+            Err(first_err) => {
+                state.log_err(format!(
+                    "[Music] First yt-dlp attempt with cookies failed ({first_err}), retrying tv/web clients..."
+                ));
+                run_ytdlp_resolve(
+                    &ytdlp_bin,
+                    &target,
+                    Some(cookie_path),
+                    js_runtime.as_deref(),
+                    Some("youtube:player_client=tv,web,mweb"),
+                    timeout_secs,
+                )
+                .await
+                .map_err(|second_err| {
+                    if second_err.contains("Sign in") || second_err.contains("bot") {
+                        format!(
+                            "Cookies YouTube (`{cookie_path}`) ditolak / kadaluarsa ({second_err}). Export ulang `cookies.txt` baru dari tab Incognito (login YouTube lalu buka `youtube.com/robots.txt`) dan upload ke folder server."
+                        )
+                    } else {
+                        format!("Gagal mencari lagu: {second_err}")
+                    }
+                })
+            }
+        }
+    } else {
+        // Without cookies: try android_vr fast path first (no heavy JS runtime needed), then fallback with JS runtime
+        match run_ytdlp_resolve(
+            &ytdlp_bin,
+            &target,
+            None,
+            None,
+            Some("youtube:player_client=android_vr"),
+            35,
+        )
+        .await
+        {
+            Ok(v) => Ok(v),
+            Err(first_err) => {
+                state.log_err(format!(
+                    "[Music] Fast android_vr attempt failed ({first_err}), retrying with JS runtime..."
+                ));
+                let js_runtime = ensure_js_runtime(http, state).await;
+                let timeout_secs = if js_runtime
+                    .as_deref()
+                    .map(|r| r.starts_with("quickjs"))
+                    .unwrap_or(false)
+                {
+                    90
                 } else {
-                    format!("Gagal mencari lagu: {second_err}")
-                }
-            })
+                    50
+                };
+                run_ytdlp_resolve(
+                    &ytdlp_bin,
+                    &target,
+                    None,
+                    js_runtime.as_deref(),
+                    None,
+                    timeout_secs,
+                )
+                .await
+                .map_err(|second_err| {
+                    if second_err.contains("Sign in") || second_err.contains("bot") {
+                        format!(
+                            "YouTube memblokir IP VPS sementara ({second_err}). Upload file `cookies.txt` ke folder server untuk mengatasinya."
+                        )
+                    } else {
+                        format!("Gagal mencari lagu: {second_err}")
+                    }
+                })
+            }
         }
     };
 
