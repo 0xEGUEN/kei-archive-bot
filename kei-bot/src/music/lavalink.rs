@@ -32,10 +32,17 @@ const PUBLIC_LAVALINK_LIST_URL: &str = "https://lavalink-list.ajieblogs.eu.org/A
 fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
     vec![
         LavalinkNodeConfig {
-            name: "trinium-ssl".to_string(),
-            host: "lavalink-v4.triniumhost.com".to_string(),
+            name: "nodelink-1".to_string(),
+            host: "nodelink.triniumhost.com".to_string(),
             port: 443,
             password: "free".to_string(),
+            secure: true,
+        },
+        LavalinkNodeConfig {
+            name: "nodelink-2".to_string(),
+            host: "nodelink-02.triniumhost.com".to_string(),
+            port: 443,
+            password: "trinium".to_string(),
             secure: true,
         },
         LavalinkNodeConfig {
@@ -50,6 +57,13 @@ fn default_verified_nodes() -> Vec<LavalinkNodeConfig> {
             host: "lava-v4.millohost.my.id".to_string(),
             port: 443,
             password: "https://discord.gg/mjS5J2K3ep".to_string(),
+            secure: true,
+        },
+        LavalinkNodeConfig {
+            name: "trinium-ssl".to_string(),
+            host: "lavalink-v4.triniumhost.com".to_string(),
+            port: 443,
+            password: "free".to_string(),
             secure: true,
         },
         LavalinkNodeConfig {
@@ -108,6 +122,9 @@ async fn build_node_pool(http: &Client, state: &AppState) -> Vec<LavalinkNodeCon
                     let Some(host) = item.get("host").and_then(Value::as_str) else {
                         continue;
                     };
+                    if host.eq_ignore_ascii_case("freelavalinkvinster.in") {
+                        continue;
+                    }
                     let Some(port) = item.get("port").and_then(Value::as_u64) else {
                         continue;
                     };
