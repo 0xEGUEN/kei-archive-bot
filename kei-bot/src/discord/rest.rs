@@ -18,6 +18,63 @@ pub fn build_http_client() -> Client {
         .expect("Failed to create HTTP client")
 }
 
+pub async fn fetch_application_owners(http: &Client, state: &Arc<AppState>) {
+    let url = format!("{DISCORD_API}/oauth2/applications/@me");
+    let Ok(resp) = http
+        .get(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .send()
+        .await
+    else {
+        return;
+    };
+
+    if !resp.status().is_success() {
+        return;
+    }
+
+    let Ok(val) = resp.json::<Value>().await else {
+        return;
+    };
+
+    let mut ids = Vec::new();
+    if let Some(id) = val
+        .pointer("/owner/id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        ids.push(id);
+    }
+    if let Some(id) = val
+        .pointer("/team/owner_user_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if let Some(members) = val.pointer("/team/members").and_then(Value::as_array) {
+        for m in members {
+            if let Some(id) = m
+                .pointer("/user/id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+
+    if !ids.is_empty() {
+        if let Ok(mut guard) = state.app_owner_ids.write() {
+            *guard = ids;
+        }
+    }
+}
+
 pub fn user_is_owner_or_admin(state: &AppState, interaction: &Value) -> bool {
     let uid = interaction
         .pointer("/member/user/id")
@@ -25,8 +82,12 @@ pub fn user_is_owner_or_admin(state: &AppState, interaction: &Value) -> bool {
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok());
 
-    if let Some(owner_id) = state.config.owner_id {
-        return uid == Some(owner_id);
+    if state.is_bot_owner(uid) {
+        return true;
+    }
+
+    if state.config.owner_id.is_some() {
+        return false;
     }
 
     interaction
@@ -39,6 +100,14 @@ pub fn user_is_owner_or_admin(state: &AppState, interaction: &Value) -> bool {
 
 pub fn user_can_control_interaction(state: &AppState, interaction: &Value) -> bool {
     if state.config.public_controls {
+        return true;
+    }
+    let uid = interaction
+        .pointer("/member/user/id")
+        .or_else(|| interaction.pointer("/user/id"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+    if state.is_bot_owner(uid) {
         return true;
     }
     let Some(perms_str) = interaction
@@ -61,6 +130,10 @@ pub fn user_can_control_message(state: &AppState, guild_id: u64, msg: &Value) ->
         .pointer("/author/id")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok());
+
+    if state.is_bot_owner(author_id) {
+        return true;
+    }
 
     if let (Some(aid), Ok(owners)) = (author_id, state.guild_owners.read()) {
         if owners.get(&guild_id).copied() == Some(aid) {

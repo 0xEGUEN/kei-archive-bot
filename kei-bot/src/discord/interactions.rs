@@ -332,11 +332,16 @@ async fn handle_component(
         return;
     }
 
-    if let Some(page_str) = custom_id.strip_prefix("menu:page:") {
-        let page = page_str.parse::<usize>().unwrap_or(0);
-        let payload = json!({ "type": 7, "data": build_menu_hub(state, page) });
-        if let Err(err) = send_interaction_callback(http, id, token, payload).await {
-            state.log_err(format!("[Discord UI] {err}"));
+    if custom_id.starts_with("menu:") {
+        if let Some(page) = custom_id
+            .rsplit(':')
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let payload = json!({ "type": 7, "data": build_menu_hub(state, page) });
+            if let Err(err) = send_interaction_callback(http, id, token, payload).await {
+                state.log_err(format!("[Discord UI] {err}"));
+            }
         }
         return;
     }

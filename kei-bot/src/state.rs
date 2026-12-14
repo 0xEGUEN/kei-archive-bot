@@ -104,6 +104,7 @@ pub struct AppState {
     pub bot_avatar_url: RwLock<Option<String>>,
     pub bot_id: RwLock<Option<u64>>,
     pub application_id: RwLock<Option<u64>>,
+    pub app_owner_ids: RwLock<Vec<u64>>,
     pub target_guild_id: AtomicU64,
     pub target_channel_id: AtomicU64,
     pub self_mute: AtomicBool,
@@ -174,6 +175,7 @@ impl AppState {
             bot_avatar_url: RwLock::new(None),
             bot_id: RwLock::new(None),
             application_id: RwLock::new(None),
+            app_owner_ids: RwLock::new(Vec::new()),
             target_guild_id: AtomicU64::new(guild_id),
             target_channel_id: AtomicU64::new(channel_id),
             self_mute: AtomicBool::new(mute),
@@ -206,6 +208,19 @@ impl AppState {
             music_tx,
             opus_rx: tokio::sync::Mutex::new(opus_rx),
         }
+    }
+
+    pub fn is_bot_owner(&self, user_id: Option<u64>) -> bool {
+        let Some(uid) = user_id else {
+            return false;
+        };
+        if self.config.owner_id == Some(uid) {
+            return true;
+        }
+        self.app_owner_ids
+            .read()
+            .map(|owners| owners.contains(&uid))
+            .unwrap_or(false)
     }
 
     pub fn get_presence(&self) -> PresenceConfig {

@@ -243,11 +243,9 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         cleaned_lower.as_str(),
         "resetcmd" | "reset" | "sync" | "synccmd" | "resync"
     ) {
-        let is_owner = state
-            .config
-            .owner_id
-            .map(|oid| author_id == Some(oid))
-            .unwrap_or_else(|| user_can_control_message(&state, guild_id, &msg));
+        let is_owner = state.is_bot_owner(author_id)
+            || (state.config.owner_id.is_none()
+                && user_can_control_message(&state, guild_id, &msg));
 
         if !is_owner {
             send_channel_reply(

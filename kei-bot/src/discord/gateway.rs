@@ -317,6 +317,7 @@ pub async fn run_gateway_session(
                                 let _ = send_voice_state(&mut ws, old_gid, None, false, false).await;
                             }
                         }
+                        state.set_lavalink_voice_connected(false);
                         pending.session_id = None;
                         pending.token = None;
                         pending.endpoint = None;
@@ -491,6 +492,7 @@ pub async fn run_gateway_session(
                                                 let http_c = http.clone();
                                                 let st_c = Arc::clone(&state);
                                                 tokio::spawn(async move {
+                                                    crate::discord::rest::fetch_application_owners(&http_c, &st_c).await;
                                                     let _ = clear_global_commands(&http_c, &st_c, app_id).await;
                                                 });
                                             }

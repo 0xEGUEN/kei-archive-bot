@@ -168,14 +168,14 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                         "type": 2,
                         "style": 2,
                         "label": "⏮️",
-                        "custom_id": "menu:page:0",
+                        "custom_id": "menu:first:0",
                         "disabled": is_first
                     },
                     {
                         "type": 2,
                         "style": 1,
                         "label": "◀️ Prev",
-                        "custom_id": format!("menu:page:{prev_page}"),
+                        "custom_id": format!("menu:prev:{prev_page}"),
                         "disabled": is_first
                     },
                     {
@@ -189,14 +189,14 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                         "type": 2,
                         "style": 1,
                         "label": "Next ▶️",
-                        "custom_id": format!("menu:page:{next_page}"),
+                        "custom_id": format!("menu:next:{next_page}"),
                         "disabled": is_last
                     },
                     {
                         "type": 2,
                         "style": 2,
                         "label": "⏭️",
-                        "custom_id": format!("menu:page:{}", MENU_HUB_TOTAL_PAGES - 1),
+                        "custom_id": format!("menu:last:{}", MENU_HUB_TOTAL_PAGES - 1),
                         "disabled": is_last
                     }
                 ]
@@ -805,6 +805,12 @@ pub fn build_voice_panel(state: &AppState) -> Value {
                         "label": "⏹️ Stop Musik",
                         "custom_id": "music:stop",
                         "disabled": !has_music && queue_len == 0
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "📖 Menu",
+                        "custom_id": "menu:page:0"
                     }
                 ]
             },
