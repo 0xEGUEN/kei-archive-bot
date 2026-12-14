@@ -19,9 +19,15 @@ const YTDLP_LOCAL_PATH: &str = ".bin/yt-dlp";
 const YTDLP_TMP_PATH: &str = ".bin/yt-dlp.tmp";
 const DENO_LOCAL_PATH: &str = ".bin/deno";
 const DENO_ZIP_PATH: &str = ".bin/deno.zip";
+const DENO_CACHE_DIR: &str = ".bin/deno-cache";
 const QJS_LOCAL_PATH: &str = ".bin/qjs";
 const QJS_TMP_PATH: &str = ".bin/qjs.tmp";
 const YTDLP_CACHE_DIR: &str = ".bin/ytdlp-cache";
+
+const YT_FORMAT_SELECTOR: &str =
+    "251/250/249/140/139/ba[acodec=opus][protocol^=http]/ba[ext=webm][protocol^=http]/ba[ext=m4a][protocol^=http]/ba[protocol^=http]/18/ba/b";
+const SC_FORMAT_SELECTOR: &str =
+    "http_mp3_1_0/ba[protocol^=http]/ba[ext=mp3]/ba[ext=ogg]/ba[ext=opus]/ba[ext=m4a]/ba/b";
 
 static YTDLP_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -43,8 +49,10 @@ pub fn cleanup_local_ytdlp(state: &AppState) {
             removed = true;
         }
     }
-    if Path::new(YTDLP_CACHE_DIR).is_dir() && fs::remove_dir_all(YTDLP_CACHE_DIR).is_ok() {
-        removed = true;
+    for dir in [YTDLP_CACHE_DIR, DENO_CACHE_DIR] {
+        if Path::new(dir).is_dir() && fs::remove_dir_all(dir).is_ok() {
+            removed = true;
+        }
     }
     if removed {
         state.log("[Music] Deleted temporary yt-dlp/js-runtime/cache files to free storage.");
@@ -88,7 +96,7 @@ fn inspect_cookies_file(path: &str, state: &AppState) {
             ));
         } else if !has_auth {
             state.log_err(format!(
-                "[Music] Warning: cookies file '{path}' ({cookie_lines} entries) does not appear to contain YouTube login session cookies."
+                "[Music] Warning: cookies file '{path}' ({cookie_lines} entries) lacks YouTube login cookies."
             ));
         } else {
             state.log(format!(
@@ -98,7 +106,7 @@ fn inspect_cookies_file(path: &str, state: &AppState) {
     }
 }
 
-fn is_direct_opus_url(query: &str) -> Option<&'static str> {
+fn is_direct_audio_url(query: &str) -> Option<&'static str> {
     let lower = query.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return None;
@@ -108,9 +116,27 @@ fn is_direct_opus_url(query: &str) -> Option<&'static str> {
         Some("ogg")
     } else if path_part.ends_with(".webm") || path_part.ends_with(".mkv") {
         Some("webm")
+    } else if path_part.ends_with(".mp3") {
+        Some("mp3")
+    } else if path_part.ends_with(".m4a") || path_part.ends_with(".mp4") {
+        Some("mp4")
+    } else if path_part.ends_with(".aac") {
+        Some("aac")
+    } else if path_part.ends_with(".m3u8") {
+        Some("m3u8")
     } else {
         None
     }
+}
+
+fn is_soundcloud_url(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    lower.contains("soundcloud.com/") || lower.contains("on.soundcloud.com/")
+}
+
+fn is_youtube_url(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    lower.contains("youtube.com/") || lower.contains("youtu.be/")
 }
 
 fn is_musl_linux() -> bool {
@@ -304,7 +330,6 @@ async fn ensure_local_deno(http: &Client, state: &AppState) -> Option<String> {
 
     make_executable(&local);
 
-    // Verify deno actually runs on this container's libc
     let ok = timeout(
         Duration::from_secs(10),
         Command::new(&local).arg("--version").output(),
@@ -352,7 +377,6 @@ async fn ensure_local_qjs(http: &Client, state: &AppState) -> Option<String> {
 }
 
 async fn ensure_js_runtime(http: &Client, state: &AppState) -> Option<String> {
-    // Prefer fast JIT runtimes installed on the system first
     if let Ok(out) = Command::new("deno").arg("--version").output().await {
         if out.status.success() {
             return Some("deno".to_string());
@@ -369,12 +393,10 @@ async fn ensure_js_runtime(http: &Client, state: &AppState) -> Option<String> {
         }
     }
 
-    // Download temporary Deno (V8 JIT, solves YouTube EJS in ~1-2s instead of timing out)
     if let Some(deno) = ensure_local_deno(http, state).await {
         return Some(deno);
     }
 
-    // Fallback to system or local QuickJS
     if let Ok(out) = Command::new("qjs").arg("--help").output().await {
         if out.status.success() {
             return Some("quickjs".to_string());
@@ -419,15 +441,18 @@ async fn ensure_ytdlp(http: &Client, state: &AppState) -> Result<(PathBuf, bool)
 async fn run_ytdlp_resolve(
     ytdlp_bin: &Path,
     target: &str,
+    format_selector: &str,
     cookies: Option<&str>,
     js_runtime: Option<&str>,
     extractor_args: Option<&str>,
     timeout_secs: u64,
 ) -> Result<Value, String> {
     let _ = fs::create_dir_all(YTDLP_CACHE_DIR);
+    let _ = fs::create_dir_all(DENO_CACHE_DIR);
 
     let mut cmd = Command::new(ytdlp_bin);
     cmd.kill_on_drop(true);
+    cmd.env("DENO_DIR", DENO_CACHE_DIR);
     cmd.args([
         "--no-playlist",
         "--no-warnings",
@@ -437,7 +462,7 @@ async fn run_ytdlp_resolve(
         "--socket-timeout",
         "15",
         "-f",
-        "251/250/249/ba[acodec=opus]/ba[ext=webm]/ba[ext=ogg]",
+        format_selector,
         "--dump-single-json",
     ]);
 
@@ -456,7 +481,7 @@ async fn run_ytdlp_resolve(
 
     let output = timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
-        .map_err(|_| format!("Pencarian YouTube timeout ({timeout_secs} detik)"))?
+        .map_err(|_| format!("Pencarian timeout ({timeout_secs} detik)"))?
         .map_err(|e| format!("Gagal menjalankan yt-dlp: {e}"))?;
 
     if !output.status.success() {
@@ -472,6 +497,144 @@ async fn run_ytdlp_resolve(
         .map_err(|e| format!("Output JSON yt-dlp tidak valid: {e}"))
 }
 
+fn decode_basic_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+async fn fetch_youtube_title_fallback(http: &Client, url: &str) -> Option<String> {
+    // 1. Try YouTube oEmbed API (fast, no cookies needed)
+    let oembed_url = format!("https://www.youtube.com/oembed?url={url}&format=json");
+    if let Ok(Ok(resp)) = timeout(Duration::from_secs(8), http.get(&oembed_url).send()).await {
+        if resp.status().is_success() {
+            if let Ok(Ok(json)) = timeout(Duration::from_secs(8), resp.json::<Value>()).await {
+                if let Some(title) = json.get("title").and_then(Value::as_str) {
+                    let clean = title.trim();
+                    if !clean.is_empty() {
+                        let author = json
+                            .get("author_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if !author.is_empty()
+                            && !clean.to_ascii_lowercase().contains(&author.to_ascii_lowercase())
+                        {
+                            return Some(format!("{clean} {author}"));
+                        }
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: parse <title>...</title> from YouTube watch page HTML
+    let resp = timeout(
+        Duration::from_secs(10),
+        http.get(url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = timeout(Duration::from_secs(10), resp.text()).await.ok()?.ok()?;
+    let start = html.find("<title>")? + 7;
+    let end = html[start..].find("</title>")?;
+    let raw_title = decode_basic_html_entities(&html[start..start + end]);
+    let clean = raw_title
+        .trim()
+        .strip_suffix(" - YouTube")
+        .unwrap_or(raw_title.trim())
+        .trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case("YouTube") {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn value_to_track(
+    val: &Value,
+    fallback_query: &str,
+    requested_by: String,
+    requested_by_id: Option<u64>,
+    source_tag: Option<&str>,
+) -> Result<Track, String> {
+    let entry = val.pointer("/entries/0").unwrap_or(val);
+
+    let stream_url = entry
+        .get("url")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| "Tidak ditemukan stream audio untuk lagu ini.".to_string())?;
+
+    let title = entry
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown Title")
+        .to_string();
+    let mut author = entry
+        .get("artist")
+        .or_else(|| entry.get("channel"))
+        .or_else(|| entry.get("uploader"))
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown Artist")
+        .to_string();
+    if let Some(tag) = source_tag {
+        if !author.contains(tag) {
+            author = format!("{author} ({tag})");
+        }
+    }
+    let thumbnail = entry
+        .get("thumbnail")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let webpage_url = entry
+        .get("webpage_url")
+        .or_else(|| entry.get("original_url"))
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_query)
+        .to_string();
+    let duration_secs = entry
+        .get("duration")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
+    let ext = entry
+        .get("ext")
+        .and_then(Value::as_str)
+        .unwrap_or("mp3")
+        .to_string();
+    let user_agent = entry
+        .pointer("/http_headers/User-Agent")
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    Ok(Track {
+        title,
+        author,
+        thumbnail,
+        webpage_url: webpage_url.clone(),
+        stream_url,
+        lazy_query: Some(webpage_url),
+        ext,
+        duration_secs,
+        requested_by,
+        requested_by_id,
+        user_agent,
+    })
+}
+
 pub async fn resolve_ytdlp_track(
     http: &Client,
     state: &AppState,
@@ -481,10 +644,10 @@ pub async fn resolve_ytdlp_track(
 ) -> Result<Track, String> {
     let query = raw_query.trim();
     if query.is_empty() {
-        return Err("Masukkan judul lagu atau link YouTube.".to_string());
+        return Err("Masukkan judul lagu, link YouTube, Spotify, atau SoundCloud.".to_string());
     }
 
-    if let Some(ext) = is_direct_opus_url(query) {
+    if let Some(ext) = is_direct_audio_url(query) {
         let title = query
             .rsplit('/')
             .next()
@@ -508,113 +671,128 @@ pub async fn resolve_ytdlp_track(
     }
 
     let _op_guard = ytdlp_op_lock().lock().await;
-
     let (ytdlp_bin, is_local_temp) = ensure_ytdlp(http, state).await?;
-    let cookies_owned = find_cookies_file(state);
-    let cookies = cookies_owned.as_deref();
-    if let Some(c) = cookies {
-        inspect_cookies_file(c, state);
-    }
 
-    let target = if query.starts_with("http://") || query.starts_with("https://") {
-        query.to_string()
+    let is_url = query.starts_with("http://") || query.starts_with("https://");
+    let resolve_res: Result<(Value, Option<&'static str>), String> = if is_soundcloud_url(query) {
+        // SoundCloud URL directly — fast, zero cookies, zero JS runtime!
+        run_ytdlp_resolve(&ytdlp_bin, query, SC_FORMAT_SELECTOR, None, None, None, 35)
+            .await
+            .map(|v| (v, Some("SoundCloud")))
     } else {
-        format!("ytsearch1:{query}")
-    };
+        let cookies_owned = find_cookies_file(state);
+        let cookies = cookies_owned.as_deref();
+        if let Some(c) = cookies {
+            inspect_cookies_file(c, state);
+        }
 
-    let resolve_res = if let Some(cookie_path) = cookies {
-        // With cookies: use fast JS runtime (Deno/Node/Bun, fallback QuickJS) + default web/tv clients
-        let js_runtime = ensure_js_runtime(http, state).await;
-        let timeout_secs = if js_runtime
-            .as_deref()
-            .map(|r| r.starts_with("quickjs"))
-            .unwrap_or(false)
-        {
-            90
+        let yt_target = if is_url {
+            query.to_string()
         } else {
-            50
+            format!("ytsearch1:{query}")
         };
 
-        match run_ytdlp_resolve(
-            &ytdlp_bin,
-            &target,
-            Some(cookie_path),
-            js_runtime.as_deref(),
-            None,
-            timeout_secs,
-        )
-        .await
-        {
-            Ok(v) => Ok(v),
-            Err(first_err) => {
-                state.log_err(format!(
-                    "[Music] First yt-dlp attempt with cookies failed ({first_err}), retrying tv/web clients..."
-                ));
-                run_ytdlp_resolve(
-                    &ytdlp_bin,
-                    &target,
-                    Some(cookie_path),
-                    js_runtime.as_deref(),
-                    Some("youtube:player_client=tv,web,mweb"),
-                    timeout_secs,
-                )
-                .await
-                .map_err(|second_err| {
-                    if second_err.contains("Sign in") || second_err.contains("bot") {
-                        format!(
-                            "Cookies YouTube (`{cookie_path}`) ditolak / kadaluarsa ({second_err}). Export ulang `cookies.txt` baru dari tab Incognito (login YouTube lalu buka `youtube.com/robots.txt`) dan upload ke folder server."
-                        )
-                    } else {
-                        format!("Gagal mencari lagu: {second_err}")
-                    }
-                })
+        // 1. Try YouTube (with flexible format selector including 251/140/18/HLS)
+        let yt_res = if let Some(cookie_path) = cookies {
+            let js_runtime = ensure_js_runtime(http, state).await;
+            let timeout_secs = if js_runtime
+                .as_deref()
+                .map(|r| r.starts_with("quickjs"))
+                .unwrap_or(false)
+            {
+                80
+            } else {
+                40
+            };
+
+            match run_ytdlp_resolve(
+                &ytdlp_bin,
+                &yt_target,
+                YT_FORMAT_SELECTOR,
+                Some(cookie_path),
+                js_runtime.as_deref(),
+                None,
+                timeout_secs,
+            )
+            .await
+            {
+                Ok(v) => Ok(v),
+                Err(first_err) => {
+                    state.log_err(format!(
+                        "[Music] YouTube with cookies failed ({first_err}), trying android_vr without cookies..."
+                    ));
+                    run_ytdlp_resolve(
+                        &ytdlp_bin,
+                        &yt_target,
+                        YT_FORMAT_SELECTOR,
+                        None,
+                        None,
+                        Some("youtube:player_client=android_vr"),
+                        25,
+                    )
+                    .await
+                }
             }
-        }
-    } else {
-        // Without cookies: try android_vr fast path first (no heavy JS runtime needed), then fallback with JS runtime
-        match run_ytdlp_resolve(
-            &ytdlp_bin,
-            &target,
-            None,
-            None,
-            Some("youtube:player_client=android_vr"),
-            35,
-        )
-        .await
-        {
-            Ok(v) => Ok(v),
-            Err(first_err) => {
-                state.log_err(format!(
-                    "[Music] Fast android_vr attempt failed ({first_err}), retrying with JS runtime..."
-                ));
-                let js_runtime = ensure_js_runtime(http, state).await;
-                let timeout_secs = if js_runtime
-                    .as_deref()
-                    .map(|r| r.starts_with("quickjs"))
-                    .unwrap_or(false)
-                {
-                    90
+        } else {
+            // Without cookies: try fast android_vr first (zero Deno download needed)
+            match run_ytdlp_resolve(
+                &ytdlp_bin,
+                &yt_target,
+                YT_FORMAT_SELECTOR,
+                None,
+                None,
+                Some("youtube:player_client=android_vr"),
+                25,
+            )
+            .await
+            {
+                Ok(v) => Ok(v),
+                Err(first_err) => {
+                    state.log_err(format!(
+                        "[Music] Fast YouTube android_vr failed ({first_err})."
+                    ));
+                    Err(first_err)
+                }
+            }
+        };
+
+        match yt_res {
+            Ok(v) => Ok((v, None)),
+            Err(yt_err) => {
+                // 2. Automatic zero-cookie SoundCloud fallback!
+                let sc_search_query = if !is_url {
+                    Some(query.to_string())
+                } else if is_youtube_url(query) {
+                    state.log("[Music] Fetching YouTube title to fall back to SoundCloud...");
+                    fetch_youtube_title_fallback(http, query).await
                 } else {
-                    50
+                    None
                 };
-                run_ytdlp_resolve(
-                    &ytdlp_bin,
-                    &target,
-                    None,
-                    js_runtime.as_deref(),
-                    None,
-                    timeout_secs,
-                )
-                .await
-                .map_err(|second_err| {
-                    if second_err.contains("Sign in") || second_err.contains("bot") {
+
+                if let Some(sc_q) = sc_search_query {
+                    state.log(format!(
+                        "[Music] YouTube diblokir/gagal, otomatis pindah ke SoundCloud: '{sc_q}'"
+                    ));
+                    let sc_target = format!("scsearch1:{sc_q}");
+                    run_ytdlp_resolve(
+                        &ytdlp_bin,
+                        &sc_target,
+                        SC_FORMAT_SELECTOR,
+                        None,
+                        None,
+                        None,
+                        35,
+                    )
+                    .await
+                    .map(|v| (v, Some("SoundCloud")))
+                    .map_err(|sc_err| {
                         format!(
-                            "YouTube memblokir IP VPS sementara ({second_err}). Upload file `cookies.txt` ke folder server untuk mengatasinya."
+                            "YouTube gagal ({yt_err}) dan fallback SoundCloud juga gagal ({sc_err})."
                         )
-                    } else {
-                        format!("Gagal mencari lagu: {second_err}")
-                    }
-                })
+                    })
+                } else {
+                    Err(format!("Gagal memutar URL ini: {yt_err}"))
+                }
             }
         }
     };
@@ -623,61 +801,6 @@ pub async fn resolve_ytdlp_track(
         cleanup_local_ytdlp(state);
     }
 
-    let val = resolve_res?;
-    let entry = val.pointer("/entries/0").unwrap_or(&val);
-
-    let stream_url = entry
-        .get("url")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .ok_or_else(|| "Tidak ditemukan stream audio Opus untuk lagu ini.".to_string())?;
-
-    let title = entry
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("Unknown Title")
-        .to_string();
-    let author = entry
-        .get("artist")
-        .or_else(|| entry.get("channel"))
-        .or_else(|| entry.get("uploader"))
-        .and_then(Value::as_str)
-        .unwrap_or("YouTube")
-        .to_string();
-    let thumbnail = entry
-        .get("thumbnail")
-        .and_then(Value::as_str)
-        .map(String::from);
-    let webpage_url = entry
-        .get("webpage_url")
-        .or_else(|| entry.get("original_url"))
-        .and_then(Value::as_str)
-        .unwrap_or(query)
-        .to_string();
-    let duration_secs = entry
-        .get("duration")
-        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
-    let ext = entry
-        .get("ext")
-        .and_then(Value::as_str)
-        .unwrap_or("webm")
-        .to_string();
-    let user_agent = entry
-        .pointer("/http_headers/User-Agent")
-        .and_then(Value::as_str)
-        .map(String::from);
-
-    Ok(Track {
-        title,
-        author,
-        thumbnail,
-        webpage_url: webpage_url.clone(),
-        stream_url,
-        lazy_query: Some(webpage_url),
-        ext,
-        duration_secs,
-        requested_by,
-        requested_by_id,
-        user_agent,
-    })
+    let (val, source_tag) = resolve_res?;
+    value_to_track(&val, query, requested_by, requested_by_id, source_tag)
 }
