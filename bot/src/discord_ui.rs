@@ -384,6 +384,174 @@ pub fn build_queue_embed(state: &AppState) -> Value {
     })
 }
 
+pub fn build_music_panel(state: &AppState) -> Value {
+    let now = state.current_track();
+    let queue_len = state.queue_snapshot().len();
+    let has_history = state.has_history();
+    let paused = state.is_music_paused();
+    let loop_mode = state.loop_mode();
+    let loop_label = state.loop_mode_label();
+    let autoplay = state.is_autoplay();
+    let bot_icon = state.bot_avatar_url.read().ok().and_then(|g| g.clone());
+
+    let mut author_obj = json!({ "name": "MUSIC PANEL" });
+    if let Some(icon) = bot_icon {
+        author_obj["icon_url"] = json!(icon);
+    }
+
+    let has_music = now.is_some();
+    let (embed, thumb) = match now {
+        Some(t) => {
+            let req_display = match t.requested_by_id {
+                Some(uid) => format!("<@{uid}>"),
+                None => format!("`{}`", t.requested_by),
+            };
+            let dur = format_track_duration(t.duration_secs);
+            let status_note = if paused { "⏸️ Paused • " } else { "" };
+            let footer_text = format!(
+                "{status_note}Loop: {loop_label} • AutoPlay: {} • Antrean: {queue_len} lagu",
+                if autoplay { "On" } else { "Off" }
+            );
+
+            let e = json!({
+                "author": author_obj,
+                "color": if paused { 0xF1C40Fu32 } else { 0x2B2D31u32 },
+                "description": format!("💿 [`{}`]({})", t.title.replace('`', "'"), t.webpage_url),
+                "fields": [
+                    {
+                        "name": "👤 Requested By",
+                        "value": req_display,
+                        "inline": true
+                    },
+                    {
+                        "name": "⏱️ Music Duration",
+                        "value": format!("`{dur}`"),
+                        "inline": true
+                    },
+                    {
+                        "name": "🎤 Music Author",
+                        "value": format!("`{}`", t.author.replace('`', "'")),
+                        "inline": true
+                    }
+                ],
+                "footer": { "text": footer_text }
+            });
+            (e, t.thumbnail)
+        }
+        None => {
+            let e = json!({
+                "author": author_obj,
+                "color": 0x2B2D31u32,
+                "description": "💿 *Tidak ada lagu yang sedang diputar.*\nPakai `/play <judul / link YouTube / YT Music / Spotify>` untuk mulai memutar musik!",
+                "footer": {
+                    "text": format!(
+                        "Loop: {loop_label} • AutoPlay: {} • Antrean: {queue_len} lagu",
+                        if autoplay { "On" } else { "Off" }
+                    )
+                }
+            });
+            (e, None)
+        }
+    };
+
+    let mut embed = embed;
+    if let Some(url) = thumb {
+        embed["thumbnail"] = json!({ "url": url });
+    }
+
+    let loop_style = if loop_mode > 0 { 1 } else { 2 };
+    let autoplay_style = if autoplay { 3 } else { 2 };
+
+    json!({
+        "embeds": [embed],
+        "components": [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "⏮️ Back",
+                        "custom_id": "mp:back",
+                        "disabled": !has_history
+                    },
+                    {
+                        "type": 2,
+                        "style": if paused { 3 } else { 2 },
+                        "label": if paused { "▶️ Resume" } else { "⏸️ Pause" },
+                        "custom_id": "mp:pause",
+                        "disabled": !has_music
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "⏭️ Skip",
+                        "custom_id": "mp:skip",
+                        "disabled": !has_music
+                    },
+                    {
+                        "type": 2,
+                        "style": 4,
+                        "label": "⏹️ Stop",
+                        "custom_id": "mp:stop",
+                        "disabled": !has_music && queue_len == 0
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🔃 Refresh",
+                        "custom_id": "mp:refresh"
+                    }
+                ]
+            },
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🔀 Shuffle",
+                        "custom_id": "mp:shuffle",
+                        "disabled": queue_len < 2
+                    },
+                    {
+                        "type": 2,
+                        "style": loop_style,
+                        "label": format!("🔁 Loop: {loop_label}"),
+                        "custom_id": "mp:loop"
+                    },
+                    {
+                        "type": 2,
+                        "style": autoplay_style,
+                        "label": if autoplay { "♾️ AutoPlay: On" } else { "♾️ AutoPlay" },
+                        "custom_id": "mp:autoplay"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": format!("📜 Playlist ({queue_len})"),
+                        "custom_id": "mp:queue"
+                    }
+                ]
+            }
+        ]
+    })
+}
+
+pub async fn sync_music_panel(http: &Client, state: &Arc<AppState>) {
+    let Some((ch_id, msg_id)) = state.music_panel_target() else {
+        return;
+    };
+    let url = format!("{DISCORD_API}/channels/{ch_id}/messages/{msg_id}");
+    let payload = build_music_panel(state);
+    let _ = http
+        .patch(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .json(&payload)
+        .send()
+        .await;
+}
+
 pub fn build_panel_message(state: &AppState) -> Value {
     let channel_opt = state.channel_id();
     let muted = state.is_muted();
@@ -695,9 +863,13 @@ async fn edit_original_interaction(
     app_id: u64,
     interaction_token: &str,
     payload: Value,
-) {
+) -> Option<(u64, u64)> {
     let url = format!("{DISCORD_API}/webhooks/{app_id}/{interaction_token}/messages/@original");
-    let _ = http.patch(&url).json(&payload).send().await;
+    let resp = http.patch(&url).json(&payload).send().await.ok()?;
+    let val = resp.json::<Value>().await.ok()?;
+    let ch_id = val.get("channel_id")?.as_str()?.parse::<u64>().ok()?;
+    let msg_id = val.get("id")?.as_str()?.parse::<u64>().ok()?;
+    Some((ch_id, msg_id))
 }
 
 fn ensure_voice_for_play(state: &AppState, guild_id: Option<u64>, user_id: Option<u64>) {
@@ -790,7 +962,7 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
                         return;
                     }
 
-                    match music::resolve_input(&http, &state, &query, username).await {
+                    match music::resolve_input(&http, &state, &query, username, user_id).await {
                         Ok(music::ResolvedInput::Single(track)) => {
                             let title = track.title.clone();
                             let url = track.webpage_url.clone();
@@ -800,44 +972,67 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
 
                             state.send_music(MusicCommand::Enqueue(track));
 
-                            let desc = if was_playing {
-                                format!("Ditambahkan ke antrean **#{pos}**:\n🎵 [{title}]({url}) `({dur})`")
+                            if was_playing {
+                                edit_original_interaction(
+                                    &http,
+                                    app_id,
+                                    token,
+                                    json!({
+                                        "embeds": [{
+                                            "title": "➕ Ditambahkan ke Antrean",
+                                            "color": 0x2ECC71u32,
+                                            "description": format!("Antrean **#{pos}**:\n💿 [{title}]({url}) `({dur})`")
+                                        }]
+                                    }),
+                                )
+                                .await;
                             } else {
-                                format!("Memutar sekarang:\n🎵 [{title}]({url}) `({dur})`")
-                            };
-
-                            edit_original_interaction(
-                                &http,
-                                app_id,
-                                token,
-                                json!({
-                                    "embeds": [{
-                                        "title": if was_playing { "➕ Ditambahkan ke Antrean" } else { "🎵 Now Playing" },
-                                        "color": 0x2ECC71u32,
-                                        "description": desc
-                                    }]
-                                }),
-                            )
-                            .await;
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                if let Some((ch_id, msg_id)) = edit_original_interaction(
+                                    &http,
+                                    app_id,
+                                    token,
+                                    build_music_panel(&state),
+                                )
+                                .await
+                                {
+                                    state.set_music_panel_target(ch_id, msg_id);
+                                }
+                            }
                         }
                         Ok(music::ResolvedInput::Playlist { name, tracks }) => {
                             let count = tracks.len();
+                            let was_playing = state.current_track().is_some();
                             for track in tracks {
                                 state.send_music(MusicCommand::Enqueue(track));
                             }
-                            edit_original_interaction(
-                                &http,
-                                app_id,
-                                token,
-                                json!({
-                                    "embeds": [{
-                                        "title": "📀 Playlist / Album Spotify Ditambahkan",
-                                        "color": 0x1DB954u32,
-                                        "description": format!("**{name}** — **{count} lagu** dimasukkan ke antrean! Cek daftar dengan `/queue`.")
-                                    }]
-                                }),
-                            )
-                            .await;
+                            if was_playing {
+                                edit_original_interaction(
+                                    &http,
+                                    app_id,
+                                    token,
+                                    json!({
+                                        "embeds": [{
+                                            "title": "📀 Playlist / Album Spotify Ditambahkan",
+                                            "color": 0x1DB954u32,
+                                            "description": format!("**{name}** — **{count} lagu** dimasukkan ke antrean! Cek daftar dengan `/queue`.")
+                                        }]
+                                    }),
+                                )
+                                .await;
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                if let Some((ch_id, msg_id)) = edit_original_interaction(
+                                    &http,
+                                    app_id,
+                                    token,
+                                    build_music_panel(&state),
+                                )
+                                .await
+                                {
+                                    state.set_music_panel_target(ch_id, msg_id);
+                                }
+                            }
                         }
                         Err(err) => {
                             edit_original_interaction(
@@ -958,7 +1153,7 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
                 .and_then(Value::as_str)
                 .unwrap_or("");
 
-            let is_music_btn = custom_id.starts_with("music:");
+            let is_music_btn = custom_id.starts_with("music:") || custom_id.starts_with("mp:");
             if !is_music_btn
                 && custom_id != "voice:refresh"
                 && !user_can_control_interaction(&state, &interaction)
@@ -971,6 +1166,77 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
                     }
                 });
                 let _ = send_interaction_callback(&http, id, token, denied).await;
+                return;
+            }
+
+            // Dedicated Music Panel buttons (`mp:*`)
+            if custom_id.starts_with("mp:") {
+                if let (Some(ch), Some(mid)) = (
+                    interaction
+                        .get("channel_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<u64>().ok()),
+                    interaction
+                        .pointer("/message/id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<u64>().ok()),
+                ) {
+                    state.set_music_panel_target(ch, mid);
+                }
+
+                if custom_id == "mp:queue" {
+                    let mut data = build_queue_embed(&state);
+                    data["flags"] = json!(64);
+                    let _ = send_interaction_callback(
+                        &http,
+                        id,
+                        token,
+                        json!({ "type": 4, "data": data }),
+                    )
+                    .await;
+                    return;
+                }
+
+                match custom_id {
+                    "mp:back" => {
+                        state.send_music(MusicCommand::Back);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    "mp:pause" => {
+                        state.send_music(MusicCommand::TogglePause);
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    "mp:skip" => {
+                        state.send_music(MusicCommand::Skip);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    "mp:stop" => {
+                        state.send_music(MusicCommand::Stop);
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    "mp:shuffle" => {
+                        state.send_music(MusicCommand::Shuffle);
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    "mp:loop" => {
+                        state.send_music(MusicCommand::CycleLoop);
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    "mp:autoplay" => {
+                        state.send_music(MusicCommand::ToggleAutoplay);
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    "mp:refresh" => {}
+                    _ => return,
+                }
+
+                let payload = json!({
+                    "type": 7,
+                    "data": build_music_panel(&state)
+                });
+                if let Err(err) = send_interaction_callback(&http, id, token, payload).await {
+                    state.log_err(format!("[Discord UI] {err}"));
+                }
                 return;
             }
 
@@ -1047,7 +1313,7 @@ async fn send_channel_reply(
     channel_id: &str,
     message_id: Option<&str>,
     mut payload: Value,
-) {
+) -> Option<(u64, u64)> {
     if let (Some(mid), Some(obj)) = (message_id, payload.as_object_mut()) {
         obj.insert(
             "message_reference".to_string(),
@@ -1070,16 +1336,23 @@ async fn send_channel_reply(
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) if resp.status().is_success() => {
+            let val = resp.json::<Value>().await.ok()?;
+            let ch = val.get("channel_id")?.as_str()?.parse::<u64>().ok()?;
+            let mid = val.get("id")?.as_str()?.parse::<u64>().ok()?;
+            Some((ch, mid))
+        }
         Ok(resp) => {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             state.log_err(format!(
                 "[Discord UI] Failed to reply mention ({status}): {text}"
             ));
+            None
         }
         Err(err) => {
             state.log_err(format!("[Discord UI] Error replying mention: {err}"));
+            None
         }
     }
 }
@@ -1170,7 +1443,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
             return;
         }
 
-        match music::resolve_input(&http, &state, query, author_name).await {
+        match music::resolve_input(&http, &state, query, author_name, author_id).await {
             Ok(music::ResolvedInput::Single(track)) => {
                 let title = track.title.clone();
                 let url = track.webpage_url.clone();
@@ -1179,45 +1452,71 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
                 let pos = state.queue_snapshot().len() + 1;
                 state.send_music(MusicCommand::Enqueue(track));
 
-                let desc = if was_playing {
-                    format!("Ditambahkan ke antrean **#{pos}**:\n🎵 [{title}]({url}) `({dur})`")
+                if was_playing {
+                    send_channel_reply(
+                        &http,
+                        &state,
+                        channel_id,
+                        message_id,
+                        json!({
+                            "embeds": [{
+                                "title": "➕ Ditambahkan ke Antrean",
+                                "color": 0x2ECC71u32,
+                                "description": format!("Antrean **#{pos}**:\n💿 [{title}]({url}) `({dur})`")
+                            }]
+                        }),
+                    )
+                    .await;
                 } else {
-                    format!("Memutar sekarang:\n🎵 [{title}]({url}) `({dur})`")
-                };
-                send_channel_reply(
-                    &http,
-                    &state,
-                    channel_id,
-                    message_id,
-                    json!({
-                        "embeds": [{
-                            "title": if was_playing { "➕ Ditambahkan ke Antrean" } else { "🎵 Now Playing" },
-                            "color": 0x2ECC71u32,
-                            "description": desc
-                        }]
-                    }),
-                )
-                .await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if let Some((ch, mid)) = send_channel_reply(
+                        &http,
+                        &state,
+                        channel_id,
+                        message_id,
+                        build_music_panel(&state),
+                    )
+                    .await
+                    {
+                        state.set_music_panel_target(ch, mid);
+                    }
+                }
             }
             Ok(music::ResolvedInput::Playlist { name, tracks }) => {
                 let count = tracks.len();
+                let was_playing = state.current_track().is_some();
                 for track in tracks {
                     state.send_music(MusicCommand::Enqueue(track));
                 }
-                send_channel_reply(
-                    &http,
-                    &state,
-                    channel_id,
-                    message_id,
-                    json!({
-                        "embeds": [{
-                            "title": "📀 Playlist / Album Spotify Ditambahkan",
-                            "color": 0x1DB954u32,
-                            "description": format!("**{name}** — **{count} lagu** dimasukkan ke antrean! Cek daftar dengan `/queue`.")
-                        }]
-                    }),
-                )
-                .await;
+                if was_playing {
+                    send_channel_reply(
+                        &http,
+                        &state,
+                        channel_id,
+                        message_id,
+                        json!({
+                            "embeds": [{
+                                "title": "📀 Playlist / Album Spotify Ditambahkan",
+                                "color": 0x1DB954u32,
+                                "description": format!("**{name}** — **{count} lagu** dimasukkan ke antrean! Cek daftar dengan `/queue`.")
+                            }]
+                        }),
+                    )
+                    .await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if let Some((ch, mid)) = send_channel_reply(
+                        &http,
+                        &state,
+                        channel_id,
+                        message_id,
+                        build_music_panel(&state),
+                    )
+                    .await
+                    {
+                        state.set_music_panel_target(ch, mid);
+                    }
+                }
             }
             Err(err) => {
                 send_channel_reply(

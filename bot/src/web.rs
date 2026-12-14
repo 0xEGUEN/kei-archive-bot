@@ -267,7 +267,7 @@ async fn handle_client(
                         let http_c = http.clone();
                         tokio::spawn(async move {
                             st_c.log(format!("[Music] Searching via Web UI: {query}"));
-                            match music::resolve_input(&http_c, &st_c, &query, "Web UI".to_string()).await {
+                            match music::resolve_input(&http_c, &st_c, &query, "Web UI".to_string(), None).await {
                                 Ok(music::ResolvedInput::Single(track)) => {
                                     st_c.log(format!("[Music] Queued: {}", track.title));
                                     st_c.send_music(MusicCommand::Enqueue(track));
@@ -293,6 +293,10 @@ async fn handle_client(
                     state.send_music(MusicCommand::TogglePause);
                     Ok("Status pause/resume musik diubah.")
                 }
+                "music_back" => {
+                    state.send_music(MusicCommand::Back);
+                    Ok("Memutar ulang lagu sebelumnya.")
+                }
                 "music_skip" => {
                     state.send_music(MusicCommand::Skip);
                     Ok("Melewati lagu saat ini.")
@@ -300,6 +304,18 @@ async fn handle_client(
                 "music_stop" => {
                     state.send_music(MusicCommand::Stop);
                     Ok("Musik dihentikan dan antrean dikosongkan.")
+                }
+                "music_shuffle" => {
+                    state.send_music(MusicCommand::Shuffle);
+                    Ok("Antrean lagu diacak.")
+                }
+                "music_loop" => {
+                    state.send_music(MusicCommand::CycleLoop);
+                    Ok("Mode loop diubah.")
+                }
+                "music_autoplay" => {
+                    state.send_music(MusicCommand::ToggleAutoplay);
+                    Ok("Status AutoPlay diubah.")
                 }
                 "presence" => {
                     let current = state.get_presence();
@@ -441,6 +457,7 @@ fn build_status_json(state: &AppState) -> Value {
     let now_playing = state.current_track().map(|t| {
         json!({
             "title": t.title,
+            "author": t.author,
             "url": t.webpage_url,
             "duration": format_track_duration(t.duration_secs),
             "requested_by": t.requested_by
@@ -475,6 +492,9 @@ fn build_status_json(state: &AppState) -> Value {
         "self_deaf": state.is_deafened(),
         "paused": state.is_paused(),
         "music_paused": state.is_music_paused(),
+        "loop_mode": state.loop_mode_label(),
+        "autoplay": state.is_autoplay(),
+        "has_history": state.has_history(),
         "now_playing": now_playing,
         "music_queue": music_queue,
         "presence": {

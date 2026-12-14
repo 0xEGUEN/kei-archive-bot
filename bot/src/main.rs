@@ -492,6 +492,11 @@ async fn run_gateway_session(
                                                 if let Ok(mut g) = state.bot_id.write() {
                                                     *g = Some(uid);
                                                 }
+                                                if let Some(av) = d.pointer("/user/avatar").and_then(Value::as_str) {
+                                                    if let Ok(mut g) = state.bot_avatar_url.write() {
+                                                        *g = Some(format!("https://cdn.discordapp.com/avatars/{uid}/{av}.png"));
+                                                    }
+                                                }
                                             }
                                         }
                                         let username = d.pointer("/user/username").and_then(Value::as_str).unwrap_or("bot");

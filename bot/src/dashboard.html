@@ -300,9 +300,13 @@
       <div class="now-playing">
         <div id="nowPlayingText" style="font-size:0.92rem;color:var(--muted);">Tidak ada musik diputar.</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btnMusicBack" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_back')" disabled>⏮️ Back</button>
           <button id="btnMusicPause" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_pause')" disabled>⏸️ Pause</button>
           <button id="btnMusicSkip" class="primary" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_skip')" disabled>⏭️ Skip</button>
           <button id="btnMusicStop" class="danger" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_stop')" disabled>⏹️ Stop</button>
+          <button id="btnMusicShuffle" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_shuffle')" disabled>🔀 Shuffle</button>
+          <button id="btnMusicLoop" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_loop')">🔁 Loop: Off</button>
+          <button id="btnMusicAutoplay" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_autoplay')">♾️ AutoPlay</button>
         </div>
       </div>
       <div class="channel-row" style="margin-top:0;">
@@ -532,7 +536,7 @@
           link.target = "_blank";
           link.rel = "noopener noreferrer";
           link.textContent = np.title;
-          const suffix = document.createTextNode(" (" + np.duration + ") • req: " + np.requested_by);
+          const suffix = document.createTextNode(" • " + (np.author || "") + " (" + np.duration + ") • req: " + np.requested_by);
           npEl.appendChild(prefix);
           npEl.appendChild(link);
           npEl.appendChild(suffix);
@@ -542,11 +546,19 @@
           npEl.style.color = "var(--muted)";
         }
 
+        document.getElementById("btnMusicBack").disabled = !s.has_history;
         const btnMP = document.getElementById("btnMusicPause");
         btnMP.disabled = !np;
         btnMP.textContent = s.music_paused ? "▶️ Resume" : "⏸️ Pause";
         document.getElementById("btnMusicSkip").disabled = !np;
         document.getElementById("btnMusicStop").disabled = !np && q.length === 0;
+        document.getElementById("btnMusicShuffle").disabled = q.length < 2;
+        const btnLoop = document.getElementById("btnMusicLoop");
+        btnLoop.textContent = "🔁 Loop: " + (s.loop_mode || "Off");
+        btnLoop.className = (s.loop_mode && s.loop_mode !== "Off") ? "primary" : "";
+        const btnAP = document.getElementById("btnMusicAutoplay");
+        btnAP.textContent = s.autoplay ? "♾️ AutoPlay: On" : "♾️ AutoPlay";
+        btnAP.className = s.autoplay ? "success" : "";
 
         if (s.presence && !presenceInitialized) {
           presenceInitialized = true;

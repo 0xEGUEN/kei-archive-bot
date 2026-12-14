@@ -3,7 +3,7 @@ use std::{
     env, fs,
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         RwLock,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -53,21 +53,28 @@ pub enum BotCommand {
 #[derive(Clone, Debug)]
 pub struct Track {
     pub title: String,
+    pub author: String,
+    pub thumbnail: Option<String>,
     pub webpage_url: String,
     pub stream_url: String,
     pub lazy_query: Option<String>,
     pub ext: String,
     pub duration_secs: Option<u64>,
     pub requested_by: String,
+    pub requested_by_id: Option<u64>,
     pub user_agent: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub enum MusicCommand {
     Enqueue(Track),
+    Back,
     Skip,
     Stop,
     TogglePause,
+    Shuffle,
+    CycleLoop,
+    ToggleAutoplay,
 }
 
 #[derive(Debug)]
@@ -141,6 +148,7 @@ pub struct AppState {
     pub config: Config,
     pub started_at: Instant,
     pub bot_username: RwLock<String>,
+    pub bot_avatar_url: RwLock<Option<String>>,
     pub bot_id: RwLock<Option<u64>>,
     pub application_id: RwLock<Option<u64>>,
     pub target_guild_id: AtomicU64,
@@ -157,7 +165,12 @@ pub struct AppState {
     pub user_voice_channels: RwLock<HashMap<(u64, u64), u64>>,
     pub now_playing: RwLock<Option<Track>>,
     pub music_queue: RwLock<VecDeque<Track>>,
+    pub music_history: RwLock<VecDeque<Track>>,
     pub music_paused: AtomicBool,
+    pub loop_mode: AtomicU8, // 0 = Off, 1 = Track, 2 = Queue
+    pub autoplay: AtomicBool,
+    pub music_panel_channel_id: AtomicU64,
+    pub music_panel_message_id: AtomicU64,
     pub presence: RwLock<PresenceConfig>,
     pub logs: RwLock<VecDeque<String>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCommand>,
@@ -199,6 +212,7 @@ impl AppState {
             config,
             started_at: Instant::now(),
             bot_username: RwLock::new("Starting...".to_string()),
+            bot_avatar_url: RwLock::new(None),
             bot_id: RwLock::new(None),
             application_id: RwLock::new(None),
             target_guild_id: AtomicU64::new(guild_id),
@@ -215,7 +229,12 @@ impl AppState {
             user_voice_channels: RwLock::new(HashMap::new()),
             now_playing: RwLock::new(None),
             music_queue: RwLock::new(VecDeque::new()),
+            music_history: RwLock::new(VecDeque::new()),
             music_paused: AtomicBool::new(false),
+            loop_mode: AtomicU8::new(0),
+            autoplay: AtomicBool::new(false),
+            music_panel_channel_id: AtomicU64::new(0),
+            music_panel_message_id: AtomicU64::new(0),
             presence: RwLock::new(presence),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             cmd_tx,
@@ -319,6 +338,46 @@ impl AppState {
         self.music_paused.load(Ordering::Relaxed)
     }
 
+    pub fn loop_mode(&self) -> u8 {
+        self.loop_mode.load(Ordering::Relaxed)
+    }
+
+    pub fn loop_mode_label(&self) -> &'static str {
+        match self.loop_mode() {
+            1 => "Track",
+            2 => "Queue",
+            _ => "Off",
+        }
+    }
+
+    pub fn is_autoplay(&self) -> bool {
+        self.autoplay.load(Ordering::Relaxed)
+    }
+
+    pub fn set_music_panel_target(&self, channel_id: u64, message_id: u64) {
+        self.music_panel_channel_id
+            .store(channel_id, Ordering::Relaxed);
+        self.music_panel_message_id
+            .store(message_id, Ordering::Relaxed);
+    }
+
+    pub fn music_panel_target(&self) -> Option<(u64, u64)> {
+        let ch = self.music_panel_channel_id.load(Ordering::Relaxed);
+        let msg = self.music_panel_message_id.load(Ordering::Relaxed);
+        if ch != 0 && msg != 0 {
+            Some((ch, msg))
+        } else {
+            None
+        }
+    }
+
+    pub fn has_history(&self) -> bool {
+        self.music_history
+            .read()
+            .map(|h| !h.is_empty())
+            .unwrap_or(false)
+    }
+
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
@@ -416,15 +475,17 @@ pub fn format_duration(secs: u64) -> String {
 
 pub fn format_track_duration(secs: Option<u64>) -> String {
     match secs {
-        Some(0) | None => "LIVE / ?".to_string(),
+        Some(0) | None => "LIVE".to_string(),
         Some(s) => {
             let h = s / 3600;
             let m = (s % 3600) / 60;
             let r = s % 60;
             if h > 0 {
-                format!("{h}:{m:02}:{r:02}")
+                format!("{h}h {m}m {r}s")
+            } else if m > 0 {
+                format!("{m}m {r}s")
             } else {
-                format!("{m}:{r:02}")
+                format!("{r}s")
             }
         }
     }

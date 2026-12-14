@@ -25,7 +25,10 @@ use tokio::{
     time::timeout,
 };
 
-use crate::state::{AppState, BotCommand, MusicCommand, OpusFrame, Track};
+use crate::{
+    discord_ui,
+    state::{AppState, BotCommand, MusicCommand, OpusFrame, Track},
+};
 
 const YTDLP_LOCAL_PATH: &str = ".bin/yt-dlp";
 const YTDLP_TMP_PATH: &str = ".bin/yt-dlp.tmp";
@@ -346,6 +349,7 @@ async fn resolve_spotify_input(
     state: &AppState,
     raw_url: &str,
     requested_by: String,
+    requested_by_id: Option<u64>,
 ) -> Result<ResolvedInput, String> {
     let mut final_url = raw_url.to_string();
 
@@ -440,12 +444,13 @@ async fn resolve_spotify_input(
             state.log(format!(
                 "[Music] Spotify track detected: '{title}' by '{artists}' -> searching YouTube..."
             ));
-            let mut track = resolve_ytdlp_track(http, state, &search_query, requested_by).await?;
-            track.title = if artists.is_empty() {
-                title
-            } else {
-                format!("{title} — {artists}")
-            };
+            let mut track =
+                resolve_ytdlp_track(http, state, &search_query, requested_by, requested_by_id)
+                    .await?;
+            track.title = title;
+            if !artists.is_empty() {
+                track.author = artists;
+            }
             track.webpage_url = final_url;
             Ok(ResolvedInput::Single(track))
         }
@@ -478,10 +483,10 @@ async fn resolve_spotify_input(
                     .get("duration")
                     .and_then(Value::as_u64)
                     .map(|ms| ms / 1000);
-                let display_title = if artist.is_empty() {
-                    title.clone()
+                let display_author = if artist.is_empty() {
+                    "Spotify".to_string()
                 } else {
-                    format!("{title} — {artist}")
+                    artist.clone()
                 };
                 let search_q = if artist.is_empty() {
                     format!("{title} audio")
@@ -490,13 +495,16 @@ async fn resolve_spotify_input(
                 };
 
                 tracks.push(Track {
-                    title: display_title,
+                    title,
+                    author: display_author,
+                    thumbnail: None,
                     webpage_url: final_url.clone(),
                     stream_url: String::new(),
                     lazy_query: Some(search_q),
                     ext: "webm".to_string(),
                     duration_secs: dur_secs,
                     requested_by: requested_by.clone(),
+                    requested_by_id,
                     user_agent: None,
                 });
             }
@@ -523,6 +531,7 @@ pub async fn resolve_input(
     state: &AppState,
     raw_query: &str,
     requested_by: String,
+    requested_by_id: Option<u64>,
 ) -> Result<ResolvedInput, String> {
     let query = raw_query.trim();
     if query.is_empty() {
@@ -530,11 +539,11 @@ pub async fn resolve_input(
     }
 
     if is_spotify_url(query) {
-        return resolve_spotify_input(http, state, query, requested_by).await;
+        return resolve_spotify_input(http, state, query, requested_by, requested_by_id).await;
     }
 
     let normalized = normalize_youtube_music_url(query);
-    let track = resolve_ytdlp_track(http, state, &normalized, requested_by).await?;
+    let track = resolve_ytdlp_track(http, state, &normalized, requested_by, requested_by_id).await?;
     Ok(ResolvedInput::Single(track))
 }
 
@@ -543,6 +552,7 @@ async fn resolve_ytdlp_track(
     state: &AppState,
     raw_query: &str,
     requested_by: String,
+    requested_by_id: Option<u64>,
 ) -> Result<Track, String> {
     let query = raw_query.trim();
     if query.is_empty() {
@@ -559,12 +569,15 @@ async fn resolve_ytdlp_track(
             .to_string();
         return Ok(Track {
             title,
+            author: "Direct Stream".to_string(),
+            thumbnail: None,
             webpage_url: query.to_string(),
             stream_url: query.to_string(),
             lazy_query: None,
             ext: ext.to_string(),
             duration_secs: None,
             requested_by,
+            requested_by_id,
             user_agent: None,
         });
     }
@@ -641,6 +654,17 @@ async fn resolve_ytdlp_track(
         .and_then(Value::as_str)
         .unwrap_or("Unknown Title")
         .to_string();
+    let author = entry
+        .get("artist")
+        .or_else(|| entry.get("channel"))
+        .or_else(|| entry.get("uploader"))
+        .and_then(Value::as_str)
+        .unwrap_or("YouTube")
+        .to_string();
+    let thumbnail = entry
+        .get("thumbnail")
+        .and_then(Value::as_str)
+        .map(String::from);
     let webpage_url = entry
         .get("webpage_url")
         .or_else(|| entry.get("original_url"))
@@ -662,12 +686,15 @@ async fn resolve_ytdlp_track(
 
     Ok(Track {
         title,
-        webpage_url,
+        author,
+        thumbnail,
+        webpage_url: webpage_url.clone(),
         stream_url,
-        lazy_query: None,
+        lazy_query: Some(webpage_url),
         ext,
         duration_secs,
         requested_by,
+        requested_by_id,
         user_agent,
     })
 }
@@ -850,6 +877,27 @@ async fn stream_track_opus(
     demux_res
 }
 
+fn shuffle_queue(queue: &mut std::collections::VecDeque<Track>) {
+    let len = queue.len();
+    if len <= 1 {
+        return;
+    }
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    if seed == 0 {
+        seed = 0xCAFE_BABE_DEAD_BEEF;
+    }
+    for i in (1..len).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let j = (seed as usize) % (i + 1);
+        queue.swap(i, j);
+    }
+}
+
 pub fn spawn_music_player(
     state: Arc<AppState>,
     http: Client,
@@ -863,14 +911,13 @@ pub fn spawn_music_player(
         }
         let mut active_cancel: Option<Arc<AtomicBool>> = None;
         let mut active_handle: Option<tokio::task::JoinHandle<()>> = None;
-        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Option<Track>>();
 
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
 
-            // If idle and queue has tracks, start the next one!
             if active_handle.is_none() {
                 let next_track = state
                     .music_queue
@@ -898,11 +945,22 @@ pub fn spawn_music_player(
                         if track.stream_url.is_empty() {
                             if let Some(ref lq) = track.lazy_query {
                                 st_c.log(format!("[Music] Resolving stream for: {}", track.title));
-                                match resolve_ytdlp_track(&http_c, &st_c, lq, track.requested_by.clone()).await {
+                                match resolve_ytdlp_track(
+                                    &http_c,
+                                    &st_c,
+                                    lq,
+                                    track.requested_by.clone(),
+                                    track.requested_by_id,
+                                )
+                                .await
+                                {
                                     Ok(resolved) => {
                                         track.stream_url = resolved.stream_url;
                                         track.ext = resolved.ext;
                                         track.user_agent = resolved.user_agent;
+                                        if track.thumbnail.is_none() {
+                                            track.thumbnail = resolved.thumbnail;
+                                        }
                                         if track.duration_secs.is_none() {
                                             track.duration_secs = resolved.duration_secs;
                                         }
@@ -915,7 +973,7 @@ pub fn spawn_music_player(
                                             "[Music] Failed resolving '{}': {err}",
                                             track.title
                                         ));
-                                        let _ = done_tx_c.send(());
+                                        let _ = done_tx_c.send(None);
                                         return;
                                     }
                                 }
@@ -923,15 +981,24 @@ pub fn spawn_music_player(
                         }
 
                         if cancel.load(Ordering::Relaxed) {
-                            let _ = done_tx_c.send(());
+                            let _ = done_tx_c.send(None);
                             return;
                         }
 
                         st_c.log(format!("[Music] Now playing: {}", track.title));
-                        if let Err(err) = stream_track_opus(&http_c, &track, &opus_tx_c, cancel).await {
+                        discord_ui::sync_music_panel(&http_c, &st_c).await;
+
+                        if let Err(err) =
+                            stream_track_opus(&http_c, &track, &opus_tx_c, Arc::clone(&cancel)).await
+                        {
                             st_c.log_err(format!("[Music] Playback error ({}): {err}", track.title));
                         }
-                        let _ = done_tx_c.send(());
+
+                        if cancel.load(Ordering::Relaxed) {
+                            let _ = done_tx_c.send(None);
+                        } else {
+                            let _ = done_tx_c.send(Some(track));
+                        }
                     }));
                 }
             }
@@ -945,11 +1012,77 @@ pub fn spawn_music_player(
                     }
                 }
 
-                Some(()) = done_rx.recv() => {
+                Some(finished_opt) = done_rx.recv() => {
                     active_handle = None;
                     active_cancel = None;
                     if let Ok(mut np) = state.now_playing.write() {
                         *np = None;
+                    }
+
+                    if let Some(mut finished) = finished_opt {
+                        let loop_mode = state.loop_mode();
+                        if loop_mode == 1 {
+                            // Loop single track
+                            finished.stream_url.clear();
+                            if let Ok(mut q) = state.music_queue.write() {
+                                q.push_front(finished);
+                            }
+                        } else {
+                            let for_autoplay = finished.clone();
+                            let mut hist_copy = finished.clone();
+                            hist_copy.stream_url.clear();
+                            if let Ok(mut hist) = state.music_history.write() {
+                                if hist.len() >= 20 {
+                                    hist.pop_front();
+                                }
+                                hist.push_back(hist_copy);
+                            }
+
+                            if loop_mode == 2 {
+                                finished.stream_url.clear();
+                                if let Ok(mut q) = state.music_queue.write() {
+                                    q.push_back(finished);
+                                }
+                            } else {
+                                let queue_empty = state
+                                    .music_queue
+                                    .read()
+                                    .map(|q| q.is_empty())
+                                    .unwrap_or(true);
+                                if queue_empty && state.is_autoplay() {
+                                    let ap_query = format!("{} {} official audio", for_autoplay.author, for_autoplay.title);
+                                    let ap_track = Track {
+                                        title: format!("AutoPlay ({})", for_autoplay.author),
+                                        author: for_autoplay.author.clone(),
+                                        thumbnail: None,
+                                        webpage_url: for_autoplay.webpage_url.clone(),
+                                        stream_url: String::new(),
+                                        lazy_query: Some(format!("ytsearch2:{ap_query}")),
+                                        ext: "webm".to_string(),
+                                        duration_secs: None,
+                                        requested_by: "AutoPlay".to_string(),
+                                        requested_by_id: None,
+                                        user_agent: None,
+                                    };
+                                    // Use a clean search query via resolve_ytdlp_track
+                                    let mut ap_clean = ap_track;
+                                    ap_clean.lazy_query = Some(format!("{} songs mix", for_autoplay.author));
+                                    if let Ok(mut q) = state.music_queue.write() {
+                                        q.push_back(ap_clean);
+                                    }
+                                    state.log(format!("[Music] AutoPlay queued related track for '{}'", for_autoplay.author));
+                                }
+                            }
+                        }
+                    }
+
+                    let still_empty = state
+                        .music_queue
+                        .read()
+                        .map(|q| q.is_empty())
+                        .unwrap_or(true);
+                    if still_empty {
+                        discord_ui::sync_music_panel(&http, &state).await;
                     }
                 }
 
@@ -959,8 +1092,54 @@ pub fn spawn_music_player(
                             if let Ok(mut q) = state.music_queue.write() {
                                 q.push_back(track);
                             }
+                            if state.current_track().is_some() {
+                                discord_ui::sync_music_panel(&http, &state).await;
+                            }
+                        }
+                        MusicCommand::Back => {
+                            let prev = state
+                                .music_history
+                                .write()
+                                .ok()
+                                .and_then(|mut h| h.pop_back());
+                            if let Some(mut prev_track) = prev {
+                                prev_track.stream_url.clear();
+                                if let Some(mut cur) = state.current_track() {
+                                    cur.stream_url.clear();
+                                    if let Ok(mut q) = state.music_queue.write() {
+                                        q.push_front(cur);
+                                    }
+                                }
+                                if let Ok(mut q) = state.music_queue.write() {
+                                    q.push_front(prev_track);
+                                }
+                                state.music_paused.store(false, Ordering::Relaxed);
+                                if let Some(cancel) = active_cancel.take() {
+                                    cancel.store(true, Ordering::Relaxed);
+                                }
+                                if let Some(handle) = active_handle.take() {
+                                    handle.abort();
+                                }
+                                {
+                                    let mut rx = state.opus_rx.lock().await;
+                                    while rx.try_recv().is_ok() {}
+                                }
+                                if let Ok(mut np) = state.now_playing.write() {
+                                    *np = None;
+                                }
+                                state.log("[Music] Going back to previous track.");
+                            }
                         }
                         MusicCommand::Skip => {
+                            if let Some(mut cur) = state.current_track() {
+                                cur.stream_url.clear();
+                                if let Ok(mut hist) = state.music_history.write() {
+                                    if hist.len() >= 20 {
+                                        hist.pop_front();
+                                    }
+                                    hist.push_back(cur);
+                                }
+                            }
                             state.music_paused.store(false, Ordering::Relaxed);
                             if let Some(cancel) = active_cancel.take() {
                                 cancel.store(true, Ordering::Relaxed);
@@ -976,6 +1155,10 @@ pub fn spawn_music_player(
                                 *np = None;
                             }
                             state.log("[Music] Track skipped.");
+                            let queue_empty = state.music_queue.read().map(|q| q.is_empty()).unwrap_or(true);
+                            if queue_empty {
+                                discord_ui::sync_music_panel(&http, &state).await;
+                            }
                         }
                         MusicCommand::Stop => {
                             state.music_paused.store(false, Ordering::Relaxed);
@@ -996,6 +1179,7 @@ pub fn spawn_music_player(
                                 *np = None;
                             }
                             state.log("[Music] Playback stopped and queue cleared.");
+                            discord_ui::sync_music_panel(&http, &state).await;
                         }
                         MusicCommand::TogglePause => {
                             let new_val = !state.is_music_paused();
@@ -1005,6 +1189,26 @@ pub fn spawn_music_player(
                             } else {
                                 "[Music] Playback resumed."
                             });
+                            discord_ui::sync_music_panel(&http, &state).await;
+                        }
+                        MusicCommand::Shuffle => {
+                            if let Ok(mut q) = state.music_queue.write() {
+                                shuffle_queue(&mut q);
+                            }
+                            state.log("[Music] Queue shuffled.");
+                            discord_ui::sync_music_panel(&http, &state).await;
+                        }
+                        MusicCommand::CycleLoop => {
+                            let next = (state.loop_mode() + 1) % 3;
+                            state.loop_mode.store(next, Ordering::Relaxed);
+                            state.log(format!("[Music] Loop mode: {}", state.loop_mode_label()));
+                            discord_ui::sync_music_panel(&http, &state).await;
+                        }
+                        MusicCommand::ToggleAutoplay => {
+                            let next = !state.is_autoplay();
+                            state.autoplay.store(next, Ordering::Relaxed);
+                            state.log(format!("[Music] AutoPlay: {}", if next { "ON" } else { "OFF" }));
+                            discord_ui::sync_music_panel(&http, &state).await;
                         }
                     }
                 }
