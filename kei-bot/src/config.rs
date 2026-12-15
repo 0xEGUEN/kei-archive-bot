@@ -413,7 +413,7 @@ fn load_ai_config() -> Result<AiConfig, String> {
             format!("{b}/chat/completions")
         };
         let (label, fallback_model) = if endpoint.contains("kamihub.my.id") {
-            ("KamiHub", "kamihub/hy4-flash")
+            ("KamiHub", "deepseek-v4.1-flash-uncensored")
         } else if endpoint.contains("generativelanguage.googleapis.com") {
             ("Google Gemini", "gemini-2.5-flash")
         } else if endpoint.contains("groq.com") {
