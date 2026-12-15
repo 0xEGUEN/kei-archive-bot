@@ -1,0 +1,742 @@
+use std::sync::Arc;
+
+use reqwest::Client;
+
+use crate::{
+    admin_tools::format_filter_label,
+    discord::rest::ensure_voice_for_play,
+    music,
+    state::{
+        format_mm_ss, format_track_duration, parse_seek_input, AppState, BotCommand, MusicCommand,
+        SleepTimerAction, VoiceStatus,
+    },
+};
+
+const MAX_ACTIONS_PER_REPLY: usize = 3;
+
+#[derive(Clone, Debug)]
+pub struct AiActionContext {
+    pub guild_id: Option<u64>,
+    pub user_id: Option<u64>,
+    pub username: String,
+    pub can_control_voice: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AiAction {
+    Play(String),
+    Skip,
+    Back,
+    Pause,
+    Resume,
+    TogglePause,
+    Stop,
+    Shuffle,
+    Loop(String),
+    Autoplay(String),
+    Volume(u16),
+    Filter(String),
+    Seek(String),
+    Join(Option<String>),
+    Leave,
+    Mute(String),
+    Deaf(String),
+    TimerSet { minutes: u64, action: SleepTimerAction },
+    TimerCancel,
+    PlaylistLoad(String),
+    PlaylistSave(String),
+    Queue,
+}
+
+pub fn build_actions_prompt_block(state: &AppState, guild_id: Option<u64>) -> String {
+    let mut lines = Vec::new();
+
+    let voice_state = match state.get_status() {
+        VoiceStatus::Connected { .. } => {
+            let ch = state
+                .channel_id()
+                .map(|id| {
+                    let name = state
+                        .guild_id()
+                        .and_then(|g| state.channel_name(g, id))
+                        .unwrap_or_else(|| format!("#{id}"));
+                    format!("{name} (<#{id}>)")
+                })
+                .unwrap_or_else(|| "Connected".to_string());
+            format!("Connected di {ch}")
+        }
+        VoiceStatus::Paused => "Di luar voice (Paused)".to_string(),
+        VoiceStatus::Connecting => "Connecting".to_string(),
+        VoiceStatus::Disconnected { .. } => "Reconnecting".to_string(),
+        VoiceStatus::Idle => "Standby (belum di voice)".to_string(),
+    };
+    lines.push(format!(
+        "Status Voice: {voice_state} | Loop: {} | AutoPlay: {} | Volume: {}% | Filter: {}",
+        state.loop_mode_label(),
+        if state.is_autoplay() { "ON" } else { "OFF" },
+        state.volume_percent(),
+        format_filter_label(&state.audio_filter()),
+    ));
+
+    if let Some(track) = state.current_track() {
+        let q_len = state.queue_snapshot().len();
+        let dur = format_track_duration(track.duration_secs);
+        let paused_txt = if state.is_music_paused() { " [PAUSED]" } else { "" };
+        lines.push(format!(
+            "Sedang diputar{paused_txt}: '{}' oleh {} ({dur}), sisa antrean: {q_len} lagu.",
+            track.title, track.author
+        ));
+    }
+
+    if let Some(gid) = guild_id {
+        let vcs: Vec<String> = state
+            .all_voice_channels()
+            .into_iter()
+            .filter(|(_, vc)| vc.guild_id == gid)
+            .take(12)
+            .map(|(_, vc)| format!("{} ({})", vc.name, vc.id))
+            .collect();
+        if !vcs.is_empty() {
+            lines.push(format!("Voice channel tersedia: {}.", vcs.join(", ")));
+        }
+    }
+
+    let playlists: Vec<String> = state
+        .list_playlists()
+        .into_iter()
+        .take(10)
+        .map(|p| format!("{} ({} lagu)", p.name, p.tracks.len()))
+        .collect();
+    if !playlists.is_empty() {
+        lines.push(format!("Saved playlist: {}.", playlists.join(", ")));
+    }
+
+    lines.push(
+        "Kamu BISA langsung mengontrol musik & voice bot ini dengan menaruh tag aksi di AKHIR jawabanmu (maks 3 aksi per pesan):\n\
+- [[ACTION:play|judul atau link YouTube/Spotify/SoundCloud]]\n\
+- [[ACTION:skip]] | [[ACTION:back]] | [[ACTION:pause]] | [[ACTION:resume]] | [[ACTION:stop]] | [[ACTION:shuffle]] | [[ACTION:queue]]\n\
+- [[ACTION:loop|off]] atau [[ACTION:loop|track]] atau [[ACTION:loop|queue]] atau [[ACTION:loop|toggle]]\n\
+- [[ACTION:autoplay|on]] atau [[ACTION:autoplay|off]] atau [[ACTION:autoplay|toggle]]\n\
+- [[ACTION:volume|10-150]]\n\
+- [[ACTION:filter|off|bassboost|nightcore|slowed|vaporwave|8d|karaoke|tremolo]]\n\
+- [[ACTION:seek|mm:ss atau +15/-15]]\n\
+- [[ACTION:join]] (masuk ke voice channel pengirim) atau [[ACTION:join|nama atau ID voice channel]] | [[ACTION:leave]]\n\
+- [[ACTION:mute|on|off|toggle]] | [[ACTION:deaf|on|off|toggle]]\n\
+- [[ACTION:timer|menit|leave]] atau [[ACTION:timer|menit|stop]] atau [[ACTION:timer|cancel]]\n\
+- [[ACTION:playlist_load|nama]] | [[ACTION:playlist_save|nama]]\n\
+Aturan: HANYA tulis tag [[ACTION:...]] jika user benar-benar meminta bot menjalankan aksi tersebut. Jangan jelaskan atau tampilkan sintaks [[ACTION:...]] ke user. Tetap balas secara natural & singkat."
+            .to_string(),
+    );
+
+    lines.join("\n")
+}
+
+fn parse_single_action(raw: &str) -> Option<AiAction> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('|');
+    let cmd = parts.next()?.trim().to_ascii_lowercase();
+    let arg1 = parts.next().map(|s| s.trim()).unwrap_or("");
+    let arg2 = parts.next().map(|s| s.trim()).unwrap_or("");
+
+    match cmd.as_str() {
+        "play" | "p" | "putar" | "setel" => {
+            if arg1.is_empty() {
+                None
+            } else {
+                // Rejoin in case title/URL had '|'
+                let rest = trimmed
+                    .split_once('|')
+                    .map(|(_, r)| r.trim())
+                    .unwrap_or(arg1);
+                if rest.is_empty() {
+                    None
+                } else {
+                    Some(AiAction::Play(rest.chars().take(250).collect()))
+                }
+            }
+        }
+        "skip" | "next" => Some(AiAction::Skip),
+        "back" | "prev" | "previous" => Some(AiAction::Back),
+        "pause" | "jeda" => Some(AiAction::Pause),
+        "resume" | "unpause" | "lanjut" => Some(AiAction::Resume),
+        "toggle_pause" | "togglepause" => Some(AiAction::TogglePause),
+        "stop" | "berhenti" => Some(AiAction::Stop),
+        "shuffle" | "acak" => Some(AiAction::Shuffle),
+        "loop" | "repeat" => {
+            let mode = if arg1.is_empty() { "toggle" } else { arg1 };
+            Some(AiAction::Loop(mode.to_ascii_lowercase()))
+        }
+        "autoplay" | "auto" => {
+            let mode = if arg1.is_empty() { "toggle" } else { arg1 };
+            Some(AiAction::Autoplay(mode.to_ascii_lowercase()))
+        }
+        "volume" | "vol" => {
+            let digits: String = arg1.chars().filter(|c| c.is_ascii_digit()).collect();
+            let v = digits.parse::<u16>().ok()?;
+            Some(AiAction::Volume(v.clamp(10, 150)))
+        }
+        "filter" | "eq" => {
+            let preset = if arg1.is_empty() { "off" } else { arg1 };
+            Some(AiAction::Filter(preset.to_ascii_lowercase()))
+        }
+        "seek" => {
+            if arg1.is_empty() {
+                None
+            } else {
+                Some(AiAction::Seek(arg1.to_string()))
+            }
+        }
+        "join" | "connect" | "masuk" | "move" => {
+            if arg1.is_empty() {
+                Some(AiAction::Join(None))
+            } else {
+                Some(AiAction::Join(Some(arg1.to_string())))
+            }
+        }
+        "leave" | "dc" | "disconnect" | "keluar" => Some(AiAction::Leave),
+        "mute" => {
+            let mode = if arg1.is_empty() { "toggle" } else { arg1 };
+            Some(AiAction::Mute(mode.to_ascii_lowercase()))
+        }
+        "deaf" | "deafen" => {
+            let mode = if arg1.is_empty() { "toggle" } else { arg1 };
+            Some(AiAction::Deaf(mode.to_ascii_lowercase()))
+        }
+        "timer" | "sleep" => {
+            let a1 = arg1.to_ascii_lowercase();
+            if matches!(a1.as_str(), "cancel" | "off" | "stop" | "0" | "batal") {
+                Some(AiAction::TimerCancel)
+            } else {
+                let digits: String = a1.chars().filter(|c| c.is_ascii_digit()).collect();
+                let mins = digits.parse::<u64>().ok()?.clamp(1, 480);
+                let act = if arg2.eq_ignore_ascii_case("stop") {
+                    SleepTimerAction::StopMusic
+                } else {
+                    SleepTimerAction::LeaveVoice
+                };
+                Some(AiAction::TimerSet {
+                    minutes: mins,
+                    action: act,
+                })
+            }
+        }
+        "playlist_load" | "load_playlist" | "pl_load" => {
+            if arg1.is_empty() {
+                None
+            } else {
+                Some(AiAction::PlaylistLoad(arg1.to_string()))
+            }
+        }
+        "playlist_save" | "save_playlist" | "pl_save" => {
+            if arg1.is_empty() {
+                None
+            } else {
+                Some(AiAction::PlaylistSave(arg1.to_string()))
+            }
+        }
+        "queue" | "antrean" => Some(AiAction::Queue),
+        _ => None,
+    }
+}
+
+pub fn extract_actions(reply: &str) -> (String, Vec<AiAction>) {
+    let mut cleaned = String::with_capacity(reply.len());
+    let mut actions = Vec::new();
+    let mut rest = reply;
+
+    while let Some(open_idx) = rest.find("[[") {
+        cleaned.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 2..];
+        let Some(close_idx) = after_open.find("]]") else {
+            cleaned.push_str(&rest[open_idx..]);
+            rest = "";
+            break;
+        };
+        let inner = after_open[..close_idx].trim();
+        let prefix_len = "action:".len();
+        if inner.len() >= prefix_len && inner[..prefix_len].eq_ignore_ascii_case("action:") {
+            let payload = &inner[prefix_len..];
+            if actions.len() < MAX_ACTIONS_PER_REPLY {
+                if let Some(act) = parse_single_action(payload) {
+                    actions.push(act);
+                }
+            }
+        } else {
+            // Preserve non-action double-bracket text untouched
+            cleaned.push_str(&rest[open_idx..open_idx + 2 + close_idx + 2]);
+        }
+        rest = &after_open[close_idx + 2..];
+    }
+    cleaned.push_str(rest);
+
+    let trimmed = cleaned.trim().to_string();
+    (trimmed, actions)
+}
+
+fn resolve_voice_channel_target(
+    state: &AppState,
+    guild_id: Option<u64>,
+    user_id: Option<u64>,
+    target: Option<&str>,
+) -> Option<(u64, u64)> {
+    if let Some(raw) = target {
+        let stripped = raw
+            .trim()
+            .trim_start_matches("<#")
+            .trim_end_matches('>')
+            .trim_start_matches('#')
+            .trim();
+        if let Ok(cid) = stripped.parse::<u64>() {
+            let gid = state.find_voice_channel_guild(cid).or(guild_id)?;
+            return Some((gid, cid));
+        }
+        let needle = stripped.to_ascii_lowercase();
+        let all = state.all_voice_channels();
+        // Exact match in current guild first
+        if let Some(gid) = guild_id {
+            if let Some((_, vc)) = all
+                .iter()
+                .find(|(_, vc)| vc.guild_id == gid && vc.name.eq_ignore_ascii_case(stripped))
+            {
+                return Some((vc.guild_id, vc.id));
+            }
+            if let Some((_, vc)) = all.iter().find(|(_, vc)| {
+                vc.guild_id == gid && vc.name.to_ascii_lowercase().contains(&needle)
+            }) {
+                return Some((vc.guild_id, vc.id));
+            }
+        }
+        // Fallback across cached guilds
+        if let Some((_, vc)) = all
+            .iter()
+            .find(|(_, vc)| vc.name.to_ascii_lowercase().contains(&needle))
+        {
+            return Some((vc.guild_id, vc.id));
+        }
+        return None;
+    }
+
+    if let (Some(gid), Some(uid)) = (guild_id, user_id) {
+        if let Some(ch) = state.user_voice_channel(gid, uid) {
+            return Some((gid, ch));
+        }
+    }
+    None
+}
+
+pub async fn execute_actions(
+    http: &Client,
+    state: &Arc<AppState>,
+    ctx: &AiActionContext,
+    actions: Vec<AiAction>,
+) -> Vec<String> {
+    let mut results = Vec::new();
+
+    for action in actions {
+        match action {
+            AiAction::Play(query) => {
+                if !ensure_voice_for_play(state, ctx.guild_id, ctx.user_id) {
+                    results.push(
+                        "⚠️ Masuk voice channel dulu (atau sebut nama voice channelnya) biar aku bisa putar lagunya."
+                            .to_string(),
+                    );
+                    continue;
+                }
+                match music::resolve_input(
+                    http,
+                    state,
+                    &query,
+                    ctx.username.clone(),
+                    ctx.user_id,
+                )
+                .await
+                {
+                    Ok(music::ResolvedInput::Single(track)) => {
+                        let title = track.title.clone();
+                        let dur = format_track_duration(track.duration_secs);
+                        let was_playing = state.current_track().is_some();
+                        let pos = state.queue_snapshot().len() + 1;
+                        state.send_music(MusicCommand::Enqueue(track));
+                        state.log(format!("[AI Action] Play '{title}' by {}", ctx.username));
+                        if was_playing {
+                            results.push(format!(
+                                "➕ Antrean **#{pos}**: **{title}** `({dur})`"
+                            ));
+                        } else {
+                            results.push(format!("🎵 Memutar: **{title}** `({dur})`"));
+                        }
+                    }
+                    Ok(music::ResolvedInput::Playlist { name, tracks }) => {
+                        let count = tracks.len();
+                        for track in tracks {
+                            state.send_music(MusicCommand::Enqueue(track));
+                        }
+                        state.log(format!(
+                            "[AI Action] Enqueued playlist '{name}' ({count} tracks) by {}",
+                            ctx.username
+                        ));
+                        results.push(format!(
+                            "📀 Memasukkan playlist **{name}** (**{count} lagu**) ke antrean."
+                        ));
+                    }
+                    Err(err) => {
+                        results.push(format!("❌ Gagal memutar `{query}`: {err}"));
+                    }
+                }
+            }
+            AiAction::Skip => {
+                if state.current_track().is_some() {
+                    state.send_music(MusicCommand::Skip);
+                    state.log(format!("[AI Action] Skip by {}", ctx.username));
+                    results.push("⏭️ Lagu dilewati.".to_string());
+                } else {
+                    results.push("⚪ Tidak ada lagu yang sedang diputar.".to_string());
+                }
+            }
+            AiAction::Back => {
+                if state.has_history() {
+                    state.send_music(MusicCommand::Back);
+                    state.log(format!("[AI Action] Back by {}", ctx.username));
+                    results.push("⏮️ Memutar lagu sebelumnya.".to_string());
+                } else {
+                    results.push("⚪ Belum ada riwayat lagu sebelumnya.".to_string());
+                }
+            }
+            AiAction::Pause => {
+                if state.current_track().is_none() {
+                    results.push("⚪ Tidak ada lagu yang sedang diputar.".to_string());
+                } else if !state.is_music_paused() {
+                    state.send_music(MusicCommand::TogglePause);
+                    state.log(format!("[AI Action] Pause by {}", ctx.username));
+                    results.push("⏸️ Musik dijeda.".to_string());
+                } else {
+                    results.push("⏸️ Musik memang sudah dalam keadaan jeda.".to_string());
+                }
+            }
+            AiAction::Resume => {
+                if state.current_track().is_none() {
+                    results.push("⚪ Tidak ada lagu yang sedang dijeda.".to_string());
+                } else if state.is_music_paused() {
+                    state.send_music(MusicCommand::TogglePause);
+                    state.log(format!("[AI Action] Resume by {}", ctx.username));
+                    results.push("▶️ Musik dilanjutkan.".to_string());
+                } else {
+                    results.push("▶️ Musik sudah sedang diputar.".to_string());
+                }
+            }
+            AiAction::TogglePause => {
+                if state.current_track().is_some() {
+                    let will_pause = !state.is_music_paused();
+                    state.send_music(MusicCommand::TogglePause);
+                    results.push(if will_pause {
+                        "⏸️ Musik dijeda.".to_string()
+                    } else {
+                        "▶️ Musik dilanjutkan.".to_string()
+                    });
+                } else {
+                    results.push("⚪ Tidak ada lagu yang sedang diputar.".to_string());
+                }
+            }
+            AiAction::Stop => {
+                state.send_music(MusicCommand::Stop);
+                state.log(format!("[AI Action] Stop by {}", ctx.username));
+                results.push("⏹️ Musik dihentikan & antrean dikosongkan.".to_string());
+            }
+            AiAction::Shuffle => {
+                let q_len = state.queue_snapshot().len();
+                if q_len < 2 {
+                    results.push("⚪ Antrean kurang dari 2 lagu untuk diacak.".to_string());
+                } else {
+                    state.send_music(MusicCommand::Shuffle);
+                    state.log(format!("[AI Action] Shuffle by {}", ctx.username));
+                    results.push(format!("🔀 Antrean diacak (**{q_len} lagu**)."));
+                }
+            }
+            AiAction::Loop(mode) => {
+                let target = match mode.as_str() {
+                    "off" | "mati" | "none" | "0" => Some(0u8),
+                    "track" | "song" | "single" | "1" | "lagu" | "on" => Some(1u8),
+                    "queue" | "all" | "playlist" | "2" | "antrean" => Some(2u8),
+                    _ => None,
+                };
+                match target {
+                    Some(m) => {
+                        state.set_loop_mode(m);
+                    }
+                    None => {
+                        state.cycle_loop_mode();
+                    }
+                }
+                let label = state.loop_mode_label();
+                state.log(format!("[AI Action] Loop -> {label} by {}", ctx.username));
+                results.push(format!("🔁 Loop mode: **{label}**."));
+            }
+            AiAction::Autoplay(mode) => {
+                let on = match mode.as_str() {
+                    "on" | "true" | "1" | "aktif" => state.set_autoplay(true),
+                    "off" | "false" | "0" | "mati" => state.set_autoplay(false),
+                    _ => state.toggle_autoplay(),
+                };
+                state.log(format!(
+                    "[AI Action] AutoPlay -> {} by {}",
+                    if on { "ON" } else { "OFF" },
+                    ctx.username
+                ));
+                results.push(format!(
+                    "✨ AutoPlay: **{}**.",
+                    if on { "ON" } else { "OFF" }
+                ));
+            }
+            AiAction::Volume(vol) => {
+                let clamped = vol.clamp(10, 150);
+                state.send_music(MusicCommand::SetVolume(clamped));
+                state.log(format!("[AI Action] Volume -> {clamped}% by {}", ctx.username));
+                results.push(format!("🔊 Volume diatur ke **{clamped}%**."));
+            }
+            AiAction::Filter(preset) => {
+                let norm = state.set_audio_filter(&preset);
+                state.send_music(MusicCommand::SetFilter(norm.clone()));
+                let label = format_filter_label(&norm);
+                state.log(format!("[AI Action] Filter -> {norm} by {}", ctx.username));
+                results.push(format!("🎛️ Filter audio: **{label}**."));
+            }
+            AiAction::Seek(raw) => {
+                if state.current_track().is_none() {
+                    results.push("⚪ Tidak ada lagu yang sedang diputar untuk di-seek.".to_string());
+                    continue;
+                }
+                match parse_seek_input(&raw) {
+                    Ok((true, delta_secs)) => {
+                        state.send_music(MusicCommand::SeekRelative(delta_secs.saturating_mul(1000)));
+                        let sign = if delta_secs >= 0 { "+" } else { "" };
+                        results.push(format!("⏩ Seek `{sign}{delta_secs} detik`."));
+                    }
+                    Ok((false, abs_secs)) => {
+                        let secs = abs_secs.max(0) as u64;
+                        state.send_music(MusicCommand::Seek(secs.saturating_mul(1000)));
+                        results.push(format!("⏩ Loncat ke posisi `{}`.", format_mm_ss(secs)));
+                    }
+                    Err(err) => {
+                        results.push(format!("❌ Format seek tidak valid: {err}"));
+                    }
+                }
+            }
+            AiAction::Join(target) => {
+                if !ctx.can_control_voice {
+                    results.push(
+                        "🔒 Kamu butuh izin **Manage Channels / Move Members / Admin** (atau aktifkan `PUBLIC_CONTROLS`) untuk memindahkan bot voice."
+                            .to_string(),
+                    );
+                    continue;
+                }
+                match resolve_voice_channel_target(
+                    state,
+                    ctx.guild_id,
+                    ctx.user_id,
+                    target.as_deref(),
+                ) {
+                    Some((gid, ch)) => {
+                        state.send_cmd(BotCommand::SetTarget {
+                            guild_id: gid,
+                            channel_id: ch,
+                        });
+                        state.log(format!(
+                            "[AI Action] Join voice ch={ch} by {}",
+                            ctx.username
+                        ));
+                        results.push(format!("🎧 Masuk ke voice channel <#{ch}>."));
+                    }
+                    None => {
+                        results.push(
+                            "⚠️ Tidak menemukan voice channelnya — masuk voice channel dulu atau sebut nama/#channel voice yang jelas."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            AiAction::Leave => {
+                if !ctx.can_control_voice {
+                    results.push(
+                        "🔒 Kamu butuh izin **Manage Channels / Move Members / Admin** (atau Owner) untuk mengeluarkan bot dari voice."
+                            .to_string(),
+                    );
+                    continue;
+                }
+                state.send_cmd(BotCommand::Leave(ctx.guild_id));
+                state.log(format!("[AI Action] Leave voice by {}", ctx.username));
+                results.push("👋 Keluar dari voice channel.".to_string());
+            }
+            AiAction::Mute(mode) => {
+                if !ctx.can_control_voice {
+                    results.push("🔒 Kamu tidak punya izin kontrol voice untuk mute/unmute bot.".to_string());
+                    continue;
+                }
+                let next = match mode.as_str() {
+                    "on" | "true" | "1" => {
+                        state.send_cmd(BotCommand::SetMute(true));
+                        true
+                    }
+                    "off" | "false" | "0" => {
+                        state.send_cmd(BotCommand::SetMute(false));
+                        false
+                    }
+                    _ => {
+                        let will = !state.is_muted();
+                        state.send_cmd(BotCommand::ToggleMute);
+                        will
+                    }
+                };
+                results.push(format!(
+                    "🎙️ Self-mute bot: **{}**.",
+                    if next { "ON" } else { "OFF" }
+                ));
+            }
+            AiAction::Deaf(mode) => {
+                if !ctx.can_control_voice {
+                    results.push("🔒 Kamu tidak punya izin kontrol voice untuk deafen/undeafen bot.".to_string());
+                    continue;
+                }
+                let currently = state.is_deafened();
+                let should_toggle = match mode.as_str() {
+                    "on" | "true" | "1" => !currently,
+                    "off" | "false" | "0" => currently,
+                    _ => true,
+                };
+                let next = if should_toggle {
+                    state.send_cmd(BotCommand::ToggleDeaf);
+                    !currently
+                } else {
+                    currently
+                };
+                results.push(format!(
+                    "🔇 Self-deafen bot: **{}**.",
+                    if next { "ON" } else { "OFF" }
+                ));
+            }
+            AiAction::TimerSet { minutes, action } => {
+                state.set_sleep_timer(minutes, action, ctx.username.clone());
+                let act_label = match action {
+                    SleepTimerAction::LeaveVoice => "keluar voice",
+                    SleepTimerAction::StopMusic => "stop musik",
+                };
+                state.log(format!(
+                    "[AI Action] Sleep timer {minutes}m ({act_label}) by {}",
+                    ctx.username
+                ));
+                results.push(format!(
+                    "⏱️ Sleep timer dipasang: **{minutes} menit** ({act_label})."
+                ));
+            }
+            AiAction::TimerCancel => {
+                if state.clear_sleep_timer() {
+                    results.push("⏱️ Sleep timer dibatalkan.".to_string());
+                } else {
+                    results.push("⚪ Tidak ada sleep timer yang aktif.".to_string());
+                }
+            }
+            AiAction::PlaylistLoad(name) => {
+                let Some(pl) = state.get_playlist_by_name(&name) else {
+                    results.push(format!("❌ Playlist `{name}` tidak ditemukan."));
+                    continue;
+                };
+                if !ensure_voice_for_play(state, ctx.guild_id, ctx.user_id) {
+                    results.push(
+                        "⚠️ Masuk voice channel dulu sebelum memuat playlist.".to_string(),
+                    );
+                    continue;
+                }
+                let count = pl.tracks.len();
+                for t in pl.tracks {
+                    let rt = t.to_runtime_track(ctx.username.clone(), ctx.user_id);
+                    state.send_music(MusicCommand::Enqueue(rt));
+                }
+                results.push(format!(
+                    "💾 Playlist **{}** (**{count} lagu**) dimuat ke antrean.",
+                    pl.name
+                ));
+            }
+            AiAction::PlaylistSave(name) => {
+                match state.save_current_playlist(&name, ctx.username.clone()) {
+                    Ok((saved, count)) => {
+                        results.push(format!(
+                            "💾 Playlist **{saved}** (**{count} lagu**) berhasil disimpan!"
+                        ));
+                    }
+                    Err(err) => {
+                        results.push(format!("❌ Gagal simpan playlist: {err}"));
+                    }
+                }
+            }
+            AiAction::Queue => {
+                let cur = state.current_track();
+                let q = state.queue_snapshot();
+                if cur.is_none() && q.is_empty() {
+                    results.push("📜 Antrean musik sedang kosong.".to_string());
+                } else {
+                    let mut parts = Vec::new();
+                    if let Some(t) = cur {
+                        parts.push(format!("▶️ **{}**", t.title));
+                    }
+                    if !q.is_empty() {
+                        let preview: Vec<String> = q
+                            .iter()
+                            .take(5)
+                            .enumerate()
+                            .map(|(i, t)| format!("{}. {}", i + 1, t.title))
+                            .collect();
+                        let extra = if q.len() > 5 {
+                            format!(" *(+{} lainnya)*", q.len() - 5)
+                        } else {
+                            String::new()
+                        };
+                        parts.push(format!("Antrean: {}{extra}", preview.join(" • ")));
+                    }
+                    results.push(format!("📜 {}", parts.join("\n")));
+                }
+            }
+        }
+    }
+
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_actions, AiAction};
+    use crate::state::SleepTimerAction;
+
+    #[test]
+    fn extracts_and_strips_multiple_actions_safely() {
+        let raw = "Siap, aku puterin lagunya sekalian nyalain loop ya!\n[[ACTION:play|Yorushika - Say It]]\n[[action:loop|track]]\n[[ACTION:volume|85]]\n[[ACTION:skip]]";
+        let (clean, actions) = extract_actions(raw);
+        assert_eq!(clean, "Siap, aku puterin lagunya sekalian nyalain loop ya!");
+        assert_eq!(
+            actions,
+            vec![
+                AiAction::Play("Yorushika - Say It".to_string()),
+                AiAction::Loop("track".to_string()),
+                AiAction::Volume(85),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_timer_join_and_preserves_normal_brackets() {
+        let raw = "Oke [info] [[bukan aksi]] masuk voice dulu [[ACTION:join|Tongkrongan]] [[ACTION:timer|30|leave]]";
+        let (clean, actions) = extract_actions(raw);
+        assert_eq!(clean, "Oke [info] [[bukan aksi]] masuk voice dulu");
+        assert_eq!(
+            actions,
+            vec![
+                AiAction::Join(Some("Tongkrongan".to_string())),
+                AiAction::TimerSet {
+                    minutes: 30,
+                    action: SleepTimerAction::LeaveVoice
+                }
+            ]
+        );
+    }
+}

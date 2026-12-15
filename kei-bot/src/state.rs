@@ -891,10 +891,21 @@ impl AppState {
         next
     }
 
+    pub fn set_loop_mode(&self, mode: u8) -> u8 {
+        let clamped = mode.min(2);
+        self.loop_mode.store(clamped, Ordering::Relaxed);
+        clamped
+    }
+
     pub fn toggle_autoplay(&self) -> bool {
         let next = !self.autoplay.load(Ordering::Relaxed);
         self.autoplay.store(next, Ordering::Relaxed);
         next
+    }
+
+    pub fn set_autoplay(&self, enabled: bool) -> bool {
+        self.autoplay.store(enabled, Ordering::Relaxed);
+        enabled
     }
 
     pub fn is_public_controls(&self) -> bool {

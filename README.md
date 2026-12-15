@@ -73,6 +73,7 @@ kei-archive-bot/
 │   └── src/
 │       ├── main.rs                # Entrypoint bot (gateway, Lavalink, player, timers, dashboard)
 │       ├── ai.rs                  # AI Chat OpenAI-compatible (vision, mention, token usage, kuota, memori)
+│       ├── ai_actions.rs          # Eksekutor aksi musik & voice langsung dari obrolan AI (play/loop/join/dll.)
 │       ├── ai_media.rs            # Ekstraktor gambar, stiker Discord, & reply media ke base64 multimodal
 │       ├── admin_tools.rs         # Logika inti admin (snapshot cache, clear cache/history, reset filter & volume)
 │       ├── config.rs              # Konfigurasi .env, PresenceConfig, simpan .bin/state.json

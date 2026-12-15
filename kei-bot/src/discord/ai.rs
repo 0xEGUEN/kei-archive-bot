@@ -5,10 +5,11 @@ use serde_json::{json, Value};
 
 use crate::{
     ai::{self, AiReadyState},
+    ai_actions::AiActionContext,
     ai_media::{self, AiMediaPayload},
     discord::rest::{
         edit_original_interaction, send_channel_reply, send_interaction_callback,
-        user_is_owner_or_admin,
+        user_can_control_interaction, user_can_control_message, user_is_owner_or_admin,
     },
     state::AppState,
 };
@@ -382,7 +383,18 @@ async fn run_deferred_ai_reply(
     }
 
     let media = ai_media::extract_from_interaction(http, interaction).await;
-    match ai::chat(http, state, ch_u64, user_id, display_name, prompt, &media).await {
+    let guild_id = interaction
+        .get("guild_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| state.guild_id());
+    let action_ctx = AiActionContext {
+        guild_id,
+        user_id,
+        username: display_name.to_string(),
+        can_control_voice: user_can_control_interaction(state, interaction),
+    };
+    match ai::chat(http, state, ch_u64, &action_ctx, prompt, &media).await {
         Ok(reply) => {
             let chunks = ai::split_discord_chunks(&reply, 1950);
             if let Some(first) = chunks.first() {
@@ -697,6 +709,7 @@ pub async fn handle_ai_modal(
 async fn send_ai_channel_chat(
     http: &Client,
     state: &Arc<AppState>,
+    msg: &Value,
     channel_id: &str,
     channel_id_u64: u64,
     message_id: Option<&str>,
@@ -708,17 +721,21 @@ async fn send_ai_channel_chat(
     if ai::is_ready(state) {
         ai::send_typing(http, state, channel_id).await;
     }
-    match ai::chat(
-        http,
-        state,
-        channel_id_u64,
-        author_id,
-        author_name,
-        prompt,
-        media,
-    )
-    .await
-    {
+    let guild_id = msg
+        .get("guild_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| state.guild_id());
+    let can_control_voice = guild_id
+        .map(|g| user_can_control_message(state, g, msg))
+        .unwrap_or(false);
+    let action_ctx = AiActionContext {
+        guild_id,
+        user_id: author_id,
+        username: author_name.to_string(),
+        can_control_voice,
+    };
+    match ai::chat(http, state, channel_id_u64, &action_ctx, prompt, media).await {
         Ok(reply) => {
             let chunks = ai::split_discord_chunks(&reply, 1950);
             for (idx, chunk) in chunks.iter().enumerate() {
@@ -789,6 +806,7 @@ pub async fn handle_ai_non_mention(
     send_ai_channel_chat(
         http,
         state,
+        msg,
         channel_id,
         channel_id_u64,
         message_id,
@@ -873,6 +891,7 @@ pub async fn handle_ai_mention(
         send_ai_channel_chat(
             http,
             state,
+            msg,
             channel_id,
             channel_id_u64,
             message_id,
@@ -910,6 +929,7 @@ pub async fn handle_ai_freeform_mention(
             send_ai_channel_chat(
                 http,
                 state,
+                msg,
                 channel_id,
                 channel_id_u64,
                 message_id,

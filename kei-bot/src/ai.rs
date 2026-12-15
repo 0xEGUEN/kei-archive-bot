@@ -5,9 +5,10 @@ use serde_json::{json, Value};
 use tokio::time::timeout;
 
 use crate::{
+    ai_actions::{self, AiActionContext},
     ai_media::AiMediaPayload,
     discord::rest::DISCORD_API,
-    state::{format_track_duration, AiMessage, AppState},
+    state::{AiMessage, AppState},
 };
 
 pub const AI_DEV_NOTICE: &str = "🚧 **Fitur AI Chat masih dalam tahap pengembangan / belum diaktifkan.**\nAdmin belum mengisi `AI_API_KEY` di `.env` *(mendukung Google Gemini, Groq, OpenRouter, & OpenAI-compatible)*.";
@@ -472,27 +473,23 @@ pub fn resolve_and_sanitize_mentions(reply: &str, known_users: &[(u64, String)])
     out
 }
 
-fn build_system_prompt(
-    state: &AppState,
-    channel_id: u64,
-    user_id: Option<u64>,
-    username: &str,
-) -> String {
+fn build_system_prompt(state: &AppState, channel_id: u64, ctx: &AiActionContext) -> String {
     let mut prompt = state.ai_system_prompt();
     let mut extras = Vec::new();
-    if let Some(uid) = user_id {
+    if let Some(uid) = ctx.user_id {
         extras.push(format!(
-            "Pengirim pesan saat ini: {username} (tag Discord: <@{uid}>)."
+            "Pengirim pesan saat ini: {} (tag Discord: <@{uid}>).",
+            ctx.username
         ));
     } else {
-        extras.push(format!("Pengirim pesan saat ini: {username}."));
+        extras.push(format!("Pengirim pesan saat ini: {}.", ctx.username));
     }
 
     let known = state.known_ai_users(channel_id);
     let mut seen_ids = Vec::new();
     let mut user_tags = Vec::new();
     for (uid, name) in known.iter().rev() {
-        if user_id == Some(*uid) || seen_ids.contains(uid) {
+        if ctx.user_id == Some(*uid) || seen_ids.contains(uid) {
             continue;
         }
         seen_ids.push(*uid);
@@ -515,18 +512,8 @@ fn build_system_prompt(
         "Kamu juga terhubung langsung ke Discord dan BISA melihat gambar, lampiran foto, dan stiker Discord yang dikirim user (atau dari pesan yang di-reply user). Jika ada gambar atau stiker terlampir, langsung baca dan komentari isinya secara natural—jangan bilang kamu tidak punya akses ke Discord."
             .to_string(),
     );
+    extras.push(ai_actions::build_actions_prompt_block(state, ctx.guild_id));
 
-    if let Some(track) = state.current_track() {
-        let q_len = state.queue_snapshot().len();
-        let dur = format_track_duration(track.duration_secs);
-        extras.push(format!(
-            "Sedang memutar di voice: '{}' oleh {} ({dur}), antrean: {q_len} lagu, volume: {}%, filter: {}.",
-            track.title,
-            track.author,
-            state.volume_percent(),
-            state.audio_filter()
-        ));
-    }
     if !extras.is_empty() {
         prompt.push_str("\n\n[Konteks Live Bot & Discord]\n");
         prompt.push_str(&extras.join("\n"));
@@ -562,8 +549,7 @@ pub async fn chat(
     http: &Client,
     state: &Arc<AppState>,
     channel_id: u64,
-    user_id: Option<u64>,
-    username: &str,
+    ctx: &AiActionContext,
     user_prompt: &str,
     media: &AiMediaPayload,
 ) -> Result<String, String> {
@@ -578,7 +564,7 @@ pub async fn chat(
             .ok_or_else(|| AI_DEV_NOTICE.to_string())?,
     };
 
-    if let Err(wait_secs) = check_cooldown(state, user_id) {
+    if let Err(wait_secs) = check_cooldown(state, ctx.user_id) {
         return Err(format!(
             "⏳ Tunggu **{wait_secs} detik** lagi sebelum kirim pesan AI berikutnya."
         ));
@@ -601,12 +587,12 @@ pub async fn chat(
         format!("{bounded_prompt}\n{media_tag}")
     };
 
-    if let Some(uid) = user_id {
-        state.remember_ai_user(channel_id, uid, username);
+    if let Some(uid) = ctx.user_id {
+        state.remember_ai_user(channel_id, uid, &ctx.username);
     }
-    let formatted_user_msg = match user_id {
-        Some(uid) => format!("{username} (<@{uid}>): {text_with_media}"),
-        None => format!("{username}: {text_with_media}"),
+    let formatted_user_msg = match ctx.user_id {
+        Some(uid) => format!("{} (<@{uid}>): {text_with_media}", ctx.username),
+        None => format!("{}: {text_with_media}", ctx.username),
     };
 
     // Read channel memory snapshot (prune expired)
@@ -626,7 +612,7 @@ pub async fn chat(
     let mut base_messages = Vec::with_capacity(history_snapshot.len() + 2);
     base_messages.push(json!({
         "role": "system",
-        "content": build_system_prompt(state, channel_id, user_id, username)
+        "content": build_system_prompt(state, channel_id, ctx)
     }));
     for m in &history_snapshot {
         base_messages.push(json!({
@@ -764,7 +750,19 @@ pub async fn chat(
         .ok_or_else(|| "❌ AI tidak mengembalikan jawaban teks.".to_string())?;
 
     let known_users = state.known_ai_users(channel_id);
-    let reply = resolve_and_sanitize_mentions(&raw_reply, &known_users);
+    let (clean_text, parsed_actions) = ai_actions::extract_actions(&raw_reply);
+    let sanitized_text = resolve_and_sanitize_mentions(&clean_text, &known_users);
+    let action_lines = if parsed_actions.is_empty() {
+        Vec::new()
+    } else {
+        ai_actions::execute_actions(http, state, ctx, parsed_actions).await
+    };
+    let reply = match (sanitized_text.is_empty(), action_lines.is_empty()) {
+        (false, true) => sanitized_text,
+        (true, false) => action_lines.join("\n"),
+        (false, false) => format!("{sanitized_text}\n\n{}", action_lines.join("\n")),
+        (true, true) => "*(Selesai.)*".to_string(),
+    };
 
     // Extract exact token usage from API response (fallback to ~chars/4 estimate if omitted)
     let raw_prompt_tok = val
@@ -833,7 +831,8 @@ pub async fn chat(
 
     let est_tag = if estimated { " ~est" } else { "" };
     state.log(format!(
-        "[AI] Replied to {username} in ch={channel_id} ({} chars, model={model}, tokens={total_tok}{est_tag} [in:{prompt_tok}/out:{comp_tok}]).",
+        "[AI] Replied to {} in ch={channel_id} ({} chars, model={model}, tokens={total_tok}{est_tag} [in:{prompt_tok}/out:{comp_tok}]).",
+        ctx.username,
         reply.chars().count()
     ));
 
