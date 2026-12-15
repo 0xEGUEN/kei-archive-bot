@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use crate::{
     ai::{self, AiReadyState},
+    ai_media::{self, AiMediaPayload},
     discord::rest::{
         edit_original_interaction, send_channel_reply, send_interaction_callback,
         user_is_owner_or_admin,
@@ -380,7 +381,8 @@ async fn run_deferred_ai_reply(
         state.remember_ai_user(ch_u64, uid, display_name);
     }
 
-    match ai::chat(http, state, ch_u64, user_id, display_name, prompt).await {
+    let media = ai_media::extract_from_interaction(http, interaction).await;
+    match ai::chat(http, state, ch_u64, user_id, display_name, prompt, &media).await {
         Ok(reply) => {
             let chunks = ai::split_discord_chunks(&reply, 1950);
             if let Some(first) = chunks.first() {
@@ -454,8 +456,13 @@ pub async fn handle_ai_ask_slash(
     username: &str,
 ) {
     let prompt = interaction
-        .pointer("/data/options/0/value")
-        .and_then(Value::as_str)
+        .pointer("/data/options")
+        .and_then(Value::as_array)
+        .and_then(|opts| {
+            opts.iter()
+                .find(|o| o.get("name").and_then(Value::as_str) == Some("prompt"))
+                .and_then(|o| o.get("value").and_then(Value::as_str))
+        })
         .unwrap_or("")
         .trim()
         .to_string();
@@ -686,6 +693,7 @@ pub async fn handle_ai_modal(
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_ai_channel_chat(
     http: &Client,
     state: &Arc<AppState>,
@@ -695,11 +703,22 @@ async fn send_ai_channel_chat(
     author_id: Option<u64>,
     author_name: &str,
     prompt: &str,
+    media: &AiMediaPayload,
 ) {
     if ai::is_ready(state) {
         ai::send_typing(http, state, channel_id).await;
     }
-    match ai::chat(http, state, channel_id_u64, author_id, author_name, prompt).await {
+    match ai::chat(
+        http,
+        state,
+        channel_id_u64,
+        author_id,
+        author_name,
+        prompt,
+        media,
+    )
+    .await
+    {
         Ok(reply) => {
             let chunks = ai::split_discord_chunks(&reply, 1950);
             for (idx, chunk) in chunks.iter().enumerate() {
@@ -751,7 +770,8 @@ pub async fn handle_ai_non_mention(
     }
 
     let trimmed = content.trim();
-    if trimmed.is_empty() || trimmed.starts_with("//") {
+    let has_media = ai_media::has_discord_media(msg);
+    if trimmed.starts_with("//") || (trimmed.is_empty() && !has_media) {
         return;
     }
     let message_id = msg.get("id").and_then(Value::as_str);
@@ -760,6 +780,11 @@ pub async fn handle_ai_non_mention(
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok());
     let author_name = display_name_from_msg(msg);
+    let media = if has_media {
+        ai_media::extract_from_message(http, msg).await
+    } else {
+        AiMediaPayload::default()
+    };
 
     send_ai_channel_chat(
         http,
@@ -770,6 +795,7 @@ pub async fn handle_ai_non_mention(
         author_id,
         &author_name,
         trimmed,
+        &media,
     )
     .await;
 }
@@ -778,6 +804,7 @@ pub async fn handle_ai_non_mention(
 pub async fn handle_ai_mention(
     http: &Client,
     state: &Arc<AppState>,
+    msg: &Value,
     channel_id: &str,
     channel_id_u64: u64,
     message_id: Option<&str>,
@@ -838,6 +865,11 @@ pub async fn handle_ai_mention(
         .or_else(|| cleaned.strip_prefix("AI "))
     {
         let prompt = rest.trim();
+        let media = if ai_media::has_discord_media(msg) {
+            ai_media::extract_from_message(http, msg).await
+        } else {
+            AiMediaPayload::default()
+        };
         send_ai_channel_chat(
             http,
             state,
@@ -847,6 +879,7 @@ pub async fn handle_ai_mention(
             author_id,
             author_name,
             prompt,
+            &media,
         )
         .await;
         return true;
@@ -859,6 +892,7 @@ pub async fn handle_ai_mention(
 pub async fn handle_ai_freeform_mention(
     http: &Client,
     state: &Arc<AppState>,
+    msg: &Value,
     channel_id: &str,
     channel_id_u64: u64,
     message_id: Option<&str>,
@@ -868,6 +902,11 @@ pub async fn handle_ai_freeform_mention(
 ) {
     match ai::ready_state(state) {
         AiReadyState::Ready => {
+            let media = if ai_media::has_discord_media(msg) {
+                ai_media::extract_from_message(http, msg).await
+            } else {
+                AiMediaPayload::default()
+            };
             send_ai_channel_chat(
                 http,
                 state,
@@ -877,6 +916,7 @@ pub async fn handle_ai_freeform_mention(
                 author_id,
                 author_name,
                 cleaned,
+                &media,
             )
             .await;
         }

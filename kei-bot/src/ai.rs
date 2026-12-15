@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use tokio::time::timeout;
 
 use crate::{
+    ai_media::AiMediaPayload,
     discord::rest::DISCORD_API,
     state::{format_track_duration, AiMessage, AppState},
 };
@@ -510,6 +511,10 @@ fn build_system_prompt(
         "Kamu berjalan di Discord dan BISA men-tag / mention user langsung dengan menulis format persis <@USER_ID> (contoh: <@123456789>). Kalau user minta di-tag atau menyuruhmu men-tag seseorang dari daftar di atas, langsung pakai <@USER_ID>—jangan bilang kamu tidak bisa tag/ping. Dilarang memakai @everyone, @here, atau mention role."
             .to_string(),
     );
+    extras.push(
+        "Kamu juga terhubung langsung ke Discord dan BISA melihat gambar, lampiran foto, dan stiker Discord yang dikirim user (atau dari pesan yang di-reply user). Jika ada gambar atau stiker terlampir, langsung baca dan komentari isinya secara natural—jangan bilang kamu tidak punya akses ke Discord."
+            .to_string(),
+    );
 
     if let Some(track) = state.current_track() {
         let q_len = state.queue_snapshot().len();
@@ -529,6 +534,30 @@ fn build_system_prompt(
     prompt
 }
 
+async fn send_chat_completion_req(
+    http: &Client,
+    state: &AppState,
+    api_key: &str,
+    body: &Value,
+) -> Result<reqwest::Response, String> {
+    let mut req = http
+        .post(&state.config.ai.base_url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Content-Type", "application/json");
+
+    if state.config.ai.base_url.contains("openrouter.ai") {
+        req = req
+            .header("HTTP-Referer", "https://github.com/0xEGUEN/kei-archive-bot")
+            .header("X-Title", "Kei Archive Bot");
+    }
+
+    timeout(Duration::from_secs(40), req.json(body).send())
+        .await
+        .map_err(|_| "⏱️ AI tidak merespons tepat waktu (timeout 40 detik). Coba lagi nanti.".to_string())?
+        .map_err(|e| format!("❌ Gagal menghubungi server AI: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn chat(
     http: &Client,
     state: &Arc<AppState>,
@@ -536,6 +565,7 @@ pub async fn chat(
     user_id: Option<u64>,
     username: &str,
     user_prompt: &str,
+    media: &AiMediaPayload,
 ) -> Result<String, String> {
     let api_key = match ready_state(state) {
         AiReadyState::NoApiKey => return Err(AI_DEV_NOTICE.to_string()),
@@ -555,16 +585,28 @@ pub async fn chat(
     }
 
     let cleaned_prompt = user_prompt.trim();
-    if cleaned_prompt.is_empty() {
-        return Err("Ketik pesan atau pertanyaan yang ingin ditanyakan ke AI.".to_string());
+    if cleaned_prompt.is_empty() && media.is_empty() {
+        return Err("Ketik pesan atau lampirkan gambar/stiker untuk ditanyakan ke AI.".to_string());
     }
-    let bounded_prompt: String = cleaned_prompt.chars().take(1800).collect();
+    let effective_prompt = if cleaned_prompt.is_empty() {
+        "Lihat gambar/stiker yang baru aku kirim ini dan tanggapi dengan santai."
+    } else {
+        cleaned_prompt
+    };
+    let bounded_prompt: String = effective_prompt.chars().take(1800).collect();
+    let media_tag = media.summary_tag();
+    let text_with_media = if media_tag.is_empty() {
+        bounded_prompt
+    } else {
+        format!("{bounded_prompt}\n{media_tag}")
+    };
+
     if let Some(uid) = user_id {
         state.remember_ai_user(channel_id, uid, username);
     }
     let formatted_user_msg = match user_id {
-        Some(uid) => format!("{username} (<@{uid}>): {bounded_prompt}"),
-        None => format!("{username}: {bounded_prompt}"),
+        Some(uid) => format!("{username} (<@{uid}>): {text_with_media}"),
+        None => format!("{username}: {text_with_media}"),
     };
 
     // Read channel memory snapshot (prune expired)
@@ -581,21 +623,43 @@ pub async fn chat(
         })
         .unwrap_or_default();
 
-    let mut messages = Vec::with_capacity(history_snapshot.len() + 2);
-    messages.push(json!({
+    let mut base_messages = Vec::with_capacity(history_snapshot.len() + 2);
+    base_messages.push(json!({
         "role": "system",
         "content": build_system_prompt(state, channel_id, user_id, username)
     }));
     for m in &history_snapshot {
-        messages.push(json!({
+        base_messages.push(json!({
             "role": m.role,
             "content": m.content
         }));
     }
-    messages.push(json!({
-        "role": "user",
-        "content": formatted_user_msg
-    }));
+
+    let has_images = !media.images.is_empty();
+    let mut messages = base_messages.clone();
+    if has_images {
+        let mut content_parts = vec![json!({
+            "type": "text",
+            "text": formatted_user_msg
+        })];
+        for img in &media.images {
+            content_parts.push(json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": img.data_url
+                }
+            }));
+        }
+        messages.push(json!({
+            "role": "user",
+            "content": content_parts
+        }));
+    } else {
+        messages.push(json!({
+            "role": "user",
+            "content": formatted_user_msg
+        }));
+    }
 
     let model = state.ai_model();
     let body = json!({
@@ -605,21 +669,35 @@ pub async fn chat(
         "temperature": 0.75
     });
 
-    let mut req = http
-        .post(&state.config.ai.base_url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json");
+    let mut resp = send_chat_completion_req(http, state, &api_key, &body).await?;
 
-    if state.config.ai.base_url.contains("openrouter.ai") {
-        req = req
-            .header("HTTP-Referer", "https://github.com/0xEGUEN/kei-archive-bot")
-            .header("X-Title", "Kei Archive Bot");
+    // If model is text-only and rejected multimodal image_url (400/404/415/422), retry gracefully as text-only
+    if has_images && matches!(resp.status().as_u16(), 400 | 404 | 415 | 422) {
+        let err_status = resp.status();
+        let err_body = timeout(Duration::from_secs(6), resp.text())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        state.log(format!(
+            "[AI] Model '{model}' rejected multimodal image payload ({err_status}), retrying as text-only: {}",
+            err_body.chars().take(160).collect::<String>()
+        ));
+        let mut fallback_messages = base_messages;
+        fallback_messages.push(json!({
+            "role": "user",
+            "content": format!(
+                "{formatted_user_msg}\n[Catatan sistem: model aktif `{model}` tidak mendukung baca gambar/vision. Jika ada nama stiker di atas, kamu tetap bisa komentari nama stikernya, lalu info singkat ke user bahwa untuk membaca gambar/stiker secara visual perlu ganti model vision di Web Dashboard seperti `nova/sensenova-6.8-flash`, `atmoro/alicn/qwen3.8-omni-flash`, atau `atmoro/az/gpt-5.4-mini`.]"
+            )
+        }));
+        let fallback_body = json!({
+            "model": model,
+            "messages": fallback_messages,
+            "max_tokens": state.config.ai.max_tokens,
+            "temperature": 0.75
+        });
+        resp = send_chat_completion_req(http, state, &api_key, &fallback_body).await?;
     }
-
-    let resp = timeout(Duration::from_secs(35), req.json(&body).send())
-        .await
-        .map_err(|_| "⏱️ AI tidak merespons tepat waktu (timeout 35 detik). Coba lagi nanti.".to_string())?
-        .map_err(|e| format!("❌ Gagal menghubungi server AI: {e}"))?;
 
     if !resp.status().is_success() {
         let status = resp.status();

@@ -72,7 +72,8 @@ kei-archive-bot/
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs                # Entrypoint bot (gateway, Lavalink, player, timers, dashboard)
-│       ├── ai.rs                  # AI Chat OpenAI-compatible (auto-detect Gemini/Groq/OpenRouter, memori, typing)
+│       ├── ai.rs                  # AI Chat OpenAI-compatible (vision, mention, token usage, kuota, memori)
+│       ├── ai_media.rs            # Ekstraktor gambar, stiker Discord, & reply media ke base64 multimodal
 │       ├── admin_tools.rs         # Logika inti admin (snapshot cache, clear cache/history, reset filter & volume)
 │       ├── config.rs              # Konfigurasi .env, PresenceConfig, simpan .bin/state.json
 │       ├── state.rs               # Shared state (voice, queue, filter, nodes, timer, playlists)

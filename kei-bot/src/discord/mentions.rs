@@ -113,6 +113,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
     if handle_ai_mention(
         &http,
         &state,
+        &msg,
         channel_id,
         channel_id_u64,
         message_id,
@@ -666,10 +667,13 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         build_settings_panel(&state)
     } else if matches!(cleaned_lower.as_str(), "info" | "stats" | "about" | "invite") {
         build_info_panel(&state)
-    } else if !cleaned.is_empty() && cleaned_lower != "ping" {
+    } else if (!cleaned.is_empty() && cleaned_lower != "ping")
+        || crate::ai_media::has_discord_media(&msg)
+    {
         handle_ai_freeform_mention(
             &http,
             &state,
+            &msg,
             channel_id,
             channel_id_u64,
             message_id,

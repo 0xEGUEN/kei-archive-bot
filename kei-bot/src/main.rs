@@ -1,5 +1,6 @@
 mod admin_tools;
 mod ai;
+mod ai_media;
 mod config;
 mod dashboard;
 mod discord;

@@ -195,7 +195,7 @@ pub fn guild_commands_schema() -> Value {
         },
         {
             "name": "ask",
-            "description": "Ngobrol atau tanya apa saja ke AI Chat Kei",
+            "description": "Ngobrol atau tanya apa saja ke AI Chat Kei (bisa lampirkan gambar!)",
             "type": 1,
             "options": [
                 {
@@ -203,6 +203,12 @@ pub fn guild_commands_schema() -> Value {
                     "description": "Pertanyaan atau obrolan untuk AI",
                     "type": 3,
                     "required": true
+                },
+                {
+                    "name": "image",
+                    "description": "Gambar/screenshot opsional untuk dibaca AI (butuh model vision)",
+                    "type": 11,
+                    "required": false
                 }
             ]
         },
