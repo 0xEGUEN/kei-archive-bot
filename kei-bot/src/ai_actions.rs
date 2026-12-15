@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use reqwest::Client;
+use serde_json::Value;
 
 use crate::{
     admin_tools::format_filter_label,
-    discord::rest::ensure_voice_for_play,
+    discord::{media_cmd::build_media_card, rest::ensure_voice_for_play},
+    media_search::{self, CachedMediaSearch},
     music,
     state::{
         format_mm_ss, format_track_duration, parse_seek_input, AppState, BotCommand, MusicCommand,
@@ -47,6 +49,23 @@ pub enum AiAction {
     PlaylistLoad(String),
     PlaylistSave(String),
     Queue,
+    Gif(String),
+    Image { query: String, pinterest: bool },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AiActionExecution {
+    pub messages: Vec<String>,
+    pub media_cards: Vec<Value>,
+}
+
+pub fn build_media_actions_prompt_block() -> String {
+    "Kamu juga BISA langsung mencari & mengirim GIF (Tenor) atau gambar/foto (Pinterest & Web) ke chat dengan menaruh tag aksi di AKHIR jawabanmu:\n\
+- [[ACTION:gif|kata kunci singkat, disarankan bahasa Inggris]] (kirim GIF Tenor, contoh: [[ACTION:gif|cat vibing]])\n\
+- [[ACTION:pinterest|kata kunci gambar]] (cari & kirim gambar dari Pinterest)\n\
+- [[ACTION:image|kata kunci gambar]] (cari & kirim gambar dari web / Pinterest)\n\
+Aturan media: HANYA pakai tag ini jika user minta dikirimkan GIF, stiker reaksi, foto, meme, atau gambar. Jangan jelaskan atau tampilkan sintaks [[ACTION:...]] ke user."
+        .to_string()
 }
 
 pub fn build_actions_prompt_block(state: &AppState, guild_id: Option<u64>) -> String {
@@ -239,6 +258,36 @@ fn parse_single_action(raw: &str) -> Option<AiAction> {
             }
         }
         "queue" | "antrean" => Some(AiAction::Queue),
+        "gif" | "tenor" => {
+            let rest = trimmed.split_once('|').map(|(_, r)| r.trim()).unwrap_or(arg1);
+            if rest.is_empty() {
+                None
+            } else {
+                Some(AiAction::Gif(rest.chars().take(150).collect()))
+            }
+        }
+        "pinterest" | "pin" => {
+            let rest = trimmed.split_once('|').map(|(_, r)| r.trim()).unwrap_or(arg1);
+            if rest.is_empty() {
+                None
+            } else {
+                Some(AiAction::Image {
+                    query: rest.chars().take(150).collect(),
+                    pinterest: true,
+                })
+            }
+        }
+        "image" | "gambar" | "img" | "foto" | "pic" => {
+            let rest = trimmed.split_once('|').map(|(_, r)| r.trim()).unwrap_or(arg1);
+            if rest.is_empty() {
+                None
+            } else {
+                Some(AiAction::Image {
+                    query: rest.chars().take(150).collect(),
+                    pinterest: false,
+                })
+            }
+        }
         _ => None,
     }
 }
@@ -340,12 +389,17 @@ pub async fn execute_actions(
     state: &Arc<AppState>,
     ctx: &AiActionContext,
     actions: Vec<AiAction>,
-) -> Vec<String> {
+) -> AiActionExecution {
     let mut results = Vec::new();
+    let mut media_cards = Vec::new();
     let mut joined_in_batch = false;
 
     for (idx, action) in actions.iter().cloned().enumerate() {
         let has_more = idx + 1 < actions.len();
+        let is_media_action = matches!(action, AiAction::Gif(_) | AiAction::Image { .. });
+        if !ctx.allow_actions && !is_media_action {
+            continue;
+        }
         match action {
             AiAction::Play(query) => {
                 if !joined_in_batch && !ensure_voice_for_play(state, ctx.guild_id, ctx.user_id) {
@@ -721,10 +775,57 @@ pub async fn execute_actions(
                     results.push(format!("📜 {}", parts.join("\n")));
                 }
             }
+            AiAction::Gif(query) => {
+                if media_cards.len() >= 2 {
+                    continue;
+                }
+                match media_search::search_gifs(http, &query).await {
+                    Ok(items) => {
+                        let cached = CachedMediaSearch {
+                            query: query.clone(),
+                            is_gif: true,
+                            items,
+                        };
+                        let cache_id = state.cache_media_search(cached.clone());
+                        media_cards.push(build_media_card(cache_id, &cached, 0, &ctx.username));
+                        state.log(format!("[AI Action] GIF '{query}' by {}", ctx.username));
+                    }
+                    Err(err) => {
+                        results.push(format!("❌ {err}"));
+                    }
+                }
+            }
+            AiAction::Image { query, pinterest } => {
+                if media_cards.len() >= 2 {
+                    continue;
+                }
+                match media_search::search_images(http, &query, pinterest).await {
+                    Ok(items) => {
+                        let cached = CachedMediaSearch {
+                            query: query.clone(),
+                            is_gif: false,
+                            items,
+                        };
+                        let cache_id = state.cache_media_search(cached.clone());
+                        media_cards.push(build_media_card(cache_id, &cached, 0, &ctx.username));
+                        state.log(format!(
+                            "[AI Action] Image ({}) '{query}' by {}",
+                            if pinterest { "Pinterest" } else { "Web" },
+                            ctx.username
+                        ));
+                    }
+                    Err(err) => {
+                        results.push(format!("❌ {err}"));
+                    }
+                }
+            }
         }
     }
 
-    results
+    AiActionExecution {
+        messages: results,
+        media_cards,
+    }
 }
 
 #[cfg(test)]
@@ -759,6 +860,27 @@ mod tests {
                 AiAction::TimerSet {
                     minutes: 30,
                     action: SleepTimerAction::LeaveVoice
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_media_actions() {
+        let raw = "Nih gif sama gambarnya! [[ACTION:gif|cat vibing]] [[ACTION:pinterest|anime sunset]] [[ACTION:image|mountain lake]]";
+        let (clean, actions) = extract_actions(raw);
+        assert_eq!(clean, "Nih gif sama gambarnya!");
+        assert_eq!(
+            actions,
+            vec![
+                AiAction::Gif("cat vibing".to_string()),
+                AiAction::Image {
+                    query: "anime sunset".to_string(),
+                    pinterest: true
+                },
+                AiAction::Image {
+                    query: "mountain lake".to_string(),
+                    pinterest: false
                 }
             ]
         );

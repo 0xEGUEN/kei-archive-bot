@@ -5,6 +5,7 @@ mod ai_media;
 mod config;
 mod dashboard;
 mod discord;
+mod media_search;
 mod moderation_tools;
 mod music;
 mod state;

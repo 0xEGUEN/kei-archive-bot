@@ -218,6 +218,42 @@ pub fn guild_commands_schema() -> Value {
             "type": 1
         },
         {
+            "name": "gif",
+            "description": "Cari dan kirim GIF dari Tenor / fallback anime GIF",
+            "type": 1,
+            "options": [
+                {
+                    "name": "query",
+                    "description": "Kata kunci GIF (contoh: anime wave, cat vibing, ngakak)",
+                    "type": 3,
+                    "required": true
+                }
+            ]
+        },
+        {
+            "name": "image",
+            "description": "Cari dan kirim gambar / foto dari Pinterest atau Web Images",
+            "type": 1,
+            "options": [
+                {
+                    "name": "query",
+                    "description": "Kata kunci gambar (contoh: anime aesthetic, sunset beach)",
+                    "type": 3,
+                    "required": true
+                },
+                {
+                    "name": "source",
+                    "description": "Prioritas sumber gambar (default: Auto / Pinterest + Web)",
+                    "type": 3,
+                    "required": false,
+                    "choices": [
+                        { "name": "Auto (Pinterest + Web)", "value": "auto" },
+                        { "name": "Pinterest (i.pinimg.com)", "value": "pinterest" }
+                    ]
+                }
+            ]
+        },
+        {
             "name": "kick",
             "description": "[Mod] Keluarkan member dari server",
             "type": 1,

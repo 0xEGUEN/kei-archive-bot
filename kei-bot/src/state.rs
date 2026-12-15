@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     config::{load_saved_state, write_saved_state, AiUsagePersist, Config, LavalinkNodeConfig, PresenceConfig},
+    media_search::CachedMediaSearch,
     music::{
         lyrics::LyricsResult,
         playlists::{load_playlists, sanitize_playlist_name, write_playlists, SavedPlaylist, SavedTrack},
@@ -188,6 +189,7 @@ pub struct AppState {
     pub next_cache_id: AtomicU64,
     pub search_cache: RwLock<HashMap<u64, Vec<Track>>>,
     pub lyrics_cache: RwLock<HashMap<u64, LyricsResult>>,
+    pub media_search_cache: RwLock<HashMap<u64, CachedMediaSearch>>,
     pub playlists: RwLock<Vec<SavedPlaylist>>,
     pub music_panel_channel_id: AtomicU64,
     pub music_panel_message_id: AtomicU64,
@@ -307,6 +309,7 @@ impl AppState {
             next_cache_id: AtomicU64::new(1),
             search_cache: RwLock::new(HashMap::new()),
             lyrics_cache: RwLock::new(HashMap::new()),
+            media_search_cache: RwLock::new(HashMap::new()),
             playlists: RwLock::new(loaded_playlists),
             music_panel_channel_id: AtomicU64::new(0),
             music_panel_message_id: AtomicU64::new(0),
@@ -1096,6 +1099,23 @@ impl AppState {
 
     pub fn get_lyrics(&self, lyrics_id: u64) -> Option<LyricsResult> {
         self.lyrics_cache.read().ok()?.get(&lyrics_id).cloned()
+    }
+
+    pub fn cache_media_search(&self, res: CachedMediaSearch) -> u64 {
+        let id = self.next_cache_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.media_search_cache.write() {
+            if map.len() >= 16 {
+                if let Some(&oldest) = map.keys().min() {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(id, res);
+        }
+        id
+    }
+
+    pub fn get_media_search(&self, cache_id: u64) -> Option<CachedMediaSearch> {
+        self.media_search_cache.read().ok()?.get(&cache_id).cloned()
     }
 
     pub fn list_playlists(&self) -> Vec<SavedPlaylist> {

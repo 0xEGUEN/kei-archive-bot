@@ -3,6 +3,7 @@ pub mod ai;
 pub mod gateway;
 pub mod guild_cache;
 pub mod interactions;
+pub mod media_cmd;
 pub mod mentions;
 pub mod moderation;
 pub mod panels_extra;

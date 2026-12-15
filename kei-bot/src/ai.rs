@@ -24,6 +24,12 @@ pub enum AiReadyState {
     Disabled,
 }
 
+#[derive(Clone, Debug)]
+pub struct AiChatReply {
+    pub text: String,
+    pub media_cards: Vec<Value>,
+}
+
 pub fn ready_state(state: &AppState) -> AiReadyState {
     if state.config.ai.api_key.is_none() {
         return AiReadyState::NoApiKey;
@@ -530,11 +536,12 @@ fn build_system_prompt(state: &AppState, channel_id: u64, ctx: &AiActionContext)
         "Kamu juga terhubung langsung ke Discord dan BISA melihat gambar, lampiran foto, dan stiker Discord yang dikirim user (atau dari pesan yang di-reply user). Jika ada gambar atau stiker terlampir, langsung baca dan komentari isinya secara natural—jangan bilang kamu tidak punya akses ke Discord."
             .to_string(),
     );
+    extras.push(ai_actions::build_media_actions_prompt_block());
     if ctx.allow_actions {
         extras.push(ai_actions::build_actions_prompt_block(state, ctx.guild_id));
     } else {
         extras.push(
-            "User ini sedang chat lewat Direct Message (DM). Jawab obrolan seperti biasa, dan jelaskan kalau kontrol musik/voice server hanya tersedia di channel server atau khusus Owner Bot."
+            "User ini sedang chat lewat Direct Message (DM). Jawab obrolan seperti biasa (boleh kirim GIF/gambar jika diminta), dan jelaskan kalau kontrol musik/voice server hanya tersedia di channel server atau khusus Owner Bot."
                 .to_string(),
         );
     }
@@ -578,7 +585,7 @@ pub async fn chat(
     ctx: &AiActionContext,
     user_prompt: &str,
     media: &AiMediaPayload,
-) -> Result<String, String> {
+) -> Result<AiChatReply, String> {
     let api_key = match ready_state(state) {
         AiReadyState::NoApiKey => return Err(AI_DEV_NOTICE.to_string()),
         AiReadyState::Disabled => return Err(AI_DISABLED_NOTICE.to_string()),
@@ -800,16 +807,24 @@ pub async fn chat(
     let known_users = state.known_ai_users(channel_id);
     let (clean_text, parsed_actions) = ai_actions::extract_actions(&raw_reply);
     let sanitized_text = resolve_and_sanitize_mentions(&clean_text, &known_users);
-    let action_lines = if parsed_actions.is_empty() || !ctx.allow_actions {
-        Vec::new()
+    let action_exec = if parsed_actions.is_empty() {
+        ai_actions::AiActionExecution::default()
     } else {
         ai_actions::execute_actions(http, state, ctx, parsed_actions).await
     };
+    let action_lines = action_exec.messages;
+    let media_cards = action_exec.media_cards;
     let reply = match (sanitized_text.is_empty(), action_lines.is_empty()) {
         (false, true) => sanitized_text,
         (true, false) => action_lines.join("\n"),
         (false, false) => format!("{sanitized_text}\n\n{}", action_lines.join("\n")),
-        (true, true) => "*(Selesai.)*".to_string(),
+        (true, true) => {
+            if media_cards.is_empty() {
+                "*(Selesai.)*".to_string()
+            } else {
+                String::new()
+            }
+        }
     };
 
     // Extract exact token usage from API response (fallback to ~chars/4 estimate if omitted)
@@ -848,6 +863,12 @@ pub async fn chat(
         hdr_rem_reqs,
     );
 
+    let memory_reply = if reply.is_empty() && !media_cards.is_empty() {
+        "*(Mengirimkan GIF/gambar.)*".to_string()
+    } else {
+        reply.chars().take(1800).collect()
+    };
+
     // Save turn to channel short-term memory
     if let Ok(mut map) = state.ai_memory.write() {
         let now = Instant::now();
@@ -870,7 +891,7 @@ pub async fn chat(
         });
         entry.1.push_back(AiMessage {
             role: "assistant".to_string(),
-            content: reply.chars().take(1800).collect(),
+            content: memory_reply,
         });
         while entry.1.len() > MAX_HISTORY_PER_CHANNEL {
             entry.1.pop_front();
@@ -879,13 +900,17 @@ pub async fn chat(
 
     let est_tag = if estimated { " ~est" } else { "" };
     state.log(format!(
-        "[AI] Replied to {} in ch={channel_id} ({} chars, model={model}, imgs={}, tokens={total_tok}{est_tag} [in:{prompt_tok}/out:{comp_tok}]).",
+        "[AI] Replied to {} in ch={channel_id} ({} chars, model={model}, imgs={}, media_cards={}, tokens={total_tok}{est_tag} [in:{prompt_tok}/out:{comp_tok}]).",
         ctx.username,
         reply.chars().count(),
-        media.images.len()
+        media.images.len(),
+        media_cards.len()
     ));
 
-    Ok(reply)
+    Ok(AiChatReply {
+        text: reply,
+        media_cards,
+    })
 }
 
 #[cfg(test)]
