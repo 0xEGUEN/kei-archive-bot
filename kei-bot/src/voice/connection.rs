@@ -117,7 +117,14 @@ pub async fn run_voice_session(
 ) -> Result<(), String> {
     state.set_status(VoiceStatus::Connecting);
 
-    let url = format!("wss://{}/?v={GATEWAY_VERSION}", info.endpoint);
+    let clean_ep = info
+        .endpoint
+        .trim()
+        .trim_start_matches("wss://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let sep = if clean_ep.contains('?') { "&" } else { "/?" };
+    let url = format!("wss://{clean_ep}{sep}v={GATEWAY_VERSION}");
     let ws_config = WebSocketConfig::default()
         .max_message_size(None)
         .max_frame_size(None);

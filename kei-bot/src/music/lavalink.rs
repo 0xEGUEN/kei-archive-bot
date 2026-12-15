@@ -161,7 +161,12 @@ async fn build_node_pool(http: &Client, state: &AppState) -> Vec<LavalinkNodeCon
                     if host.eq_ignore_ascii_case("freelavalinkvinster.in") {
                         continue;
                     }
-                    let Some(port) = item.get("port").and_then(Value::as_u64) else {
+                    let Some(port) = item
+                        .get("port")
+                        .and_then(Value::as_u64)
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|&p| p > 0)
+                    else {
                         continue;
                     };
                     let Some(password) = item.get("password").and_then(Value::as_str) else {
@@ -176,7 +181,7 @@ async fn build_node_pool(http: &Client, state: &AppState) -> Vec<LavalinkNodeCon
                     push_unique(LavalinkNodeConfig {
                         name,
                         host: host.to_string(),
-                        port: port as u16,
+                        port,
                         password: password.to_string(),
                         secure,
                     });
@@ -282,6 +287,7 @@ pub fn spawn_lavalink_manager(
                 continue;
             }
 
+            state.lavalink_force_switch.store(false, Ordering::Relaxed);
             if let Some(preferred) = state.take_preferred_lavalink_node() {
                 if let Some(pos) = pool.iter().position(|n| n.name == preferred) {
                     node_idx = pos;
@@ -321,6 +327,7 @@ pub fn spawn_lavalink_manager(
                         }
                         Err(err) => {
                             state.set_lavalink(None);
+                            let _ = event_tx.send(LavalinkEvent::NodeDisconnected);
                             state.log_err(format!(
                                 "[Lavalink] Node {} disconnected: {err}",
                                 node.name
@@ -394,7 +401,7 @@ async fn run_node_session(
     .map_err(|_| "WebSocket connect timeout".to_string())?
     .map_err(|e| format!("WebSocket connect error: {e}"))?;
 
-    state.lavalink_force_switch.store(false, Ordering::Relaxed);
+    let mut last_activity = std::time::Instant::now();
     let mut switch_check = tokio::time::interval(Duration::from_millis(500));
 
     loop {
@@ -402,7 +409,11 @@ async fn run_node_session(
             _ = switch_check.tick() => {
                 if state.lavalink_force_switch.swap(false, Ordering::Relaxed) {
                     let _ = ws.close(None).await;
-                    return Err("Voice connection failed on this node (HTTP 500), switching to next node...".to_string());
+                    return Err("Switching Lavalink node as requested / after error...".to_string());
+                }
+                if last_activity.elapsed() > Duration::from_secs(120) {
+                    let _ = ws.close(None).await;
+                    return Err("Lavalink WebSocket inactivity timeout (>120s)".to_string());
                 }
             }
             _ = shutdown_rx.changed() => {
@@ -412,6 +423,7 @@ async fn run_node_session(
                 }
             }
             msg = ws.next() => {
+                last_activity = std::time::Instant::now();
                 match msg {
                     Some(Ok(Message::Text(txt))) => {
                         let Ok(val) = serde_json::from_str::<Value>(&txt) else {
@@ -474,6 +486,17 @@ async fn run_node_session(
                                 }
                             }
                             Some("event") => {
+                                let ev_gid = val
+                                    .get("guildId")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| s.parse::<u64>().ok());
+                                if ev_gid.is_some() && ev_gid != state.guild_id() {
+                                    continue;
+                                }
+                                let ev_encoded = val
+                                    .pointer("/track/encoded")
+                                    .and_then(Value::as_str)
+                                    .map(String::from);
                                 let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                                 match ev_type {
                                     "TrackStartEvent" => {
@@ -482,7 +505,9 @@ async fn run_node_session(
                                             .and_then(Value::as_str)
                                             .unwrap_or("unknown");
                                         state.log(format!("[Lavalink] Track started: {title}"));
-                                        let _ = event_tx.send(LavalinkEvent::TrackStart);
+                                        let _ = event_tx.send(LavalinkEvent::TrackStart {
+                                            encoded: ev_encoded,
+                                        });
                                     }
                                     "TrackEndEvent" => {
                                         let reason = val
@@ -491,7 +516,10 @@ async fn run_node_session(
                                             .unwrap_or("finished")
                                             .to_string();
                                         state.log(format!("[Lavalink] Track ended (reason={reason})."));
-                                        let _ = event_tx.send(LavalinkEvent::TrackEnd { reason });
+                                        let _ = event_tx.send(LavalinkEvent::TrackEnd {
+                                            reason,
+                                            encoded: ev_encoded,
+                                        });
                                     }
                                     "TrackExceptionEvent" => {
                                         let raw_msg = val
@@ -506,6 +534,19 @@ async fn run_node_session(
                                         state.log_err(format!("[Lavalink] Track exception: {short_msg}"));
                                         let _ = event_tx.send(LavalinkEvent::TrackException {
                                             message: short_msg,
+                                            encoded: ev_encoded,
+                                        });
+                                    }
+                                    "TrackStuckEvent" => {
+                                        let thresh = val
+                                            .get("thresholdMs")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        state.log_err(format!(
+                                            "[Lavalink] Track stuck (threshold={thresh}ms), skipping/recovering..."
+                                        ));
+                                        let _ = event_tx.send(LavalinkEvent::TrackStuck {
+                                            encoded: ev_encoded,
                                         });
                                     }
                                     "WebSocketClosedEvent" => {
@@ -591,11 +632,13 @@ fn parse_lavalink_track(
     let uri = info
         .get("uri")
         .and_then(Value::as_str)
-        .unwrap_or("https://youtube.com")
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .unwrap_or("")
         .to_string();
     let thumbnail = info
         .get("artworkUrl")
         .and_then(Value::as_str)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
         .map(String::from);
     let is_stream = info
         .get("isStream")
@@ -858,6 +901,7 @@ pub async fn load_tracks(
 
 async fn patch_player(
     http: &Client,
+    state: &AppState,
     session: &LavalinkSession,
     guild_id: u64,
     body: Value,
@@ -880,6 +924,9 @@ async fn patch_player(
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
+        if matches!(status.as_u16(), 404 | 502 | 503 | 504) {
+            state.lavalink_force_switch.store(true, Ordering::Relaxed);
+        }
         return Err(format!("Lavalink PATCH HTTP {status}: {text}"));
     }
     Ok(())
@@ -905,6 +952,7 @@ pub async fn update_player_voice(
 
     if let Err(err) = patch_player(
         http,
+        state,
         &session,
         guild_id,
         json!({
@@ -985,6 +1033,7 @@ pub async fn set_filters(
     };
     patch_player(
         http,
+        state,
         &session,
         guild_id,
         json!({ "filters": filter_payload(preset) }),
@@ -1011,7 +1060,7 @@ pub async fn play_track(
     if active_filter != "off" {
         body["filters"] = filter_payload(&active_filter);
     }
-    patch_player(http, &session, guild_id, body).await
+    patch_player(http, state, &session, guild_id, body).await
 }
 
 pub async fn stop_player(http: &Client, state: &AppState, guild_id: u64) -> Result<(), String> {
@@ -1020,6 +1069,7 @@ pub async fn stop_player(http: &Client, state: &AppState, guild_id: u64) -> Resu
     };
     patch_player(
         http,
+        state,
         &session,
         guild_id,
         json!({
@@ -1039,7 +1089,7 @@ pub async fn set_paused(
     let Some(session) = state.active_lavalink() else {
         return Ok(());
     };
-    patch_player(http, &session, guild_id, json!({ "paused": paused })).await
+    patch_player(http, state, &session, guild_id, json!({ "paused": paused })).await
 }
 
 pub async fn set_volume(
@@ -1051,7 +1101,7 @@ pub async fn set_volume(
     let Some(session) = state.active_lavalink() else {
         return Ok(());
     };
-    patch_player(http, &session, guild_id, json!({ "volume": volume })).await
+    patch_player(http, state, &session, guild_id, json!({ "volume": volume })).await
 }
 
 pub async fn seek_player(
@@ -1063,7 +1113,7 @@ pub async fn seek_player(
     let Some(session) = state.active_lavalink() else {
         return Err("Lavalink belum terhubung.".to_string());
     };
-    patch_player(http, &session, guild_id, json!({ "position": position_ms })).await
+    patch_player(http, state, &session, guild_id, json!({ "position": position_ms })).await
 }
 
 pub async fn destroy_player(http: &Client, state: &AppState, guild_id: u64) {

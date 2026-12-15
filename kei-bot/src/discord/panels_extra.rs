@@ -39,17 +39,20 @@ pub fn build_progress_bar(pos_ms: u64, duration_secs: Option<u64>) -> String {
 }
 
 pub fn build_search_panel(search_id: u64, query: &str, tracks: &[Track]) -> Value {
-    let mut desc = format!("Hasil pencarian untuk **`{query}`** — pilih lagu di dropdown bawah:\n\n");
+    let safe_query: String = query.chars().take(120).collect();
+    let mut desc = format!("Hasil pencarian untuk **`{safe_query}`** — pilih lagu di dropdown bawah:\n\n");
     let mut options = Vec::new();
 
     for (idx, t) in tracks.iter().take(5).enumerate() {
         let dur = format_track_duration(t.duration_secs);
+        let safe_title: String = t.title.chars().take(120).collect();
+        let safe_author: String = t.author.chars().take(80).collect();
         desc.push_str(&format!(
             "`{}.` [{}]({}) — *{}* `({dur})`\n",
             idx + 1,
-            t.title,
+            safe_title,
             t.webpage_url,
-            t.author
+            safe_author
         ));
 
         let label = format!("{}. {}", idx + 1, t.title)
@@ -67,6 +70,7 @@ pub fn build_search_panel(search_id: u64, query: &str, tracks: &[Track]) -> Valu
             "description": opt_desc
         }));
     }
+    let desc: String = desc.chars().take(3950).collect();
 
     json!({
         "embeds": [{
@@ -130,11 +134,17 @@ pub fn build_lyrics_panel(lyrics_id: u64, res: &LyricsResult, raw_page: usize) -
         }));
     }
 
+    let lyrics_title: String = format!("🎤 Lirik: {} — {}", res.title, res.artist)
+        .chars()
+        .take(250)
+        .collect();
+    let lyrics_body: String = body.chars().take(4000).collect();
+
     json!({
         "embeds": [{
-            "title": format!("🎤 Lirik: {} — {}", res.title, res.artist),
+            "title": lyrics_title,
             "color": 0x9B59B6u32,
-            "description": body,
+            "description": lyrics_body,
             "footer": { "text": format!("Halaman {}/{total} • Sumber: LRCLIB", page + 1) }
         }],
         "components": components
@@ -512,9 +522,13 @@ pub fn build_info_panel(state: &AppState) -> Value {
         VoiceStatus::Idle => "⚪ Standby".to_string(),
         VoiceStatus::Disconnected { .. } => "🔴 Reconnecting...".to_string(),
     };
+    let now = Instant::now();
     let timer_str = match state.get_sleep_timer() {
-        Some(t) if t.expires_at > Instant::now() => {
-            format!("⏱️ `{}`", format_duration(t.expires_at.duration_since(Instant::now()).as_secs()))
+        Some(t) if t.expires_at > now => {
+            format!(
+                "⏱️ `{}`",
+                format_duration(t.expires_at.saturating_duration_since(now).as_secs())
+            )
         }
         _ => "Off".to_string(),
     };

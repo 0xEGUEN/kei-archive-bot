@@ -1,17 +1,42 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use reqwest::Client as HttpClient;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{watch, Semaphore},
+    time::timeout,
 };
 
 use crate::{dashboard::routes, state::AppState};
 
 const DASHBOARD_HTML: &str = include_str!("index.html");
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 64;
+const IO_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let max_len = ab.len().max(bb.len());
+    let mut diff: u8 = if ab.len() == bb.len() { 0 } else { 1 };
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_authorized(state: &AppState, auth_header: Option<&str>) -> bool {
+    match state.config.web_password.as_deref() {
+        Some(expected) => auth_header
+            .map(|got| constant_time_eq(got, expected))
+            .unwrap_or(false),
+        None => true,
+    }
+}
 
 pub fn spawn_dashboard_server(
     state: Arc<AppState>,
@@ -24,6 +49,7 @@ pub fn spawn_dashboard_server(
     }
 
     let port = state.config.web_port;
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     tokio::spawn(async move {
         let addr = format!("0.0.0.0:{port}");
         let listener = match TcpListener::bind(&addr).await {
@@ -45,12 +71,23 @@ pub fn spawn_dashboard_server(
                     }
                 }
                 accepted = listener.accept() => {
-                    if let Ok((stream, _)) = accepted {
-                        let st = Arc::clone(&state);
-                        let http_c = http.clone();
-                        tokio::spawn(async move {
-                            let _ = handle_client(stream, st, http_c).await;
-                        });
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
+                            let st = Arc::clone(&state);
+                            let http_c = http.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let _ = handle_client(stream, st, http_c).await;
+                            });
+                        }
+                        Err(err) => {
+                            state.log_err(format!("[Web UI] Accept error: {err}"));
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
                     }
                 }
             }
@@ -67,9 +104,9 @@ async fn handle_client(
     let mut tmp = [0u8; 1024];
 
     let header_end = loop {
-        let n = stream
-            .read(&mut tmp)
+        let n = timeout(IO_TIMEOUT, stream.read(&mut tmp))
             .await
+            .map_err(|_| "header read timeout".to_string())?
             .map_err(|e| format!("read error: {e}"))?;
         if n == 0 {
             return Ok(());
@@ -92,38 +129,71 @@ async fn handle_client(
     let raw_path = parts.next().unwrap_or("/");
     let path = raw_path.split('?').next().unwrap_or("/").to_string();
 
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     let mut auth_header: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut has_transfer_encoding = false;
 
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if key == "content-length" {
-                content_length = val.parse().unwrap_or(0);
+                let Ok(parsed) = val.parse::<usize>() else {
+                    write_response(&mut stream, "400 Bad Request", "text/plain", b"Bad Content-Length").await;
+                    return Ok(());
+                };
+                if content_length.is_some() {
+                    write_response(&mut stream, "400 Bad Request", "text/plain", b"Duplicate Content-Length").await;
+                    return Ok(());
+                }
+                content_length = Some(parsed);
+            } else if key == "transfer-encoding" {
+                has_transfer_encoding = true;
+            } else if key == "content-type" {
+                content_type = Some(val.to_ascii_lowercase());
             } else if key == "x-dashboard-password" {
                 auth_header = Some(val.to_string());
             }
         }
     }
 
+    if has_transfer_encoding {
+        write_response(
+            &mut stream,
+            "411 Length Required",
+            "application/json; charset=utf-8",
+            b"{\"error\":\"Transfer-Encoding chunked tidak didukung; kirim Content-Length.\"}",
+        )
+        .await;
+        return Ok(());
+    }
+
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_REQUEST_BYTES {
         write_response(&mut stream, "413 Payload Too Large", "text/plain", b"Too large").await;
         return Ok(());
     }
 
     while buf.len() < header_end + content_length {
-        let n = stream
-            .read(&mut tmp)
+        let n = timeout(IO_TIMEOUT, stream.read(&mut tmp))
             .await
+            .map_err(|_| "body read timeout".to_string())?
             .map_err(|e| format!("body read error: {e}"))?;
         if n == 0 {
-            break;
+            write_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                b"{\"error\":\"Request body terpotong.\"}",
+            )
+            .await;
+            return Ok(());
         }
         buf.extend_from_slice(&tmp[..n]);
     }
 
-    let body_slice = &buf[header_end..buf.len().min(header_end + content_length)];
+    let body_slice = &buf[header_end..header_end + content_length];
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -139,12 +209,22 @@ async fn handle_client(
             write_response(&mut stream, "200 OK", "text/plain; charset=utf-8", b"ok").await;
         }
         ("GET", "/invite") => {
+            if !is_authorized(&state, auth_header.as_deref()) {
+                write_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "text/plain; charset=utf-8",
+                    b"Unauthorized (WEB_PASSWORD required)",
+                )
+                .await;
+                return Ok(());
+            }
             if let Some(url) = routes::build_invite_url(&state) {
                 let header = format!(
                     "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                 );
-                let _ = stream.write_all(header.as_bytes()).await;
-                let _ = stream.flush().await;
+                let _ = timeout(IO_TIMEOUT, stream.write_all(header.as_bytes())).await;
+                let _ = timeout(IO_TIMEOUT, stream.flush()).await;
             } else {
                 write_response(
                     &mut stream,
@@ -156,6 +236,20 @@ async fn handle_client(
             }
         }
         ("GET", "/api/status") => {
+            if !is_authorized(&state, auth_header.as_deref()) {
+                let payload = json!({
+                    "auth_required": true,
+                    "authenticated": false
+                });
+                write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    payload.to_string().as_bytes(),
+                )
+                .await;
+                return Ok(());
+            }
             let payload = routes::build_status_json(&state);
             write_response(
                 &mut stream,
@@ -166,18 +260,33 @@ async fn handle_client(
             .await;
         }
         ("POST", "/api/action") => {
-            if let Some(ref expected_pw) = state.config.web_password {
-                if auth_header.as_deref() != Some(expected_pw.as_str()) {
-                    let err = json!({ "error": "Password salah atau belum diisi (WEB_PASSWORD)." });
-                    write_response(
-                        &mut stream,
-                        "401 Unauthorized",
-                        "application/json; charset=utf-8",
-                        err.to_string().as_bytes(),
-                    )
-                    .await;
-                    return Ok(());
-                }
+            // Require application/json to block simple cross-origin CSRF POSTs
+            if !content_type
+                .as_deref()
+                .map(|ct| ct.starts_with("application/json"))
+                .unwrap_or(false)
+            {
+                let err = json!({ "error": "Content-Type harus application/json." });
+                write_response(
+                    &mut stream,
+                    "415 Unsupported Media Type",
+                    "application/json; charset=utf-8",
+                    err.to_string().as_bytes(),
+                )
+                .await;
+                return Ok(());
+            }
+
+            if !is_authorized(&state, auth_header.as_deref()) {
+                let err = json!({ "error": "Password salah atau belum diisi (WEB_PASSWORD)." });
+                write_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "application/json; charset=utf-8",
+                    err.to_string().as_bytes(),
+                )
+                .await;
+                return Ok(());
             }
 
             let Ok(req_json) = serde_json::from_slice::<Value>(body_slice) else {
@@ -235,10 +344,10 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 async fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(header.as_bytes()).await;
-    let _ = stream.write_all(body).await;
-    let _ = stream.flush().await;
+    let _ = timeout(IO_TIMEOUT, stream.write_all(header.as_bytes())).await;
+    let _ = timeout(IO_TIMEOUT, stream.write_all(body)).await;
+    let _ = timeout(IO_TIMEOUT, stream.flush()).await;
 }

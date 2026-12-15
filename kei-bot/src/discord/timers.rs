@@ -5,13 +5,13 @@ use std::{
 
 use tokio::sync::watch;
 
-use crate::state::{AppState, BotCommand, MusicCommand, SleepTimerAction};
+use crate::state::{AppState, BotCommand, MusicCommand, SleepTimerAction, VoiceStatus};
 
 const AUTO_LEAVE_EMPTY_SECS: u64 = 120;
 
 pub fn spawn_background_timers(state: Arc<AppState>, mut shutdown_rx: watch::Receiver<bool>) {
     tokio::spawn(async move {
-        let mut empty_since: Option<Instant> = None;
+        let mut empty_since: Option<(u64, u64, Instant)> = None;
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
 
         loop {
@@ -41,13 +41,22 @@ pub fn spawn_background_timers(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                         }
                     }
 
-                    // 2. Auto-Leave when voice channel is empty (if enabled in /settings)
-                    if state.auto_leave_empty() && !state.is_paused() {
+                    // 2. Auto-Leave when voice channel is empty (only while actually connected)
+                    if state.auto_leave_empty()
+                        && !state.is_paused()
+                        && matches!(state.get_status(), VoiceStatus::Connected { .. })
+                    {
                         if let Some((gid, ch)) = state.target() {
                             let humans = state.human_count_in_channel(gid, ch);
                             if humans == 0 {
-                                let start = *empty_since.get_or_insert(now);
-                                if now.duration_since(start).as_secs() >= AUTO_LEAVE_EMPTY_SECS {
+                                let start = match empty_since {
+                                    Some((eg, ec, st)) if eg == gid && ec == ch => st,
+                                    _ => {
+                                        empty_since = Some((gid, ch, now));
+                                        now
+                                    }
+                                };
+                                if now.saturating_duration_since(start).as_secs() >= AUTO_LEAVE_EMPTY_SECS {
                                     empty_since = None;
                                     state.log("[Voice] Channel kosong selama 2 menit (Auto-Leave aktif) -> keluar dari voice.");
                                     state.send_cmd(BotCommand::Leave(None));

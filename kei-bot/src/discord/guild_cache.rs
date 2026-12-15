@@ -46,9 +46,17 @@ pub fn ingest_guild_create(state: &AppState, d: &Value) -> Option<u64> {
         store_voice_channels_from_slice(state, guild_id, channels);
     }
 
-    if let Some(vstates) = d.get("voice_states").and_then(Value::as_array) {
-        if let Ok(mut user_vc) = state.user_voice_channels.write() {
+    if let Ok(mut user_vc) = state.user_voice_channels.write() {
+        user_vc.retain(|&(g, _), _| g != guild_id);
+        if let Some(vstates) = d.get("voice_states").and_then(Value::as_array) {
             for vs in vstates {
+                if vs
+                    .pointer("/member/user/bot")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 let uid = vs
                     .get("user_id")
                     .and_then(Value::as_str)
@@ -57,16 +65,109 @@ pub fn ingest_guild_create(state: &AppState, d: &Value) -> Option<u64> {
                     .get("channel_id")
                     .and_then(Value::as_str)
                     .and_then(|s| s.parse::<u64>().ok());
-                if let Some(u) = uid {
-                    if let Some(c) = cid {
-                        user_vc.insert((guild_id, u), c);
-                    } else {
-                        user_vc.remove(&(guild_id, u));
-                    }
+                if let (Some(u), Some(c)) = (uid, cid) {
+                    user_vc.insert((guild_id, u), c);
                 }
             }
         }
     }
 
     Some(guild_id)
+}
+
+pub fn ingest_guild_update(state: &AppState, d: &Value) {
+    let Some(guild_id) = d
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return;
+    };
+    if let Some(name) = d.get("name").and_then(Value::as_str) {
+        if let Ok(mut names) = state.guild_names.write() {
+            names.insert(guild_id, name.to_string());
+        }
+    }
+    if let Some(owner_id) = d
+        .get("owner_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        if let Ok(mut owners) = state.guild_owners.write() {
+            owners.insert(guild_id, owner_id);
+        }
+    }
+}
+
+pub fn ingest_guild_delete(state: &AppState, d: &Value) {
+    // Ignore temporary outages (`unavailable: true`)
+    if d.get("unavailable").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    let Some(guild_id) = d
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return;
+    };
+    if let Ok(mut names) = state.guild_names.write() {
+        names.remove(&guild_id);
+    }
+    if let Ok(mut owners) = state.guild_owners.write() {
+        owners.remove(&guild_id);
+    }
+    if let Ok(mut roles) = state.guild_roles.write() {
+        roles.remove(&guild_id);
+    }
+    if let Ok(mut channels) = state.voice_channels.write() {
+        channels.remove(&guild_id);
+    }
+    if let Ok(mut user_vc) = state.user_voice_channels.write() {
+        user_vc.retain(|&(g, _), _| g != guild_id);
+    }
+}
+
+pub fn ingest_guild_role_upsert(state: &AppState, d: &Value) {
+    let Some(guild_id) = d
+        .get("guild_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return;
+    };
+    let Some(role) = d.get("role") else {
+        return;
+    };
+    let (Some(rid), Some(perms)) = (
+        role.get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok()),
+        role.get("permissions")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok()),
+    ) else {
+        return;
+    };
+    if let Ok(mut all_roles) = state.guild_roles.write() {
+        all_roles.entry(guild_id).or_default().insert(rid, perms);
+    }
+}
+
+pub fn ingest_guild_role_delete(state: &AppState, d: &Value) {
+    let (Some(guild_id), Some(role_id)) = (
+        d.get("guild_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok()),
+        d.get("role_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok()),
+    ) else {
+        return;
+    };
+    if let Ok(mut all_roles) = state.guild_roles.write() {
+        if let Some(map) = all_roles.get_mut(&guild_id) {
+            map.remove(&role_id);
+        }
+    }
 }

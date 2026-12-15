@@ -21,7 +21,7 @@ fn fetch_text(url: &str) -> Option<String> {
     }
 
     if let Ok(out) = Command::new("wget")
-        .args(["-qO-", "--timeout=15", url])
+        .args(["-qO-", "--tries=2", "--timeout=15", url])
         .output()
     {
         if out.status.success() {
@@ -56,7 +56,7 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
     }
 
     if let Ok(status) = Command::new("wget")
-        .args(["-q", "--timeout=30", "-O", dest_str, url])
+        .args(["-q", "--tries=2", "--timeout=30", "-O", dest_str, url])
         .status()
     {
         if status.success() {
@@ -64,7 +64,29 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
         }
     }
 
+    let _ = fs::remove_file(dest);
     Err(format!("Failed to download {url} (neither curl nor wget succeeded)"))
+}
+
+fn compute_file_sha256(path: &Path) -> Option<String> {
+    let path_str = path.to_str()?;
+    for (cmd, args) in [
+        ("sha256sum", vec![path_str]),
+        ("shasum", vec!["-a", "256", path_str]),
+    ] {
+        if let Ok(out) = Command::new(cmd).args(&args).output() {
+            if out.status.success() {
+                if let Ok(txt) = String::from_utf8(out.stdout) {
+                    if let Some(hash) = txt.split_whitespace().next() {
+                        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                            return Some(hash.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -107,15 +129,20 @@ fn exec_binary(path: &Path) -> ! {
 }
 
 fn fallback_local_cargo() -> ! {
-    println!("[Launcher] Running local source build (kei-bot/Cargo.toml)...");
+    println!("[Launcher] Building local source (kei-bot/Cargo.toml)...");
     let status = Command::new("cargo")
-        .args(["run", "--release", "--manifest-path", "kei-bot/Cargo.toml"])
+        .args(["build", "--release", "--manifest-path", "kei-bot/Cargo.toml"])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status();
 
     match status {
+        Ok(s) if s.success() => {
+            let bin_name = if cfg!(windows) { "kei-bot.exe" } else { "kei-bot" };
+            let local_bin = Path::new("kei-bot/target/release").join(bin_name);
+            exec_binary(&local_bin);
+        }
         Ok(s) => process::exit(s.code().unwrap_or(1)),
         Err(err) => {
             eprintln!("[Launcher] Failed to invoke cargo: {err}");
@@ -166,14 +193,44 @@ fn ensure_prebuilt_binary(asset: &str) -> Result<PathBuf, String> {
     }
 
     println!("[Launcher] Downloading prebuilt binary from GitHub Releases...");
-    download_file(&bin_url, &tmp_path)?;
+    if let Err(err) = download_file(&bin_url, &tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        if local_exists {
+            eprintln!("[Launcher] Warning: update download failed ({err}); reusing cached local binary.");
+            return Ok(bin_path);
+        }
+        return Err(err);
+    }
 
     let size = fs::metadata(&tmp_path)
         .map_err(|e| format!("Failed to inspect downloaded file: {e}"))?
         .len();
     if size < 100_000 {
         let _ = fs::remove_file(&tmp_path);
+        if local_exists {
+            eprintln!("[Launcher] Warning: downloaded binary too small ({size} bytes); reusing cached local binary.");
+            return Ok(bin_path);
+        }
         return Err(format!("Downloaded file is unexpectedly small ({size} bytes)"));
+    }
+
+    if let Some(ref rh) = remote_hash {
+        let expected = rh.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        if expected.len() == 64 && expected.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Some(actual) = compute_file_sha256(&tmp_path) {
+                if actual != expected {
+                    let _ = fs::remove_file(&tmp_path);
+                    let msg = format!(
+                        "SHA-256 mismatch (expected {expected}, got {actual})"
+                    );
+                    if local_exists {
+                        eprintln!("[Launcher] Warning: {msg}; reusing cached local binary.");
+                        return Ok(bin_path);
+                    }
+                    return Err(msg);
+                }
+            }
+        }
     }
 
     set_executable(&tmp_path)?;

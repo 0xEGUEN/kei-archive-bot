@@ -87,7 +87,11 @@ pub fn load_saved_state() -> SavedState {
             arr.iter()
                 .filter_map(|item| {
                     let host = item.get("host").and_then(Value::as_str)?.trim().to_string();
-                    let port = item.get("port").and_then(Value::as_u64)? as u16;
+                    let port = item
+                        .get("port")
+                        .and_then(Value::as_u64)
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|&p| p > 0)?;
                     let password = item.get("password").and_then(Value::as_str)?.to_string();
                     let secure = item
                         .get("secure")
@@ -128,7 +132,7 @@ pub fn load_saved_state() -> SavedState {
         default_volume: val
             .get("default_volume")
             .and_then(Value::as_u64)
-            .map(|v| (v as u16).clamp(10, 150)),
+            .map(|v| v.clamp(10, 150) as u16),
         online_status: val
             .get("online_status")
             .and_then(Value::as_str)
@@ -187,7 +191,10 @@ pub fn write_saved_state(
     if let Some(parent) = Path::new(STATE_FILE).parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(STATE_FILE, data.to_string());
+    let tmp = format!("{STATE_FILE}.tmp");
+    if fs::write(&tmp, data.to_string()).is_ok() {
+        let _ = fs::rename(&tmp, STATE_FILE);
+    }
 }
 
 fn parse_bool_env(name: &str, default: bool) -> bool {
@@ -267,15 +274,22 @@ fn parse_lavalink_nodes_env() -> Vec<LavalinkNodeConfig> {
             if parts.len() >= 3 {
                 let host = parts[0].trim();
                 let port = parts[1].trim().parse::<u16>().unwrap_or(2333);
-                let secure = if parts.len() >= 4 {
-                    matches!(
-                        parts.last().unwrap_or(&"").trim().to_ascii_lowercase().as_str(),
-                        "true" | "1" | "ssl" | "tls" | "yes"
-                    )
+                let last_lower = parts
+                    .last()
+                    .unwrap_or(&"")
+                    .trim()
+                    .to_ascii_lowercase();
+                let has_explicit_secure = parts.len() >= 4
+                    && matches!(
+                        last_lower.as_str(),
+                        "true" | "false" | "1" | "0" | "ssl" | "tls" | "yes" | "no"
+                    );
+                let secure = if has_explicit_secure {
+                    matches!(last_lower.as_str(), "true" | "1" | "ssl" | "tls" | "yes")
                 } else {
                     port == 443
                 };
-                let pass_end = if parts.len() >= 4 {
+                let pass_end = if has_explicit_secure {
                     parts.len() - 1
                 } else {
                     parts.len()

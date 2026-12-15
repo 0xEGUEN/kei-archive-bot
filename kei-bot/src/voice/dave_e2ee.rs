@@ -23,6 +23,8 @@ pub struct DaveState {
     channel_id: u64,
     session: Option<davey::DaveSession>,
     protocol_version: u16,
+    target_version: u16,
+    external_sender: Option<Vec<u8>>,
     pending_transitions: HashMap<u16, u16>,
     recognized_user_ids: HashSet<VoiceUserId>,
     state: Arc<AppState>,
@@ -44,6 +46,8 @@ impl DaveState {
             channel_id,
             session,
             protocol_version,
+            target_version: protocol_version,
+            external_sender: None,
             pending_transitions: HashMap::new(),
             recognized_user_ids,
             state,
@@ -63,12 +67,15 @@ impl DaveState {
         frame.to_vec()
     }
 
-    async fn reinit(&mut self, ws: &mut WsStream) -> Result<(), String> {
-        if let Some(version) = NonZeroU16::new(self.protocol_version) {
+    async fn reinit(&mut self, ws: &mut WsStream, version_raw: u16) -> Result<(), String> {
+        if let Some(version) = NonZeroU16::new(version_raw) {
             let key_package = if let Some(ref mut session) = self.session {
                 session
                     .reinit(version, self.user_id, self.channel_id, None)
                     .map_err(|e| format!("DAVE reinit error: {e:?}"))?;
+                if let Some(ref sender) = self.external_sender {
+                    let _ = session.set_external_sender(sender);
+                }
                 session
                     .create_key_package()
                     .map_err(|e| format!("DAVE key package error: {e:?}"))?
@@ -76,6 +83,9 @@ impl DaveState {
                 let mut session =
                     davey::DaveSession::new(version, self.user_id, self.channel_id, None)
                         .map_err(|e| format!("DAVE init error: {e:?}"))?;
+                if let Some(ref sender) = self.external_sender {
+                    let _ = session.set_external_sender(sender);
+                }
                 let kp = session
                     .create_key_package()
                     .map_err(|e| format!("DAVE key package error: {e:?}"))?;
@@ -102,8 +112,14 @@ impl DaveState {
         };
         let old_version = self.protocol_version;
         self.protocol_version = new_version;
+        self.target_version = new_version;
 
-        if transition_id > 0 && old_version == 0 && new_version != 0 {
+        if new_version == 0 {
+            if let Some(ref mut session) = self.session {
+                let _ = session.reset();
+                session.set_passthrough_mode(true, Some(10));
+            }
+        } else if transition_id > 0 && old_version == 0 && new_version != 0 {
             if let Some(ref mut session) = self.session {
                 session.set_passthrough_mode(true, Some(10));
             }
@@ -142,13 +158,14 @@ impl DaveState {
                 self.execute_transition(ev.transition_id);
             }
             VoiceEvent::DavePrepareEpoch(ev) if ev.epoch == 1 => {
-                self.protocol_version = ev.protocol_version;
-                if let Err(err) = self.reinit(ws).await {
+                self.target_version = ev.protocol_version;
+                if let Err(err) = self.reinit(ws, ev.protocol_version).await {
                     self.state
                         .log_err(format!("[Voice] Warning during DAVE epoch reinit: {err}"));
                 }
             }
             VoiceEvent::DaveMlsExternalSender(ev) => {
+                self.external_sender = Some(ev.external_sender.clone());
                 if let Some(ref mut session) = self.session {
                     if let Err(e) = session.set_external_sender(&ev.external_sender) {
                         self.state
@@ -193,13 +210,13 @@ impl DaveState {
                     .map(|s| s.process_commit(&ev.commit_message));
                 match res {
                     Some(Ok(())) if ev.transition_id != 0 => {
-                        self.pending_transitions
-                            .insert(ev.transition_id, self.protocol_version);
+                        let ver = self.target_version;
+                        self.pending_transitions.insert(ev.transition_id, ver);
                         send_json(
                             ws,
                             &VoiceEvent::from(DaveTransitionReady {
                                 transition_id: ev.transition_id,
-                                protocol_version: self.protocol_version,
+                                protocol_version: ver,
                             }),
                         )
                         .await?;
@@ -215,7 +232,7 @@ impl DaveState {
                             }),
                         )
                         .await?;
-                        self.reinit(ws).await?;
+                        self.reinit(ws, self.target_version).await?;
                     }
                     _ => {}
                 }
@@ -224,13 +241,13 @@ impl DaveState {
                 let res = self.session.as_mut().map(|s| s.process_welcome(&ev.welcome));
                 match res {
                     Some(Ok(())) if ev.transition_id != 0 => {
-                        self.pending_transitions
-                            .insert(ev.transition_id, self.protocol_version);
+                        let ver = self.target_version;
+                        self.pending_transitions.insert(ev.transition_id, ver);
                         send_json(
                             ws,
                             &VoiceEvent::from(DaveTransitionReady {
                                 transition_id: ev.transition_id,
-                                protocol_version: self.protocol_version,
+                                protocol_version: ver,
                             }),
                         )
                         .await?;
@@ -246,7 +263,7 @@ impl DaveState {
                             }),
                         )
                         .await?;
-                        self.reinit(ws).await?;
+                        self.reinit(ws, self.target_version).await?;
                     }
                     _ => {}
                 }

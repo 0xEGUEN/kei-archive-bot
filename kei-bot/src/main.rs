@@ -85,6 +85,7 @@ async fn main() {
             break;
         }
 
+        let session_start = std::time::Instant::now();
         match discord::run_gateway_session(
             Arc::clone(&state),
             http.clone(),
@@ -95,6 +96,9 @@ async fn main() {
         {
             Ok(()) => break,
             Err(err) => {
+                if session_start.elapsed() >= Duration::from_secs(60) {
+                    attempt = 0;
+                }
                 if !state.is_paused() && state.target().is_some() {
                     state.set_status(VoiceStatus::Disconnected {
                         reason: err.clone(),

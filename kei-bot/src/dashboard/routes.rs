@@ -335,7 +335,7 @@ pub fn handle_action(
                 .get("volume")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "Nilai volume tidak valid.".to_string())?;
-            let clamped = (vol as u16).clamp(10, 150);
+            let clamped = vol.clamp(10, 150) as u16;
             state.send_music(MusicCommand::SetVolume(clamped));
             Ok(format!("Volume diatur ke {clamped}%."))
         }
@@ -367,7 +367,8 @@ pub fn handle_action(
             let delta = req_json
                 .get("delta_secs")
                 .and_then(Value::as_i64)
-                .ok_or_else(|| "delta_secs tidak valid.".to_string())?;
+                .ok_or_else(|| "delta_secs tidak valid.".to_string())?
+                .clamp(-86_400, 86_400);
             state.send_music(MusicCommand::SeekRelative(delta.saturating_mul(1000)));
             Ok(format!("Seek {delta:+} detik."))
         }
@@ -389,8 +390,11 @@ pub fn handle_action(
             let idx = req_json
                 .get("index")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| "Index antrean tidak valid.".to_string())?
-                as usize;
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| "Index antrean tidak valid.".to_string())?;
+            if idx >= state.queue_snapshot().len() {
+                return Err("Urutan antrean tidak ditemukan.".to_string());
+            }
             state.send_music(MusicCommand::RemoveAt(idx));
             Ok(format!("Menghapus lagu urutan #{} dari antrean.", idx + 1))
         }
@@ -410,23 +414,31 @@ pub fn handle_action(
             Ok(msg)
         }
         "node_add" => {
-            let host = req_json
+            let raw_host = req_json
                 .get("host")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .trim()
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
+                .trim();
+            let stripped = raw_host
+                .split("://")
+                .last()
+                .unwrap_or(raw_host)
                 .trim_end_matches('/')
                 .to_string();
-            if host.is_empty() {
-                return Err("Host Lavalink tidak boleh kosong.".to_string());
+            if stripped.is_empty()
+                || stripped.contains('/')
+                || stripped.contains('@')
+                || stripped.contains(':')
+                || stripped.chars().any(char::is_whitespace)
+            {
+                return Err("Host Lavalink tidak valid (masukkan hostname/IP tanpa port atau path).".to_string());
             }
+            let host = stripped;
             let port = req_json
                 .get("port")
                 .and_then(|v| {
                     v.as_u64()
-                        .map(|n| n as u16)
+                        .and_then(|n| u16::try_from(n).ok())
                         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
                 })
                 .filter(|&p| p > 0)
@@ -450,10 +462,10 @@ pub fn handle_action(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let name = if raw_name.is_empty() {
-                format!("custom-{host}")
+            let name: String = if raw_name.is_empty() {
+                format!("custom-{host}:{port}").chars().take(60).collect()
             } else {
-                raw_name
+                raw_name.chars().take(40).collect()
             };
             state.add_custom_lavalink_node(LavalinkNodeConfig {
                 name: name.clone(),
@@ -594,6 +606,7 @@ pub fn handle_action(
                 .get("activity_type")
                 .and_then(|v| {
                     v.as_u64()
+                        .filter(|n| matches!(*n, 0 | 2 | 3 | 4 | 5))
                         .map(|n| n as u8)
                         .or_else(|| v.as_str().map(parse_activity_type))
                 })

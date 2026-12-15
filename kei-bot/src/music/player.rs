@@ -44,6 +44,7 @@ pub fn spawn_music_player(
     tokio::spawn(async move {
         let mut was_muted_before_music: Option<bool> = None;
         let mut last_played_track: Option<Track> = None;
+        let mut autoplay_failures: u8 = 0;
 
         loop {
             if *shutdown_rx.borrow() {
@@ -58,7 +59,7 @@ pub fn spawn_music_player(
 
             let Some(mut track) = next_track else {
                 // AutoPlay: queue empty + autoplay enabled + we have a previous track
-                if state.is_autoplay() {
+                if state.is_autoplay() && !state.is_paused() && autoplay_failures < 3 {
                     if let Some(prev) = last_played_track.clone() {
                         let base = if !prev.author.is_empty()
                             && !prev.author.eq_ignore_ascii_case("Unknown Artist")
@@ -68,7 +69,7 @@ pub fn spawn_music_player(
                             format!("{} mix", prev.title)
                         };
                         state.log(format!("[Music] AutoPlay mencari lagu berikutnya: {base}"));
-                        if let Ok(resolved) = lavalink::load_tracks(
+                        match lavalink::load_tracks(
                             &http,
                             &state,
                             &base,
@@ -77,17 +78,23 @@ pub fn spawn_music_player(
                         )
                         .await
                         {
-                            let candidate = match resolved {
-                                ResolvedInput::Single(t) => Some(t),
-                                ResolvedInput::Playlist { mut tracks, .. } => tracks.drain(..).next(),
-                            };
-                            if let Some(auto_track) = candidate {
-                                if auto_track.webpage_url != prev.webpage_url {
-                                    if let Ok(mut q) = state.music_queue.write() {
-                                        q.push_back(auto_track);
+                            Ok(resolved) => {
+                                let candidate = match resolved {
+                                    ResolvedInput::Single(t) => Some(t),
+                                    ResolvedInput::Playlist { mut tracks, .. } => tracks.drain(..).next(),
+                                };
+                                if let Some(auto_track) = candidate {
+                                    if auto_track.webpage_url != prev.webpage_url || auto_track.title != prev.title {
+                                        if let Ok(mut q) = state.music_queue.write() {
+                                            q.push_back(auto_track);
+                                        }
+                                        continue;
                                     }
-                                    continue;
                                 }
+                                autoplay_failures = autoplay_failures.saturating_add(1);
+                            }
+                            Err(_) => {
+                                autoplay_failures = autoplay_failures.saturating_add(1);
                             }
                         }
                     }
@@ -207,11 +214,15 @@ pub fn spawn_music_player(
                 continue;
             };
 
-            // Lazy-resolve tracks without an encoded payload (e.g. Spotify embed fallback)
+            if state.is_paused() || *shutdown_rx.borrow() {
+                continue;
+            }
+
+            // Lazy-resolve tracks without an encoded payload (e.g. Spotify embed fallback or saved playlists)
             if track.encoded.is_none() {
                 if let Some(ref lq) = track.lazy_query.clone() {
-                    state.log(format!("[Music] Resolving track via Lavalink: {}", track.title));
-                    match lavalink::load_tracks(
+                    state.log(format!("[Music] Resolving track: {}", track.title));
+                    match crate::music::resolve_input(
                         &http,
                         &state,
                         lq,
@@ -245,10 +256,15 @@ pub fn spawn_music_player(
                                 "[Music] Gagal memuat '{}': {err}",
                                 track.title
                             ));
+                            autoplay_failures = autoplay_failures.saturating_add(1);
                             continue;
                         }
                     }
                 }
+            }
+
+            if state.is_paused() || *shutdown_rx.borrow() {
+                continue;
             }
 
             let Some(encoded) = track.encoded.clone() else {
@@ -256,6 +272,7 @@ pub fn spawn_music_player(
                     "[Music] Track '{}' tidak memiliki payload Lavalink.",
                     track.title
                 ));
+                autoplay_failures = autoplay_failures.saturating_add(1);
                 continue;
             };
 
@@ -272,6 +289,9 @@ pub fn spawn_music_player(
             // Wait briefly for target guild_id and voice credentials to reach Lavalink (never leave/rejoin!)
             let mut guild_id_opt = state.guild_id();
             for _ in 0..12 {
+                if state.is_paused() || *shutdown_rx.borrow() {
+                    break;
+                }
                 if guild_id_opt.is_some()
                     && state.active_lavalink().is_some()
                     && state.is_lavalink_voice_connected()
@@ -282,8 +302,13 @@ pub fn spawn_music_player(
                 guild_id_opt = state.guild_id();
             }
 
+            if state.is_paused() || *shutdown_rx.borrow() {
+                continue;
+            }
+
             let Some(guild_id) = guild_id_opt else {
                 state.log_err("[Music] Tidak ada voice channel aktif untuk memutar musik.");
+                autoplay_failures = autoplay_failures.saturating_add(1);
                 continue;
             };
 
@@ -304,16 +329,27 @@ pub fn spawn_music_player(
             if let Err(err) = lavalink::play_track(&http, &state, guild_id, &encoded, volume).await
             {
                 state.log_err(format!("[Music] Lavalink play error: {err}"));
+                autoplay_failures = autoplay_failures.saturating_add(1);
                 continue;
             }
+            autoplay_failures = 0;
             sync_music_panel(&http, &state).await;
 
             let mut stopped = false;
             let mut skipped = false;
             let mut went_back = false;
             let mut track_failed = false;
+            let mut node_disconnected = false;
+            let mut exception_seen_at: Option<tokio::time::Instant> = None;
 
             loop {
+                let exception_timeout = async {
+                    if let Some(at) = exception_seen_at {
+                        tokio::time::sleep_until(at + Duration::from_millis(1500)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
@@ -322,13 +358,22 @@ pub fn spawn_music_player(
                             break;
                         }
                     }
+                    _ = exception_timeout => {
+                        break;
+                    }
                     ev = lavalink_event_rx.recv() => {
                         match ev {
-                            Some(LavalinkEvent::TrackStart) => {
+                            Some(LavalinkEvent::TrackStart { encoded: ev_enc }) => {
+                                if ev_enc.as_deref().is_some_and(|e| e != encoded) {
+                                    continue;
+                                }
                                 state.set_track_position(0);
                                 sync_music_panel(&http, &state).await;
                             }
-                            Some(LavalinkEvent::TrackEnd { reason }) => {
+                            Some(LavalinkEvent::TrackEnd { reason, encoded: ev_enc }) => {
+                                if ev_enc.as_deref().is_some_and(|e| e != encoded) {
+                                    continue;
+                                }
                                 if reason == "replaced" {
                                     // Replaced by a new track call, ignore
                                     continue;
@@ -342,9 +387,26 @@ pub fn spawn_music_player(
                                 }
                                 break;
                             }
-                            Some(LavalinkEvent::TrackException { message }) => {
+                            Some(LavalinkEvent::TrackException { message, encoded: ev_enc }) => {
+                                if ev_enc.as_deref().is_some_and(|e| e != encoded) {
+                                    continue;
+                                }
                                 track_failed = true;
                                 state.log_err(format!("[Music] Track error: {message}"));
+                                // Wait briefly for paired TrackEndEvent so it doesn't abort the next track
+                                exception_seen_at = Some(tokio::time::Instant::now());
+                            }
+                            Some(LavalinkEvent::TrackStuck { encoded: ev_enc }) => {
+                                if ev_enc.as_deref().is_some_and(|e| e != encoded) {
+                                    continue;
+                                }
+                                track_failed = true;
+                                let _ = lavalink::stop_player(&http, &state, guild_id).await;
+                                break;
+                            }
+                            Some(LavalinkEvent::NodeDisconnected) => {
+                                node_disconnected = true;
+                                state.log_err("[Music] Lavalink node disconnected mid-track, menunggu failover...");
                                 break;
                             }
                             None => break,
@@ -459,9 +521,12 @@ pub fn spawn_music_player(
                                 let cur = state.current_position_ms() as i64;
                                 let max_ms = track
                                     .duration_secs
-                                    .map(|s| s.saturating_mul(1000) as i64)
+                                    .map(|s| s.saturating_mul(1000).min(i64::MAX as u64) as i64)
                                     .unwrap_or(i64::MAX);
-                                let next = (cur + delta_ms).clamp(0, (max_ms - 500).max(0)) as u64;
+                                let next = cur
+                                    .saturating_add(delta_ms)
+                                    .clamp(0, max_ms.saturating_sub(500).max(0))
+                                    as u64;
                                 if lavalink::seek_player(&http, &state, guild_id, next).await.is_ok() {
                                     state.set_track_position(next);
                                     state.log(format!("[Music] Seeked to {}s.", next / 1000));
@@ -494,15 +559,23 @@ pub fn spawn_music_player(
                 }
             }
 
+            if node_disconnected && !stopped && !state.is_paused() {
+                if let Ok(mut q) = state.music_queue.write() {
+                    q.push_front(track);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+
             if track_failed
                 && !stopped
                 && !skipped
                 && !went_back
-                && (track.webpage_url.contains("youtube.com")
-                    || track.webpage_url.contains("youtu.be"))
+                && !track.webpage_url.contains("soundcloud.com")
+                && !track.webpage_url.contains("deezer.com")
             {
                 state.log(format!(
-                    "[Music] YouTube dibatasi/gagal untuk '{}', mencoba fallback SoundCloud/Deezer...",
+                    "[Music] Stream gagal untuk '{}', mencoba fallback SoundCloud/Deezer...",
                     track.title
                 ));
                 if let Some(alt) = lavalink::search_alternative_source(
@@ -522,12 +595,12 @@ pub fn spawn_music_player(
                 }
             }
 
-            if !went_back {
+            if !went_back && !track_failed {
                 state.push_history(track.clone());
                 last_played_track = Some(track.clone());
             }
 
-            if !stopped && !went_back {
+            if !stopped && !went_back && !track_failed {
                 let loop_mode = state.loop_mode();
                 if loop_mode == 1 && !skipped {
                     if let Ok(mut q) = state.music_queue.write() {

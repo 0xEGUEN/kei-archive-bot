@@ -10,14 +10,29 @@ use crate::{
 };
 
 pub fn is_spotify_url(query: &str) -> bool {
-    let lower = query.to_ascii_lowercase();
-    lower.contains("open.spotify.com/")
-        || lower.contains("spotify.link/")
-        || lower.contains("spoti.fi/")
-        || lower.contains("spotify.app.link/")
+    let trimmed = query.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "open.spotify.com" | "spotify.link" | "spoti.fi" | "spotify.app.link"
+    )
 }
 
 fn parse_spotify_kind_and_id(url: &str) -> Option<(&'static str, String)> {
+    if !is_spotify_url(url) {
+        return None;
+    }
     let clean = url
         .split('?')
         .next()
@@ -36,7 +51,7 @@ fn parse_spotify_kind_and_id(url: &str) -> Option<(&'static str, String)> {
         if let Some(k) = kind {
             if let Some(id) = segments.get(i + 1) {
                 let id_clean = id.trim();
-                if !id_clean.is_empty() {
+                if !id_clean.is_empty() && id_clean.chars().all(|c| c.is_ascii_alphanumeric()) {
                     return Some((k, id_clean.to_string()));
                 }
             }
@@ -65,6 +80,9 @@ pub async fn resolve_spotify_input(
     let mut final_url = raw_url.to_string();
 
     if parse_spotify_kind_and_id(&final_url).is_none() {
+        if !is_spotify_url(&final_url) {
+            return Err("Link Spotify tidak valid.".to_string());
+        }
         if let Ok(Ok(r)) = timeout(
             Duration::from_secs(12),
             http.get(&final_url)
@@ -83,7 +101,7 @@ pub async fn resolve_spotify_input(
     })?;
 
     let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
-    let html = timeout(
+    let resp = timeout(
         Duration::from_secs(15),
         http.get(&embed_url)
             .header("User-Agent", "Mozilla/5.0")
@@ -91,10 +109,11 @@ pub async fn resolve_spotify_input(
     )
     .await
     .map_err(|_| "Timeout saat mengambil metadata Spotify".to_string())?
-    .map_err(|e| format!("Gagal mengakses Spotify: {e}"))?
-    .text()
-    .await
-    .map_err(|e| format!("Gagal membaca halaman Spotify: {e}"))?;
+    .map_err(|e| format!("Gagal mengakses Spotify: {e}"))?;
+    let html = timeout(Duration::from_secs(12), resp.text())
+        .await
+        .map_err(|_| "Timeout saat membaca halaman Spotify".to_string())?
+        .map_err(|e| format!("Gagal membaca halaman Spotify: {e}"))?;
 
     let next_data = extract_next_data_json(&html);
     let entity = next_data
@@ -121,15 +140,18 @@ pub async fn resolve_spotify_input(
                     .unwrap_or_default();
                 (name, artist_list.join(", "))
             } else {
-                let oembed_url = format!("https://open.spotify.com/oembed?url={final_url}");
-                let title = match http.get(&oembed_url).send().await {
-                    Ok(r) => r
-                        .json::<Value>()
+                let oembed_url = format!(
+                    "https://open.spotify.com/oembed?url={}",
+                    lavalink::url_encode(&final_url)
+                );
+                let title = match timeout(Duration::from_secs(10), http.get(&oembed_url).send()).await {
+                    Ok(Ok(r)) => timeout(Duration::from_secs(8), r.json::<Value>())
                         .await
                         .ok()
+                        .and_then(Result::ok)
                         .and_then(|v| v.get("title").and_then(Value::as_str).map(String::from))
                         .unwrap_or_default(),
-                    Err(_) => String::new(),
+                    _ => String::new(),
                 };
                 (title, String::new())
             };
@@ -204,11 +226,19 @@ pub async fn resolve_spotify_input(
                     format!("{artist} - {title} audio")
                 };
 
+                let item_url = item
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .and_then(|u| u.strip_prefix("spotify:track:"))
+                    .filter(|tid| !tid.is_empty() && tid.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .map(|tid| format!("https://open.spotify.com/track/{tid}"))
+                    .unwrap_or_else(|| final_url.clone());
+
                 tracks.push(Track {
                     title,
                     author: display_author,
                     thumbnail: None,
-                    webpage_url: final_url.clone(),
+                    webpage_url: item_url,
                     encoded: None,
                     lazy_query: Some(search_q),
                     duration_secs: dur_secs,

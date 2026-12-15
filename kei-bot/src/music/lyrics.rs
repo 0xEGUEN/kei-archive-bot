@@ -18,11 +18,13 @@ pub struct LyricsResult {
 
 fn clean_song_query(raw: &str) -> String {
     let mut s = raw.split('|').next().unwrap_or(raw).to_string();
-    // Remove common bracketed video/audio noise
+    // Remove common bracketed video/audio noise (UTF-8 char-boundary safe)
     for (open, close) in [('(', ')'), ('[', ']'), ('【', '】')] {
-        while let (Some(i), Some(j)) = (s.find(open), s.find(close)) {
-            if j > i {
-                s.replace_range(i..=j, " ");
+        while let Some(i) = s.find(open) {
+            let after_open = i + open.len_utf8();
+            if let Some(rel_j) = s[after_open..].find(close) {
+                let end = after_open + rel_j + close.len_utf8();
+                s.replace_range(i..end, " ");
             } else {
                 break;
             }
@@ -71,19 +73,45 @@ fn strip_synced_timestamps(synced: &str) -> String {
 fn paginate_lyrics(text: &str) -> Vec<String> {
     let mut pages = Vec::new();
     let mut current = String::new();
+    let mut current_chars: usize = 0;
 
-    for line in text.lines() {
-        let addition = if current.is_empty() {
-            line.to_string()
+    for raw_line in text.lines() {
+        // Split oversized single lines safely on Unicode char boundaries
+        let mut remaining = raw_line;
+        while remaining.chars().count() > MAX_CHARS_PER_PAGE {
+            let split_byte = remaining
+                .char_indices()
+                .nth(MAX_CHARS_PER_PAGE)
+                .map(|(b, _)| b)
+                .unwrap_or(remaining.len());
+            let chunk = &remaining[..split_byte];
+            if !current.trim().is_empty() {
+                pages.push(current.trim().to_string());
+                current.clear();
+                current_chars = 0;
+            }
+            pages.push(chunk.trim().to_string());
+            remaining = &remaining[split_byte..];
+        }
+
+        let line = remaining;
+        let line_chars = line.chars().count();
+        let extra_chars = if current.is_empty() {
+            line_chars
         } else {
-            format!("\n{line}")
+            1 + line_chars
         };
 
-        if !current.is_empty() && current.len() + addition.len() > MAX_CHARS_PER_PAGE {
+        if !current.is_empty() && current_chars + extra_chars > MAX_CHARS_PER_PAGE {
             pages.push(current.trim().to_string());
             current = line.to_string();
+            current_chars = line_chars;
         } else {
-            current.push_str(&addition);
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+            current_chars += extra_chars;
         }
     }
 

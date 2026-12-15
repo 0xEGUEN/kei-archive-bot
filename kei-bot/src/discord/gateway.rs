@@ -106,7 +106,13 @@ struct ActiveVoiceTask {
 impl ActiveVoiceTask {
     async fn stop(self) {
         let _ = self.cancel_tx.send(true);
-        let _ = self.handle.await;
+        let mut handle = self.handle;
+        if tokio::time::timeout(Duration::from_millis(600), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+        }
     }
 }
 
@@ -258,6 +264,12 @@ pub async fn run_gateway_session(
             }
 
             _ = sleep_until(next_heartbeat) => {
+                if last_heartbeat_sent.is_some() {
+                    if let Some(old) = active_voice.take() {
+                        old.stop().await;
+                    }
+                    return Err("Discord Gateway heartbeat ACK timeout (zombied connection)".to_string());
+                }
                 send_payload(&mut ws, &json!({ "op": 1, "d": last_seq })).await?;
                 last_heartbeat_sent = Some(Instant::now());
                 next_heartbeat = Instant::now() + heartbeat_interval;
@@ -314,6 +326,15 @@ pub async fn run_gateway_session(
                     }
                     BotCommand::SetTarget { guild_id: new_gid, channel_id: new_ch } => {
                         let prev_gid = state.guild_id();
+                        let prev_ch = state.channel_id();
+                        let was_paused = state.is_paused();
+                        if prev_gid == Some(new_gid)
+                            && prev_ch == Some(new_ch)
+                            && !was_paused
+                            && matches!(state.get_status(), VoiceStatus::Connected { .. })
+                        {
+                            continue;
+                        }
                         state.target_guild_id.store(new_gid, Ordering::Relaxed);
                         state.target_channel_id.store(new_ch, Ordering::Relaxed);
                         state.paused.store(false, Ordering::Relaxed);
@@ -325,8 +346,14 @@ pub async fn run_gateway_session(
                         }
                         if let Some(old_gid) = prev_gid {
                             if old_gid != new_gid {
+                                state.send_music(crate::state::MusicCommand::Stop);
                                 lavalink::destroy_player(&http, &state, old_gid).await;
                                 let _ = send_voice_state(&mut ws, old_gid, None, false, false).await;
+                            } else if !was_paused {
+                                // Intra-guild channel switch: disconnect cleanly first so Discord sends a fresh VOICE_SERVER_UPDATE
+                                ignore_null_voice_until = Some(Instant::now() + Duration::from_secs(3));
+                                let _ = send_voice_state(&mut ws, new_gid, None, state.is_muted(), state.is_deafened()).await;
+                                tokio::time::sleep(Duration::from_millis(250)).await;
                             }
                         }
                         state.set_lavalink_voice_connected(false);
@@ -437,6 +464,11 @@ pub async fn run_gateway_session(
                     if let Some((gid, ch)) = state.target() {
                         state.set_status(VoiceStatus::Connecting);
                         state.log(format!("[Voice] Requesting join to channel {ch} in guild {gid}..."));
+                        if pending.token.is_none() || pending.endpoint.is_none() {
+                            ignore_null_voice_until = Some(Instant::now() + Duration::from_secs(3));
+                            let _ = send_voice_state(&mut ws, gid, None, state.is_muted(), state.is_deafened()).await;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
                         send_voice_state(&mut ws, gid, Some(ch), state.is_muted(), state.is_deafened()).await?;
                     }
                 }
@@ -567,14 +599,32 @@ pub async fn run_gateway_session(
                                             });
                                         }
                                     }
+                                    "GUILD_UPDATE" => {
+                                        crate::discord::guild_cache::ingest_guild_update(&state, d);
+                                    }
+                                    "GUILD_DELETE" => {
+                                        crate::discord::guild_cache::ingest_guild_delete(&state, d);
+                                    }
+                                    "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
+                                        crate::discord::guild_cache::ingest_guild_role_upsert(&state, d);
+                                    }
+                                    "GUILD_ROLE_DELETE" => {
+                                        crate::discord::guild_cache::ingest_guild_role_delete(&state, d);
+                                    }
                                     "VOICE_STATE_UPDATE" => {
                                         let uid = d.get("user_id").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
                                         let gid = d.get("guild_id").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
                                         let ch_opt = d.get("channel_id").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
+                                        let is_bot_user = d
+                                            .pointer("/member/user/bot")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
 
                                         if let (Some(g), Some(u)) = (gid, uid) {
                                             if let Ok(mut user_vc) = state.user_voice_channels.write() {
-                                                if let Some(c) = ch_opt {
+                                                if is_bot_user {
+                                                    user_vc.remove(&(g, u));
+                                                } else if let Some(c) = ch_opt {
                                                     user_vc.insert((g, u), c);
                                                 } else {
                                                     user_vc.remove(&(g, u));

@@ -483,11 +483,20 @@ pub fn build_node_panel(state: &AppState) -> Value {
         ),
     };
 
+    let mut seen_values = std::collections::HashSet::new();
+    let mut default_marked = false;
     let options: Vec<Value> = nodes
         .iter()
-        .take(25)
-        .map(|n| {
-            let is_cur = active.as_ref().map(|a| a.name == n.name).unwrap_or(false);
+        .filter_map(|n| {
+            let value: String = n.name.chars().take(100).collect();
+            if value.is_empty() || !seen_values.insert(value.to_ascii_lowercase()) {
+                return None;
+            }
+            let is_cur = !default_marked
+                && active.as_ref().map(|a| a.name == n.name).unwrap_or(false);
+            if is_cur {
+                default_marked = true;
+            }
             let is_custom = custom_nodes
                 .iter()
                 .any(|c| c.host.eq_ignore_ascii_case(&n.host) && c.port == n.port);
@@ -497,13 +506,23 @@ pub fn build_node_panel(state: &AppState) -> Value {
             } else {
                 format!("{prefix}{}", n.name)
             };
-            json!({
+            let desc: String = format!(
+                "{}:{} ({})",
+                n.host,
+                n.port,
+                if n.secure { "SSL" } else { "HTTP" }
+            )
+            .chars()
+            .take(100)
+            .collect();
+            Some(json!({
                 "label": label.chars().take(100).collect::<String>(),
-                "value": n.name,
-                "description": format!("{}:{} ({})", n.host, n.port, if n.secure { "SSL" } else { "HTTP" }),
+                "value": value,
+                "description": desc,
                 "default": is_cur
-            })
+            }))
         })
+        .take(25)
         .collect();
 
     let mut components = vec![json!({
@@ -614,6 +633,8 @@ pub fn build_queue_embed(state: &AppState) -> Value {
             desc.push_str(&format!("*...dan {} lagu lainnya*", queue.len() - 10));
         }
     }
+
+    let desc: String = desc.chars().take(4000).collect();
 
     json!({
         "embeds": [
@@ -916,6 +937,13 @@ pub fn build_voice_panel(state: &AppState) -> Value {
             }
         }
         None => "*Tidak ada musik — pakai `/play <judul>` atau `@Bot play <judul>`*".to_string(),
+    };
+
+    let music_display: String = music_display.chars().take(1000).collect();
+    let detail: String = if detail.trim().is_empty() {
+        "-".to_string()
+    } else {
+        detail.chars().take(1000).collect()
     };
 
     let join_label = if paused || !has_target {

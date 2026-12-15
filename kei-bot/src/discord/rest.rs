@@ -56,6 +56,19 @@ pub async fn fetch_application_owners(http: &Client, state: &Arc<AppState>) {
     }
     if let Some(members) = val.pointer("/team/members").and_then(Value::as_array) {
         for m in members {
+            let accepted = m
+                .get("membership_state")
+                .and_then(Value::as_u64)
+                .map(|s| s == 2)
+                .unwrap_or(false);
+            let role_ok = m
+                .get("role")
+                .and_then(Value::as_str)
+                .map(|r| matches!(r, "admin" | "developer"))
+                .unwrap_or(true);
+            if !accepted || !role_ok {
+                continue;
+            }
             if let Some(id) = m
                 .pointer("/user/id")
                 .and_then(Value::as_str)
@@ -162,7 +175,9 @@ pub fn user_can_control_message(state: &AppState, guild_id: u64, msg: &Value) ->
     (effective_perms & ALLOWED_PERMS_MASK) != 0
 }
 
-pub fn ensure_voice_for_play(state: &AppState, guild_id: Option<u64>, user_id: Option<u64>) {
+/// Ensures the bot has (or is connecting to) a voice channel for playback.
+/// Returns `true` if a target already exists or a join/target command was dispatched.
+pub fn ensure_voice_for_play(state: &AppState, guild_id: Option<u64>, user_id: Option<u64>) -> bool {
     if state.target().is_none() || state.is_paused() {
         if let (Some(gid), Some(uid)) = (guild_id, user_id) {
             if let Some(ch) = state.user_voice_channel(gid, uid) {
@@ -170,13 +185,15 @@ pub fn ensure_voice_for_play(state: &AppState, guild_id: Option<u64>, user_id: O
                     guild_id: gid,
                     channel_id: ch,
                 });
-                return;
+                return true;
             }
         }
         if state.target().is_some() && state.is_paused() {
             state.send_cmd(BotCommand::JoinOrReconnect);
+            return true;
         }
     }
+    state.target().is_some()
 }
 
 pub async fn refresh_guild_voice_channels(http: &Client, state: &Arc<AppState>, guild_id: u64) {
@@ -295,7 +312,19 @@ pub async fn edit_original_interaction(
     payload: Value,
 ) -> Option<(u64, u64)> {
     let url = format!("{DISCORD_API}/webhooks/{app_id}/{interaction_token}/messages/@original");
-    let resp = http.patch(&url).json(&payload).send().await.ok()?;
+    let resp = match http.patch(&url).json(&payload).send().await {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("[Discord UI] edit_original_interaction request error: {err}");
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        eprintln!("[Discord UI] edit_original_interaction failed ({status}): {body}");
+        return None;
+    }
     let val = resp.json::<Value>().await.ok()?;
     let ch_id = val.get("channel_id")?.as_str()?.parse::<u64>().ok()?;
     let msg_id = val.get("id")?.as_str()?.parse::<u64>().ok()?;

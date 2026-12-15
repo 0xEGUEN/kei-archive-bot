@@ -137,10 +137,10 @@ async fn handle_slash_command(
                 return;
             }
 
-            ensure_voice_for_play(state, guild_id, user_id);
+            let voice_ready = ensure_voice_for_play(state, guild_id, user_id);
             let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
 
-            if state.target().is_none() {
+            if !voice_ready {
                 edit_original_interaction(
                     http,
                     app_id,
@@ -466,8 +466,11 @@ async fn handle_slash_command(
                 Ok((is_rel, secs)) => {
                     let target_secs = if is_rel {
                         let cur_s = (state.current_position_ms() / 1000) as i64;
-                        let max_s = cur.duration_secs.unwrap_or(u64::MAX) as i64;
-                        (cur_s + secs).clamp(0, max_s) as u64
+                        let max_s = cur
+                            .duration_secs
+                            .map(|d| d.min(i64::MAX as u64) as i64)
+                            .unwrap_or(i64::MAX);
+                        cur_s.saturating_add(secs).clamp(0, max_s) as u64
                     } else {
                         secs.max(0) as u64
                     };
@@ -516,29 +519,46 @@ async fn handle_slash_command(
                 }
             }
             match action.as_str() {
-                "save" => match state.save_current_playlist(&pl_name, username) {
-                    Ok((saved_name, count)) => {
+                "save" => {
+                    if state.get_playlist_by_name(&pl_name).is_some()
+                        && !user_can_control_interaction(state, interaction)
+                    {
                         let _ = send_interaction_callback(
                             http,
                             id,
                             token,
                             json!({
                                 "type": 4,
-                                "data": { "content": format!("💾 Playlist **`{saved_name}`** berhasil disimpan (**{count} lagu**)! Pakai `/playlist` untuk memutarnya kapan saja.") }
+                                "data": { "content": "🔒 Playlist dengan nama tersebut sudah ada. Hanya Owner / Admin / Manage Channels yang boleh menimpanya.", "flags": 64 }
                             }),
                         )
                         .await;
+                        return;
                     }
-                    Err(err) => {
-                        let _ = send_interaction_callback(
-                            http,
-                            id,
-                            token,
-                            json!({ "type": 4, "data": { "content": format!("❌ {err}"), "flags": 64 } }),
-                        )
-                        .await;
+                    match state.save_current_playlist(&pl_name, username) {
+                        Ok((saved_name, count)) => {
+                            let _ = send_interaction_callback(
+                                http,
+                                id,
+                                token,
+                                json!({
+                                    "type": 4,
+                                    "data": { "content": format!("💾 Playlist **`{saved_name}`** berhasil disimpan (**{count} lagu**)! Pakai `/playlist` untuk memutarnya kapan saja.") }
+                                }),
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            let _ = send_interaction_callback(
+                                http,
+                                id,
+                                token,
+                                json!({ "type": 4, "data": { "content": format!("❌ {err}"), "flags": 64 } }),
+                            )
+                            .await;
+                        }
                     }
-                },
+                }
                 "load" => {
                     let Some(pl) = state.get_playlist_by_name(&pl_name) else {
                         let _ = send_interaction_callback(
@@ -553,8 +573,7 @@ async fn handle_slash_command(
                         .await;
                         return;
                     };
-                    ensure_voice_for_play(state, guild_id, user_id);
-                    if state.target().is_none() {
+                    if !ensure_voice_for_play(state, guild_id, user_id) {
                         let _ = send_interaction_callback(
                             http,
                             id,
@@ -780,8 +799,7 @@ async fn handle_component(
         };
         track.requested_by = username;
         track.requested_by_id = user_id;
-        ensure_voice_for_play(state, guild_id, user_id);
-        if state.target().is_none() {
+        if !ensure_voice_for_play(state, guild_id, user_id) {
             let _ = send_interaction_callback(
                 http,
                 id,
@@ -886,8 +904,7 @@ async fn handle_component(
                     .await;
                     return;
                 };
-                ensure_voice_for_play(state, guild_id, user_id);
-                if state.target().is_none() {
+                if !ensure_voice_for_play(state, guild_id, user_id) {
                     let _ = send_interaction_callback(
                         http,
                         id,
@@ -1052,9 +1069,7 @@ async fn handle_component(
     if custom_id.starts_with("node:") {
         match custom_id {
             "node:add_modal" => {
-                if !user_is_owner_or_admin(state, interaction)
-                    && !user_can_control_interaction(state, interaction)
-                {
+                if !user_is_owner_or_admin(state, interaction) {
                     let _ = send_interaction_callback(
                         http,
                         id,
@@ -1062,7 +1077,7 @@ async fn handle_component(
                         json!({
                             "type": 4,
                             "data": {
-                                "content": "🔒 Hanya Owner / Admin / Manage Channels yang boleh menambahkan custom node.",
+                                "content": "🔒 Hanya Owner / Administrator yang boleh menambahkan custom node.",
                                 "flags": 64
                             }
                         }),
@@ -1074,9 +1089,7 @@ async fn handle_component(
                 return;
             }
             "node:clear_custom" => {
-                if !user_is_owner_or_admin(state, interaction)
-                    && !user_can_control_interaction(state, interaction)
-                {
+                if !user_is_owner_or_admin(state, interaction) {
                     let _ = send_interaction_callback(
                         http,
                         id,
@@ -1084,7 +1097,7 @@ async fn handle_component(
                         json!({
                             "type": 4,
                             "data": {
-                                "content": "🔒 Hanya Owner / Admin yang boleh menghapus custom node.",
+                                "content": "🔒 Hanya Owner / Administrator yang boleh menghapus custom node.",
                                 "flags": 64
                             }
                         }),
@@ -1100,10 +1113,42 @@ async fn handle_component(
                 }
             }
             "node:next" => {
+                if !user_is_owner_or_admin(state, interaction) {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": {
+                                "content": "🔒 Hanya Owner / Administrator yang boleh mengganti node Lavalink.",
+                                "flags": 64
+                            }
+                        }),
+                    )
+                    .await;
+                    return;
+                }
                 state.request_lavalink_node(None);
                 tokio::time::sleep(Duration::from_millis(900)).await;
             }
             "node:select" => {
+                if !user_is_owner_or_admin(state, interaction) {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": {
+                                "content": "🔒 Hanya Owner / Administrator yang boleh mengganti node Lavalink.",
+                                "flags": 64
+                            }
+                        }),
+                    )
+                    .await;
+                    return;
+                }
                 if let Some(chosen) = interaction
                     .pointer("/data/values/0")
                     .and_then(Value::as_str)
@@ -1122,17 +1167,25 @@ async fn handle_component(
     }
 
     if custom_id.starts_with("mp:") {
-        if let (Some(ch), Some(mid)) = (
-            interaction
-                .get("channel_id")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<u64>().ok()),
-            interaction
-                .pointer("/message/id")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<u64>().ok()),
-        ) {
-            state.set_music_panel_target(ch, mid);
+        let is_ephemeral = (interaction
+            .pointer("/message/flags")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            & 64)
+            != 0;
+        if !is_ephemeral {
+            if let (Some(ch), Some(mid)) = (
+                interaction
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok()),
+                interaction
+                    .pointer("/message/id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                state.set_music_panel_target(ch, mid);
+            }
         }
 
         if custom_id == "mp:queue" {
@@ -1335,6 +1388,21 @@ async fn handle_modal_submit(
         .unwrap_or("");
     if custom_id == "pl:save_submit" {
         let name = extract_modal_field(interaction, "name");
+        if state.get_playlist_by_name(&name).is_some()
+            && !user_can_control_interaction(state, interaction)
+        {
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({
+                    "type": 4,
+                    "data": { "content": "🔒 Playlist dengan nama tersebut sudah ada. Hanya Owner / Admin / Manage Channels yang boleh menimpanya.", "flags": 64 }
+                }),
+            )
+            .await;
+            return;
+        }
         match state.save_current_playlist(&name, username) {
             Ok((saved_name, count)) => {
                 let mut panel = build_playlist_panel(state);
@@ -1363,6 +1431,22 @@ async fn handle_modal_submit(
         return;
     }
     if custom_id != "node:add_submit" {
+        return;
+    }
+    if !user_is_owner_or_admin(state, interaction) {
+        let _ = send_interaction_callback(
+            http,
+            id,
+            token,
+            json!({
+                "type": 4,
+                "data": {
+                    "content": "🔒 Hanya Owner / Administrator yang boleh menambahkan custom node.",
+                    "flags": 64
+                }
+            }),
+        )
+        .await;
         return;
     }
 
@@ -1410,7 +1494,11 @@ async fn handle_modal_submit(
         .trim_matches('\'')
         .to_string();
 
-    if host.is_empty() || password.is_empty() {
+    let host_invalid = host.is_empty()
+        || host.contains('@')
+        || host.contains(':')
+        || host.chars().any(char::is_whitespace);
+    if host_invalid || password.is_empty() {
         let _ = send_interaction_callback(
             http,
             id,
@@ -1418,7 +1506,7 @@ async fn handle_modal_submit(
             json!({
                 "type": 4,
                 "data": {
-                    "content": "❌ Host dan Password tidak boleh kosong.",
+                    "content": "❌ Host (tanpa port/spasi) dan Password tidak boleh kosong atau tidak valid.",
                     "flags": 64
                 }
             }),
@@ -1433,8 +1521,8 @@ async fn handle_modal_submit(
         _ => port == 443,
     };
 
-    let name = if raw_label.is_empty() {
-        format!("custom-{host}:{port}")
+    let name: String = if raw_label.is_empty() {
+        format!("custom-{host}:{port}").chars().take(60).collect()
     } else {
         raw_label.chars().take(40).collect()
     };

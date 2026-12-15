@@ -41,9 +41,11 @@ pub struct LavalinkSession {
 
 #[derive(Clone, Debug)]
 pub enum LavalinkEvent {
-    TrackStart,
-    TrackEnd { reason: String },
-    TrackException { message: String },
+    TrackStart { encoded: Option<String> },
+    TrackEnd { reason: String, encoded: Option<String> },
+    TrackException { message: String, encoded: Option<String> },
+    TrackStuck { encoded: Option<String> },
+    NodeDisconnected,
 }
 
 #[derive(Clone, Debug)]
@@ -852,21 +854,22 @@ pub fn format_mm_ss(secs: u64) -> String {
 /// Parses timestamps like `90`, `1:30`, `1:02:05`, `1m30s`, `+15`, `-15`.
 /// Returns `Ok((is_relative, signed_seconds))`.
 pub fn parse_seek_input(raw: &str) -> Result<(bool, i64), String> {
+    const MAX_SEEK_SECS: u64 = 86_400 * 30;
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
         return Err("Masukkan waktu tujuan, contoh: `1:30`, `90`, `+15`, atau `-15`.".to_string());
     }
 
     if let Some(rest) = trimmed.strip_prefix('+') {
-        let secs = parse_absolute_secs(rest)?;
+        let secs = parse_absolute_secs(rest)?.min(MAX_SEEK_SECS);
         return Ok((true, secs as i64));
     }
     if let Some(rest) = trimmed.strip_prefix('-') {
-        let secs = parse_absolute_secs(rest)?;
+        let secs = parse_absolute_secs(rest)?.min(MAX_SEEK_SECS);
         return Ok((true, -(secs as i64)));
     }
 
-    let secs = parse_absolute_secs(&trimmed)?;
+    let secs = parse_absolute_secs(&trimmed)?.min(MAX_SEEK_SECS);
     Ok((false, secs as i64))
 }
 

@@ -107,8 +107,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         .or_else(|| cleaned.strip_prefix("P "))
     {
         let query = rest.trim();
-        ensure_voice_for_play(&state, Some(guild_id), author_id);
-        if state.target().is_none() {
+        if !ensure_voice_for_play(&state, Some(guild_id), author_id) {
             send_channel_reply(
                 &http,
                 &state,
@@ -323,8 +322,11 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
             Ok((is_rel, secs)) => {
                 let target_secs = if is_rel {
                     let cur_s = (state.current_position_ms() / 1000) as i64;
-                    let max_s = cur.duration_secs.unwrap_or(u64::MAX) as i64;
-                    (cur_s + secs).clamp(0, max_s) as u64
+                    let max_s = cur
+                        .duration_secs
+                        .map(|d| d.min(i64::MAX as u64) as i64)
+                        .unwrap_or(i64::MAX);
+                    cur_s.saturating_add(secs).clamp(0, max_s) as u64
                 } else {
                     secs.max(0) as u64
                 };
@@ -448,9 +450,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         cleaned_lower.as_str(),
         "resetcmd" | "reset" | "sync" | "synccmd" | "resync"
     ) {
-        let is_owner = state.is_bot_owner(author_id)
-            || (state.config.owner_id.is_none()
-                && user_can_control_message(&state, guild_id, &msg));
+        let is_owner = crate::discord::admin::user_is_owner_or_admin_message(&state, guild_id, &msg);
 
         if !is_owner {
             send_channel_reply(
@@ -506,7 +506,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         }
 
         match verify_voice_channel(&http, &state, mentioned_ch_id).await {
-            Some((ch_guild_id, kind)) if kind == 2 || kind == 13 => {
+            Some((ch_guild_id, kind)) if (kind == 2 || kind == 13) && ch_guild_id == guild_id => {
                 state.send_cmd(BotCommand::SetTarget {
                     guild_id: ch_guild_id,
                     channel_id: mentioned_ch_id,
@@ -514,6 +514,17 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
                 tokio::time::sleep(Duration::from_millis(220)).await;
                 send_channel_reply(&http, &state, channel_id, message_id, build_voice_panel(&state))
                     .await;
+                return;
+            }
+            Some((ch_guild_id, _)) if ch_guild_id != guild_id => {
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({ "content": "🔒 Channel tersebut berada di server lain." }),
+                )
+                .await;
                 return;
             }
             Some(_) => {

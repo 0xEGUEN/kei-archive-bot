@@ -841,8 +841,8 @@
                 <input type="text" id="nodeHost" placeholder="Host (contoh: lava.example.com)" />
               </div>
               <div class="channel-row" style="margin-top:0;">
-                <input type="number" id="nodePort" placeholder="Port (443 / 2333)" value="443" style="flex:0 1 120px;" />
-                <input type="text" id="nodePass" placeholder="Password node" />
+                <input type="number" id="nodePort" min="1" max="65535" placeholder="Port (443 / 2333)" value="443" style="flex:0 1 120px;" />
+                <input type="password" id="nodePass" placeholder="Password node" />
                 <label class="checkbox-label">
                   <input type="checkbox" id="nodeSecure" checked /> SSL
                 </label>
@@ -1009,18 +1009,26 @@
       const h = location.hash.replace("#", "");
       if (VALID_PAGES.includes(h)) switchPage(h, false);
     });
-    const initHash = location.hash.replace("#", "");
-    if (VALID_PAGES.includes(initHash)) switchPage(initHash, false);
 
     // --- Auth & Toast ---
     let savedPassword = localStorage.getItem("kei_web_pw") || "";
     const pwInput = document.getElementById("passwordInput");
     if (savedPassword) pwInput.value = savedPassword;
 
+    function safeHttpUrl(raw) {
+      if (!raw || typeof raw !== "string") return null;
+      try {
+        const u = new URL(raw);
+        if (u.protocol === "http:" || u.protocol === "https:") return u.href;
+      } catch (_) {}
+      return null;
+    }
+
     function savePassword() {
       savedPassword = pwInput.value.trim();
       localStorage.setItem("kei_web_pw", savedPassword);
       setToast("Password disimpan di browser.", "ok");
+      refreshStatus();
     }
 
     let toastTimer = null;
@@ -1114,6 +1122,9 @@
       liveTrack.syncedAt = Date.now();
       sendAction("music_seek", { position_ms: targetSecs * 1000 });
     });
+    ["pointerup", "mouseup", "touchend", "blur"].forEach(ev => {
+      seekSlider.addEventListener(ev, () => { isSeeking = false; });
+    });
 
     setInterval(() => {
       if (!liveTrack.active || liveTrack.paused || isSeeking) return;
@@ -1140,6 +1151,9 @@
     volumeSlider.addEventListener("change", () => {
       isDraggingVolume = false;
       sendAction("music_volume", { volume: parseInt(volumeSlider.value, 10) });
+    });
+    ["pointerup", "mouseup", "touchend", "blur"].forEach(ev => {
+      volumeSlider.addEventListener(ev, () => { isDraggingVolume = false; });
     });
     function setVolumeQuick(val) {
       volumeSlider.value = val;
@@ -1217,6 +1231,7 @@
 
     // --- Logs ---
     let latestLogs = [];
+    let lastRenderedLogs = "";
     let autoScrollLogs = true;
     function toggleAutoScroll() {
       autoScrollLogs = !autoScrollLogs;
@@ -1225,8 +1240,11 @@
     function renderLogs() {
       const q = document.getElementById("logFilterInput").value.trim().toLowerCase();
       const filtered = q ? latestLogs.filter(l => l.toLowerCase().includes(q)) : latestLogs;
+      const text = filtered.join("\n") || "Tidak ada log yang cocok.";
+      if (text === lastRenderedLogs) return;
+      lastRenderedLogs = text;
       const logBox = document.getElementById("logBox");
-      logBox.textContent = filtered.join("\n") || "Tidak ada log yang cocok.";
+      logBox.textContent = text;
       if (autoScrollLogs) logBox.scrollTop = logBox.scrollHeight;
     }
     async function copyLogs() {
@@ -1240,7 +1258,12 @@
 
     let lastChannelSignature = "";
     let lastNodeSignature = "";
+    let lastQueueSignature = "";
+    let lastPlaylistSignature = "";
+    let lastPresenceSignature = "";
     let currentInviteUrl = "";
+    let statusReqSeq = 0;
+    let latestAppliedSeq = 0;
 
     async function copyInvite() {
       if (!currentInviteUrl) return;
@@ -1253,10 +1276,22 @@
     }
 
     async function refreshStatus() {
+      const mySeq = ++statusReqSeq;
       try {
-        const res = await fetch("/api/status");
+        const headers = {};
+        if (savedPassword) headers["X-Dashboard-Password"] = savedPassword;
+        const res = await fetch("/api/status", { headers });
         if (!res.ok) return;
         const s = await res.json();
+        if (mySeq < latestAppliedSeq) return;
+        latestAppliedSeq = mySeq;
+
+        if (s.auth_required && s.authenticated === false) {
+          document.getElementById("authBar").className = "auth-bar visible";
+          document.getElementById("statusText").textContent = "Terkunci (WEB_PASSWORD)";
+          document.getElementById("statusDot").className = "dot paused";
+          return;
+        }
 
         const bName = s.bot_username || "Kei Archive Bot";
         document.getElementById("botName").textContent = bName;
@@ -1379,18 +1414,24 @@
         if (np) {
           titleEl.innerHTML = "";
           const prefix = document.createTextNode(s.music_paused ? "⏸️ " : "🎶 ");
-          const link = document.createElement("a");
-          link.href = np.url;
-          link.target = "_blank";
-          link.rel = "noopener noreferrer";
-          link.textContent = np.title;
           titleEl.appendChild(prefix);
-          titleEl.appendChild(link);
+          const safeUrl = safeHttpUrl(np.url);
+          if (safeUrl) {
+            const link = document.createElement("a");
+            link.href = safeUrl;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = np.title;
+            titleEl.appendChild(link);
+          } else {
+            titleEl.appendChild(document.createTextNode(np.title || "Unknown"));
+          }
           titleEl.style.color = "var(--text)";
           metaEl.textContent = (np.author || "Unknown Artist") + " • Durasi: " + np.duration + " • Req: " + np.requested_by;
 
-          if (np.thumbnail) {
-            thumbEl.src = np.thumbnail;
+          const safeThumb = safeHttpUrl(np.thumbnail);
+          if (safeThumb) {
+            thumbEl.src = safeThumb;
             thumbEl.classList.remove("hidden");
           } else {
             thumbEl.classList.add("hidden");
@@ -1419,6 +1460,7 @@
             }
           }
         } else {
+          isSeeking = false;
           liveTrack = { active: false, paused: false, posMs: 0, durSecs: 0, syncedAt: 0, title: "" };
           titleEl.textContent = "Tidak ada musik diputar.";
           titleEl.style.color = "var(--muted)";
@@ -1431,9 +1473,10 @@
         }
         updateMiniPlayerVisibility();
 
+        const canSeek = !!(np && np.duration_secs > 0);
         document.getElementById("btnMusicBack").disabled = !s.has_history;
-        document.getElementById("btnSeekBack").disabled = !np;
-        document.getElementById("btnSeekFwd").disabled = !np;
+        document.getElementById("btnSeekBack").disabled = !canSeek;
+        document.getElementById("btnSeekFwd").disabled = !canSeek;
         const btnMP = document.getElementById("btnMusicPause");
         btnMP.disabled = !np;
         btnMP.textContent = s.music_paused ? "▶️ Resume" : "⏸️ Pause";
@@ -1447,93 +1490,112 @@
         btnAP.textContent = s.autoplay ? "♾️ AutoPlay: On" : "♾️ AutoPlay";
         btnAP.className = "sm " + (s.autoplay ? "success" : "");
 
-        // Queue
+        // Queue (only rebuild DOM when changed to preserve scroll position)
         document.getElementById("queueHeader").textContent = "📜 Antrean Lagu (" + q.length + ")";
-        const qEl = document.getElementById("queueList");
-        qEl.innerHTML = "";
-        if (q.length === 0) {
-          qEl.innerHTML = '<div class="empty-hint">Antrean kosong.</div>';
-        } else {
-          q.forEach((t, idx) => {
-            const row = document.createElement("div");
-            row.className = "queue-item";
-            const left = document.createElement("div");
-            left.className = "queue-left";
-            const link = document.createElement("a");
-            link.href = t.url;
-            link.target = "_blank";
-            link.rel = "noopener noreferrer";
-            link.textContent = (idx + 1) + ". " + t.title;
-            left.appendChild(link);
+        const qSig = q.map((t, i) => i + ":" + t.title + ":" + t.url + ":" + t.duration + ":" + t.requested_by).join("|");
+        if (qSig !== lastQueueSignature) {
+          lastQueueSignature = qSig;
+          const qEl = document.getElementById("queueList");
+          const prevScroll = qEl.scrollTop;
+          qEl.innerHTML = "";
+          if (q.length === 0) {
+            qEl.innerHTML = '<div class="empty-hint">Antrean kosong.</div>';
+          } else {
+            q.forEach((t, idx) => {
+              const row = document.createElement("div");
+              row.className = "queue-item";
+              const left = document.createElement("div");
+              left.className = "queue-left";
+              const safeTrackUrl = safeHttpUrl(t.url);
+              if (safeTrackUrl) {
+                const link = document.createElement("a");
+                link.href = safeTrackUrl;
+                link.target = "_blank";
+                link.rel = "noopener noreferrer";
+                link.textContent = (idx + 1) + ". " + t.title;
+                left.appendChild(link);
+              } else {
+                const span = document.createElement("span");
+                span.textContent = (idx + 1) + ". " + t.title;
+                left.appendChild(span);
+              }
 
-            const right = document.createElement("div");
-            right.className = "queue-right";
-            const meta = document.createElement("span");
-            meta.className = "queue-meta";
-            meta.textContent = t.duration + " • " + t.requested_by;
-            const rmBtn = document.createElement("button");
-            rmBtn.className = "sm";
-            rmBtn.textContent = "✕";
-            rmBtn.title = "Hapus dari antrean";
-            rmBtn.onclick = () => sendAction("music_remove", { index: idx });
-            right.appendChild(meta);
-            right.appendChild(rmBtn);
+              const right = document.createElement("div");
+              right.className = "queue-right";
+              const meta = document.createElement("span");
+              meta.className = "queue-meta";
+              meta.textContent = t.duration + " • " + t.requested_by;
+              const rmBtn = document.createElement("button");
+              rmBtn.className = "sm";
+              rmBtn.textContent = "✕";
+              rmBtn.title = "Hapus dari antrean";
+              rmBtn.onclick = () => sendAction("music_remove", { index: idx });
+              right.appendChild(meta);
+              right.appendChild(rmBtn);
 
-            row.appendChild(left);
-            row.appendChild(right);
-            qEl.appendChild(row);
-          });
+              row.appendChild(left);
+              row.appendChild(right);
+              qEl.appendChild(row);
+            });
+          }
+          qEl.scrollTop = prevScroll;
         }
 
-        // Playlists & Timer
+        // Playlists & Timer (only rebuild DOM when changed)
         const pls = s.playlists || [];
         const tm = s.sleep_timer;
         const badgePl = document.getElementById("badgePlaylists");
         badgePl.textContent = tm ? "⏰" : String(pls.length);
         badgePl.classList.toggle("live", !!tm);
 
-        const plEl = document.getElementById("playlistList");
-        plEl.innerHTML = "";
-        if (pls.length === 0) {
-          plEl.innerHTML = '<div class="empty-hint">Belum ada playlist tersimpan.</div>';
-        } else {
-          pls.forEach(p => {
-            const row = document.createElement("div");
-            row.className = "list-item";
-            const left = document.createElement("div");
-            left.style.minWidth = "0";
-            const nameDiv = document.createElement("div");
-            nameDiv.style.fontWeight = "600";
-            nameDiv.textContent = "📁 " + p.name + " (" + p.track_count + " lagu)";
-            const subDiv = document.createElement("div");
-            subDiv.style.fontSize = "0.76rem";
-            subDiv.style.color = "var(--muted)";
-            subDiv.style.overflow = "hidden";
-            subDiv.style.textOverflow = "ellipsis";
-            subDiv.style.whiteSpace = "nowrap";
-            subDiv.textContent = (p.preview && p.preview.length) ? p.preview.join(" • ") : ("oleh " + p.saved_by);
-            left.appendChild(nameDiv);
-            left.appendChild(subDiv);
+        const plSig = pls.map(p => p.name + ":" + p.track_count + ":" + (p.preview || []).join(",")).join("|");
+        if (plSig !== lastPlaylistSignature) {
+          lastPlaylistSignature = plSig;
+          const plEl = document.getElementById("playlistList");
+          const prevPlScroll = plEl.scrollTop;
+          plEl.innerHTML = "";
+          if (pls.length === 0) {
+            plEl.innerHTML = '<div class="empty-hint">Belum ada playlist tersimpan.</div>';
+          } else {
+            pls.forEach(p => {
+              const row = document.createElement("div");
+              row.className = "list-item";
+              const left = document.createElement("div");
+              left.style.minWidth = "0";
+              const nameDiv = document.createElement("div");
+              nameDiv.style.fontWeight = "600";
+              nameDiv.textContent = "📁 " + p.name + " (" + p.track_count + " lagu)";
+              const subDiv = document.createElement("div");
+              subDiv.style.fontSize = "0.76rem";
+              subDiv.style.color = "var(--muted)";
+              subDiv.style.overflow = "hidden";
+              subDiv.style.textOverflow = "ellipsis";
+              subDiv.style.whiteSpace = "nowrap";
+              subDiv.textContent = (p.preview && p.preview.length) ? p.preview.join(" • ") : ("oleh " + p.saved_by);
+              left.appendChild(nameDiv);
+              left.appendChild(subDiv);
 
-            const right = document.createElement("div");
-            right.className = "queue-right";
-            const loadBtn = document.createElement("button");
-            loadBtn.className = "success sm";
-            loadBtn.textContent = "▶️";
-            loadBtn.title = "Putar playlist";
-            loadBtn.onclick = () => sendAction("playlist_load", { name: p.name });
-            const delBtn = document.createElement("button");
-            delBtn.className = "danger sm";
-            delBtn.textContent = "🗑️";
-            delBtn.title = "Hapus playlist";
-            delBtn.onclick = () => sendAction("playlist_delete", { name: p.name });
-            right.appendChild(loadBtn);
-            right.appendChild(delBtn);
+              const right = document.createElement("div");
+              right.className = "queue-right";
+              const loadBtn = document.createElement("button");
+              loadBtn.className = "success sm";
+              loadBtn.textContent = "▶️";
+              loadBtn.title = "Putar playlist";
+              loadBtn.onclick = () => sendAction("playlist_load", { name: p.name });
+              const delBtn = document.createElement("button");
+              delBtn.className = "danger sm";
+              delBtn.textContent = "🗑️";
+              delBtn.title = "Hapus playlist";
+              delBtn.onclick = () => sendAction("playlist_delete", { name: p.name });
+              right.appendChild(loadBtn);
+              right.appendChild(delBtn);
 
-            row.appendChild(left);
-            row.appendChild(right);
-            plEl.appendChild(row);
-          });
+              row.appendChild(left);
+              row.appendChild(right);
+              plEl.appendChild(row);
+            });
+          }
+          plEl.scrollTop = prevPlScroll;
         }
 
         const tmBanner = document.getElementById("timerActiveBanner");
@@ -1546,12 +1608,18 @@
           tmBanner.classList.add("hidden");
         }
 
-        if (s.presence && !presenceInitialized) {
-          presenceInitialized = true;
-          document.getElementById("presenceOnline").value = s.presence.online_status || "online";
-          document.getElementById("presenceType").value = String(s.presence.activity_type ?? 2);
-          document.getElementById("presenceText").value = s.presence.activity_text || "";
-          updatePresencePreview();
+        if (s.presence) {
+          const pSig = (s.presence.online_status || "") + "|" + (s.presence.activity_type ?? 2) + "|" + (s.presence.activity_text || "");
+          const activeId = document.activeElement ? document.activeElement.id : "";
+          const editingPresence = activeId === "presenceOnline" || activeId === "presenceType" || activeId === "presenceText";
+          if ((!presenceInitialized || pSig !== lastPresenceSignature) && !editingPresence) {
+            presenceInitialized = true;
+            lastPresenceSignature = pSig;
+            document.getElementById("presenceOnline").value = s.presence.online_status || "online";
+            document.getElementById("presenceType").value = String(s.presence.activity_type ?? 2);
+            document.getElementById("presenceText").value = s.presence.activity_text || "";
+            updatePresencePreview();
+          }
         }
 
         const maint = s.maintenance || {};
@@ -1567,6 +1635,8 @@
       } catch (_) {}
     }
 
+    const initHash = location.hash.replace("#", "");
+    if (VALID_PAGES.includes(initHash)) switchPage(initHash, false);
     refreshStatus();
     setInterval(refreshStatus, 2500);
   </script>
