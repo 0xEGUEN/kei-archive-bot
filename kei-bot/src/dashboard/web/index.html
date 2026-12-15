@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kei Archive Bot — Dashboard</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar Menu -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">🎧</div>
+        <div style="min-width:0;">
+          <div class="brand-title" id="botName">Kei Archive Bot</div>
+          <div class="brand-sub" id="guildInfo">Memuat...</div>
+        </div>
+      </div>
+
+      <div class="status-pill">
+        <span class="dot connecting" id="statusDot"></span>
+        <span id="statusText" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Connecting...</span>
+      </div>
+
+      <div>
+        <div class="nav-section-label">Menu Halaman</div>
+        <nav class="nav-list" id="navMenu">
+          <button class="nav-btn active" data-page="player" onclick="switchPage('player')">
+            <span class="nav-left">🎵 Music Player</span>
+            <span class="nav-badge" id="badgeQueue">0</span>
+          </button>
+          <button class="nav-btn" data-page="playlists" onclick="switchPage('playlists')">
+            <span class="nav-left">💾 Playlists &amp; Timer</span>
+            <span class="nav-badge" id="badgePlaylists">0</span>
+          </button>
+          <button class="nav-btn" data-page="voice" onclick="switchPage('voice')">
+            <span class="nav-left">🎙️ Voice &amp; Nodes</span>
+            <span class="nav-badge" id="badgeNode">v4</span>
+          </button>
+          <button class="nav-btn" data-page="admin" onclick="switchPage('admin')">
+            <span class="nav-left">🛡️ Admin &amp; Status</span>
+          </button>
+          <button class="nav-btn" data-page="logs" onclick="switchPage('logs')">
+            <span class="nav-left">📟 Console Log</span>
+            <span class="nav-badge" id="badgeLogs">0</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <a id="inviteBtn" class="invite-btn hidden" href="#" target="_blank" rel="noopener noreferrer">➕ Invite Bot ke Server</a>
+        <button id="copyInviteBtn" class="sm hidden" onclick="copyInvite()">📋 Copy Link Invite</button>
+      </div>
+    </aside>
+
+    <!-- Main Page Container -->
+    <main class="main-area">
+      <!-- Auth Bar (shown if WEB_PASSWORD enabled) -->
+      <div class="auth-bar" id="authBar">
+        <span style="font-size:0.85rem;font-weight:600;">🔒 Admin Auth:</span>
+        <input type="password" id="passwordInput" placeholder="Masukkan WEB_PASSWORD untuk kontrol..." />
+        <button class="primary sm" onclick="savePassword()">Simpan Password</button>
+      </div>
+
+      <!-- PAGE 1: MUSIC PLAYER & OVERVIEW -->
+      <section class="page-view active" id="page-player">
+        <div class="page-header">
+          <div>
+            <h1>🎵 Music Player &amp; Overview</h1>
+            <div class="page-subtitle">Kontrol lagu, seek bar, volume, audio filter Lavalink v4, dan antrean.</div>
+          </div>
+          <span class="nav-badge" id="filterBadge">Filter: Normal</span>
+        </div>
+
+        <div class="stats">
+          <div class="stat">
+            <div class="stat-label">Voice Channel</div>
+            <div class="stat-value" id="channelDisplay">-</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Lavalink Node</div>
+            <div class="stat-value" id="nodeDisplay">-</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Audio &amp; Volume</div>
+            <div class="stat-value" id="audioDisplay">-</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Uptime &amp; Ping</div>
+            <div class="stat-value" id="uptimeDisplay">-</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="player-box">
+            <div class="np-top">
+              <img id="npThumb" class="np-thumb hidden" src="" alt="Cover" />
+              <div class="np-info">
+                <div class="np-title" id="nowPlayingTitle" style="color:var(--muted);">Tidak ada musik diputar.</div>
+                <div class="np-meta" id="nowPlayingMeta">Ketik judul lagu atau tempel link YouTube / YT Music / Spotify di bawah.</div>
+              </div>
+            </div>
+
+            <div class="progress-wrap">
+              <span class="time-label" id="posLabel">00:00</span>
+              <input type="range" id="seekSlider" min="0" max="100" value="0" disabled />
+              <span class="time-label right" id="durLabel">00:00</span>
+            </div>
+
+            <div class="btn-row">
+              <button class="sm" id="btnMusicBack" onclick="sendAction('music_back')" disabled>⏮️ Back</button>
+              <button class="sm" id="btnSeekBack" onclick="sendAction('music_seek_rel', { delta_secs: -15 })" disabled>⏪ -15s</button>
+              <button class="sm primary" id="btnMusicPause" onclick="sendAction('music_pause')" disabled>⏸️ Pause</button>
+              <button class="sm" id="btnSeekFwd" onclick="sendAction('music_seek_rel', { delta_secs: 15 })" disabled>⏩ +15s</button>
+              <button class="sm primary" id="btnMusicSkip" onclick="sendAction('music_skip')" disabled>⏭️ Skip</button>
+              <button class="sm danger" id="btnMusicStop" onclick="sendAction('music_stop')" disabled>⏹️ Stop</button>
+              <button class="sm" id="btnMusicShuffle" onclick="sendAction('music_shuffle')" disabled>🔀 Shuffle</button>
+              <button class="sm" id="btnMusicLoop" onclick="sendAction('music_loop')">🔁 Loop: Off</button>
+              <button class="sm" id="btnMusicAutoplay" onclick="sendAction('music_autoplay')">♾️ AutoPlay</button>
+            </div>
+
+            <div class="vol-row">
+              <span style="font-size:0.84rem;font-weight:600;">🔊 Volume</span>
+              <div class="vol-slider-wrap">
+                <input type="range" id="volumeSlider" min="10" max="150" step="5" value="100" />
+                <span class="vol-val" id="volumeValue">100%</span>
+              </div>
+              <div class="btn-row">
+                <button class="sm" onclick="setVolumeQuick(50)">50%</button>
+                <button class="sm" onclick="setVolumeQuick(100)">100%</button>
+                <button class="sm" onclick="setVolumeQuick(125)">125%</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="subhead">🎛️ Audio Filter Presets (Lavalink v4)</div>
+          <div class="btn-row" id="filterPills">
+            <button class="pill active" data-filter="off" onclick="setFilter('off')">Normal</button>
+            <button class="pill" data-filter="bassboost" onclick="setFilter('bassboost')">🔊 Bassboost</button>
+            <button class="pill" data-filter="nightcore" onclick="setFilter('nightcore')">⚡ Nightcore</button>
+            <button class="pill" data-filter="slowed" onclick="setFilter('slowed')">🌙 Slowed</button>
+            <button class="pill" data-filter="vaporwave" onclick="setFilter('vaporwave')">🌊 Vaporwave</button>
+            <button class="pill" data-filter="8d" onclick="setFilter('8d')">🌀 8D Audio</button>
+            <button class="pill" data-filter="karaoke" onclick="setFilter('karaoke')">🎤 Karaoke</button>
+            <button class="pill" data-filter="tremolo" onclick="setFilter('tremolo')">〰️ Tremolo</button>
+          </div>
+
+          <div class="channel-row">
+            <input type="text" id="musicInput" placeholder="Judul lagu, link YouTube / YT Music, atau Spotify..." onkeydown="if(event.key==='Enter') playMusic()" />
+            <button class="success" onclick="playMusic()">▶️ Play / Antre</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2 id="queueHeader">📜 Antrean Lagu (0)</h2>
+          <div class="queue-list" id="queueList">
+            <div class="empty-hint">Antrean kosong.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 2: PLAYLISTS & SLEEP TIMER -->
+      <section class="page-view" id="page-playlists">
+        <div class="page-header">
+          <div>
+            <h1>💾 Saved Playlists &amp; Sleep Timer</h1>
+            <div class="page-subtitle">Simpan antrean favorit permanen dan jadwalkan waktu berhenti otomatis.</div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <h2>📁 Saved Playlists</h2>
+            <div class="channel-row" style="margin-top:0;">
+              <input type="text" id="playlistNameInput" placeholder="Nama playlist baru (simpan antrean)..." onkeydown="if(event.key==='Enter') savePlaylist()" />
+              <button class="primary sm" onclick="savePlaylist()">💾 Simpan</button>
+            </div>
+            <div class="item-list" id="playlistList" style="max-height:360px;">
+              <div class="empty-hint">Belum ada playlist tersimpan.</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>⏰ Sleep Timer</h2>
+            <div id="timerActiveBanner" class="timer-banner hidden">
+              <div id="timerActiveText">Timer aktif</div>
+              <button class="danger sm" onclick="sendAction('timer_cancel')">✖️ Batal</button>
+            </div>
+
+            <div class="subhead" style="margin-top:0;">Preset Cepat</div>
+            <div class="btn-row" style="margin-bottom:14px;">
+              <button class="sm" onclick="setQuickTimer(15)">15 Menit</button>
+              <button class="sm" onclick="setQuickTimer(30)">30 Menit</button>
+              <button class="sm" onclick="setQuickTimer(60)">1 Jam</button>
+              <button class="sm" onclick="setQuickTimer(90)">90 Menit</button>
+              <button class="sm" onclick="setQuickTimer(120)">2 Jam</button>
+            </div>
+
+            <div class="subhead">Durasi &amp; Aksi Kustom</div>
+            <div class="channel-row" style="margin-top:0;">
+              <input type="number" id="timerMinutes" min="1" max="480" value="30" placeholder="Menit (1-480)" style="flex:0 1 115px;" />
+              <select id="timerAction" style="flex:1 1 170px;">
+                <option value="leave">Keluar Voice &amp; Stop</option>
+                <option value="stop">Stop Musik (Tetap di Voice)</option>
+              </select>
+              <button class="primary sm" onclick="setCustomTimer()">Pasang</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 3: VOICE & LAVALINK NODES -->
+      <section class="page-view" id="page-voice">
+        <div class="page-header">
+          <div>
+            <h1>🎙️ Voice Controls &amp; Lavalink Nodes</h1>
+            <div class="page-subtitle">Atur koneksi voice channel 24/7, pengaturan izin, dan server audio Lavalink v4.</div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <h2>🎧 Kontrol Voice Channel</h2>
+            <div class="btn-grid">
+              <button class="primary" id="btnJoin" onclick="sendAction('join')">🔄 Reconnect</button>
+              <button class="danger" id="btnLeave" onclick="sendAction('leave')">⏹️ Leave</button>
+              <button id="btnMute" onclick="sendAction('mute')">🔇 Mute</button>
+              <button id="btnDeaf" onclick="sendAction('deaf')">🎧 Deafen</button>
+            </div>
+
+            <div class="subhead">Pindah Voice Channel</div>
+            <div class="channel-row" style="margin-top:0;">
+              <select id="channelSelect" onchange="onSelectChannel()">
+                <option value="">-- Pilih Voice Channel --</option>
+              </select>
+            </div>
+            <div class="channel-row">
+              <input type="text" id="channelInput" placeholder="Atau masukkan Voice Channel ID..." />
+              <button class="primary sm" onclick="switchChannel()">Pindah Channel</button>
+            </div>
+
+            <div class="subhead">Pengaturan Server Live</div>
+            <div class="btn-row">
+              <button class="sm" id="btnPublicControls" onclick="sendAction('toggle_public_controls')">🔒 Kontrol: Admin</button>
+              <button class="sm" id="btnAutoLeave" onclick="sendAction('toggle_auto_leave')">♾️ Mode: 24/7</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>
+              <span>🛰️ Lavalink v4 Nodes</span>
+              <button class="sm" onclick="toggleCustomNodeForm()">+ Node Kustom</button>
+            </h2>
+            <div style="font-size:0.84rem;color:var(--muted);margin-bottom:12px;" id="nodeSummary">
+              Mengecek koneksi Lavalink...
+            </div>
+
+            <div class="channel-row" style="margin-top:0;">
+              <select id="nodeSelect">
+                <option value="">-- Pilih Node Lavalink --</option>
+              </select>
+              <button class="primary sm" onclick="switchSelectedNode()">Pindah</button>
+              <button class="sm" onclick="sendAction('node_switch', { node: '' })">⚡ Auto</button>
+            </div>
+
+            <div id="customNodeBox" class="custom-node-box hidden">
+              <div style="font-size:0.82rem;font-weight:700;">Tambah Custom Lavalink v4 Node</div>
+              <div class="channel-row" style="margin-top:0;">
+                <input type="text" id="nodeName" placeholder="Nama label (opsional)" />
+                <input type="text" id="nodeHost" placeholder="Host (contoh: lava.example.com)" />
+              </div>
+              <div class="channel-row" style="margin-top:0;">
+                <input type="number" id="nodePort" min="1" max="65535" placeholder="Port (443 / 2333)" value="443" style="flex:0 1 120px;" />
+                <input type="password" id="nodePass" placeholder="Password node" />
+                <label class="checkbox-label">
+                  <input type="checkbox" id="nodeSecure" checked /> SSL
+                </label>
+              </div>
+              <div class="btn-row">
+                <button class="success sm" onclick="addCustomNode()">💾 Simpan &amp; Sambungkan</button>
+                <button class="danger sm" id="btnClearCustomNodes" onclick="sendAction('node_clear_custom')">🗑️ Hapus Custom</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 4: ADMIN & BOT PRESENCE -->
+      <section class="page-view" id="page-admin">
+        <div class="page-header">
+          <div>
+            <h1>🛡️ Admin Panel &amp; Custom Status</h1>
+            <div class="page-subtitle">Ubah tampilan status/aktivitas bot di Discord dan kelola sinkronisasi slash command.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>✨ Custom Bot Presence</h2>
+          <div class="presence-card">
+            <div class="presence-avatar">
+              🎧
+              <span class="presence-dot" id="presenceDot"></span>
+            </div>
+            <div>
+              <div style="font-weight:700;font-size:0.95rem;" id="presenceBotName">Kei Archive Bot</div>
+              <div style="font-size:0.83rem;color:var(--muted);">
+                <span id="presencePreviewLabel">Listening to</span>
+                <strong style="color:var(--text);" id="presencePreviewText">/voice | /play</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="channel-row" style="margin-top:0;">
+            <select id="presenceOnline" style="flex:0 1 165px;" onchange="updatePresencePreview()">
+              <option value="online">🟢 Online</option>
+              <option value="idle">🟡 Idle</option>
+              <option value="dnd">🔴 Do Not Disturb</option>
+              <option value="invisible">⚫ Invisible</option>
+            </select>
+            <select id="presenceType" style="flex:0 1 170px;" onchange="updatePresencePreview()">
+              <option value="2">Listening to</option>
+              <option value="0">Playing</option>
+              <option value="3">Watching</option>
+              <option value="5">Competing in</option>
+              <option value="4">Custom</option>
+            </select>
+            <input type="text" id="presenceText" placeholder="Teks status (misal: /voice | /play)" oninput="updatePresencePreview()" />
+            <button class="primary" onclick="savePresence()">💾 Simpan Status</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>🧹 Reset Cache &amp; Filter Audio</h2>
+          <div style="font-size:0.84rem;color:var(--muted);margin-bottom:12px;">
+            Bersihkan cache pencarian &amp; lirik di memori, hapus riwayat lagu, serta kembalikan filter audio &amp; volume ke default (100%).
+          </div>
+          <div class="stats" style="margin-bottom:14px;">
+            <div class="stat">
+              <div class="stat-label">Search Cache</div>
+              <div class="stat-value" id="adminSearchCache">0 entri</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">Lyrics Cache</div>
+              <div class="stat-value" id="adminLyricsCache">0 entri</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">Riwayat Lagu</div>
+              <div class="stat-value" id="adminHistoryCount">0 lagu</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">Filter &amp; Volume</div>
+              <div class="stat-value" id="adminFilterVol">Normal (Off) • 100%</div>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button class="primary" onclick="sendAction('admin_reset_all')">🧹 Reset Cache &amp; Filter</button>
+            <button onclick="sendAction('admin_clear_cache')">🗄️ Clear Cache</button>
+            <button onclick="sendAction('admin_reset_filter')">🎛️ Reset Filter</button>
+            <button onclick="sendAction('admin_reset_volume')">🔊 Volume 100%</button>
+            <button class="danger" onclick="sendAction('admin_clear_history')">🗑️ Clear History</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>🤖 AI Chat (OpenAI-Compatible)</span>
+            <span class="nav-badge" id="aiStatusBadge">Memuat...</span>
+          </h2>
+          <div style="font-size:0.84rem;color:var(--muted);margin-bottom:12px;" id="aiStatusDesc">
+            Atur persona, model, kuota token, dan channel khusus AI Chat. Isi <code>AI_API_KEY</code> di <code>.env</code> untuk mengaktifkan (mendukung KamiHub, Gemini, Groq, OpenRouter, &amp; OpenAI).
+          </div>
+          <div style="background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:12px;">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+              <div style="font-size:0.86rem;font-weight:600;">📊 Token Usage &amp; Sisa Kuota</div>
+              <div style="font-size:0.8rem;color:var(--muted);" id="aiUsageLast">Belum ada request AI</div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:8px;">
+              <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px;">
+                <div style="font-size:0.72rem;color:var(--muted);">Total Terpakai</div>
+                <div style="font-size:0.96rem;font-weight:700;" id="aiUsedTokens">0</div>
+                <div style="font-size:0.72rem;color:var(--muted);" id="aiUsedSplit">In 0 • Out 0</div>
+              </div>
+              <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px;">
+                <div style="font-size:0.72rem;color:var(--muted);">Sisa Token</div>
+                <div style="font-size:0.96rem;font-weight:700;color:#2ecc71;" id="aiRemainingTokens">Belum diset</div>
+                <div style="font-size:0.72rem;color:var(--muted);" id="aiQuotaSource">Set AI Token Limit di bawah</div>
+              </div>
+              <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px;">
+                <div style="font-size:0.72rem;color:var(--muted);">Total Request</div>
+                <div style="font-size:0.96rem;font-weight:700;" id="aiReqCount">0</div>
+                <div style="font-size:0.72rem;color:var(--muted);" id="aiLiveCredits">-</div>
+              </div>
+            </div>
+            <div style="width:100%;height:8px;background:rgba(255,255,255,0.08);border-radius:999px;overflow:hidden;">
+              <div id="aiUsageBarFill" style="height:100%;width:0%;background:#2ecc71;transition:width 0.3s ease,background 0.3s ease;"></div>
+            </div>
+          </div>
+          <div class="channel-row" style="margin-top:0;">
+            <input type="text" id="aiModelInput" placeholder="Model AI (misal: deep/deepseek-v4.1-flash)" />
+            <input type="text" id="aiChannelInput" placeholder="Dedicated AI Channel ID (opsional, kosong = mention/reply)" />
+            <input type="text" id="aiTokenLimitInput" placeholder="Batas Kuota Token (misal: 1000000, opsional)" />
+          </div>
+          <div style="margin-top:10px;">
+            <textarea id="aiPromptInput" rows="3" style="width:100%;background:var(--surface-2);border:1px solid var(--border);color:var(--text);padding:10px 12px;border-radius:10px;font-size:0.86rem;font-family:inherit;resize:vertical;outline:none;" placeholder="System Prompt / Persona AI..."></textarea>
+          </div>
+          <div class="btn-row" style="margin-top:10px;">
+            <button class="sm" id="btnAiToggle" onclick="sendAction('ai_toggle')">⏸️ AI: Nonaktif</button>
+            <button class="primary sm" onclick="saveAiConfig()">💾 Simpan Pengaturan AI</button>
+            <button class="sm" id="btnAiCheckQuota" onclick="sendAction('ai_check_quota')">📊 Cek Kuota API</button>
+            <button class="sm" onclick="sendAction('ai_reset_usage')">♻️ Reset Counter Token</button>
+            <button class="danger sm" onclick="sendAction('ai_clear_memory')">🧹 Clear Memori AI (<span id="aiMemCount">0</span>)</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>🔄 Maintenance Slash Commands &amp; Invite</h2>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+            <div style="font-size:0.85rem;color:var(--muted);max-width:600px;">
+              Bersihkan global slash command lama dan daftarkan ulang seluruh 20 slash command secara atomik ke semua server agar tidak bentrok setelah update.
+            </div>
+            <button class="primary" onclick="sendAction('reset_commands')">🔄 Reset &amp; Sync Commands</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 5: LIVE CONSOLE LOGS -->
+      <section class="page-view" id="page-logs">
+        <div class="page-header">
+          <div>
+            <h1>📟 Live Console Log</h1>
+            <div class="page-subtitle">Pantau aktivitas Gateway, Lavalink, musik, dan aksi dashboard secara real-time.</div>
+          </div>
+          <div class="btn-row">
+            <button class="sm" id="btnAutoScroll" onclick="toggleAutoScroll()">⬇️ Auto-Scroll: ON</button>
+            <button class="sm" onclick="copyLogs()">📋 Copy</button>
+            <button class="sm primary" onclick="refreshStatus()">🔄 Refresh</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="channel-row" style="margin-top:0;margin-bottom:10px;">
+            <input type="text" id="logFilterInput" placeholder="Filter log (misal: Music, Lavalink, Web UI, Error)..." oninput="renderLogs()" />
+          </div>
+          <div class="logs" id="logBox">Memuat status...</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Persistent Mini-Player (shown on other pages when music is playing) -->
+  <div class="mini-player hidden" id="miniPlayer">
+    <div class="mini-left" onclick="switchPage('player')">
+      <span style="font-size:1.1rem;">🎶</span>
+      <div style="min-width:0;">
+        <div class="mini-title" id="miniTitle">-</div>
+        <div class="mini-sub" id="miniSub">00:00 / 00:00</div>
+      </div>
+    </div>
+    <div class="btn-row" style="flex-shrink:0;">
+      <button class="sm primary" id="miniPauseBtn" onclick="sendAction('music_pause')">⏸️</button>
+      <button class="sm" onclick="sendAction('music_skip')">⏭️</button>
+      <button class="sm" onclick="switchPage('player')">Buka Player</button>
+    </div>
+  </div>
+
+  <div class="toast-float" id="toast"></div>
+
+  <script src="/assets/js/core.js"></script>
+  <script src="/assets/js/music.js"></script>
+  <script src="/assets/js/admin_ai.js"></script>
+  <script src="/assets/js/status.js"></script>
+</body>
+</html>

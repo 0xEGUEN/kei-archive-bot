@@ -11,7 +11,12 @@ use tokio::{
 
 use crate::{dashboard::routes, state::AppState};
 
-const DASHBOARD_HTML: &str = include_str!("index.html");
+const DASHBOARD_HTML: &str = include_str!("web/index.html");
+const DASHBOARD_CSS: &str = include_str!("web/styles.css");
+const JS_CORE: &str = include_str!("web/js/core.js");
+const JS_MUSIC: &str = include_str!("web/js/music.js");
+const JS_ADMIN_AI: &str = include_str!("web/js/admin_ai.js");
+const JS_STATUS: &str = include_str!("web/js/status.js");
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
@@ -202,6 +207,51 @@ async fn handle_client(
                 "200 OK",
                 "text/html; charset=utf-8",
                 DASHBOARD_HTML.as_bytes(),
+            )
+            .await;
+        }
+        ("GET", "/assets/styles.css") => {
+            write_response(
+                &mut stream,
+                "200 OK",
+                "text/css; charset=utf-8",
+                DASHBOARD_CSS.as_bytes(),
+            )
+            .await;
+        }
+        ("GET", "/assets/js/core.js") => {
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                JS_CORE.as_bytes(),
+            )
+            .await;
+        }
+        ("GET", "/assets/js/music.js") => {
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                JS_MUSIC.as_bytes(),
+            )
+            .await;
+        }
+        ("GET", "/assets/js/admin_ai.js") => {
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                JS_ADMIN_AI.as_bytes(),
+            )
+            .await;
+        }
+        ("GET", "/assets/js/status.js") => {
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                JS_STATUS.as_bytes(),
             )
             .await;
         }

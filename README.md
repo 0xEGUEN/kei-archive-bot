@@ -102,11 +102,18 @@ kei-archive-bot/
 │       │   ├── encryption.rs
 │       │   └── dave_e2ee.rs
 │       └── dashboard/             # Web Dashboard & Admin Panel
-│           ├── server.rs          # HTTP server ringan (auto-detect SERVER_PORT)
+│           ├── server.rs          # HTTP server ringan & static asset router (auto-detect SERVER_PORT)
 │           ├── routes.rs          # Endpoint /api/status, /api/action, /invite, /health
 │           ├── admin_actions.rs   # Endpoint maintenance admin (reset cache, filter, volume, history)
-│           ├── ai_actions.rs      # Status JSON & endpoint aksi AI Chat (toggle, config, clear memory)
-│           └── index.html         # UI Web Dashboard lengkap (progress bar, filter, node, dll.)
+│           ├── ai_actions.rs      # Status JSON & endpoint aksi AI Chat (toggle, config, quota, memory)
+│           └── web/               # Frontend Web Dashboard (terpisah rapi, di-embed via include_str!)
+│               ├── index.html     # Markup struktur 5 halaman dashboard
+│               ├── styles.css     # Styling tema gelap & layout responsif
+│               └── js/            # Modul JavaScript terpisah
+│                   ├── core.js    # Navigasi halaman, auth, toast, helper format, & sendAction
+│                   ├── music.js   # Music player, seek bar, volume, filter, playlist, timer, & nodes
+│                   ├── admin_ai.js # Presence, konfigurasi AI Chat, token usage, & Live Logs
+│                   └── status.js  # Polling /api/status & renderer live seluruh halaman
 └── .github/workflows/
     └── release-bot.yml            # Auto-build binary Linux statis (x86_64 & aarch64)
 ```
