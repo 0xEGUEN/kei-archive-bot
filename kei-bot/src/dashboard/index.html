@@ -3,358 +3,1016 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Always-On Voice Bot Dashboard</title>
+  <title>Kei Archive Bot — Dashboard</title>
   <style>
     :root {
-      --bg: #0e1117;
-      --surface: #161b22;
-      --surface-2: #1f2630;
-      --border: #2c3543;
-      --text: #e6edf3;
-      --muted: #8b949e;
+      --bg: #0a0d13;
+      --sidebar: #0f141e;
+      --surface: #141a26;
+      --surface-2: #1c2434;
+      --surface-3: #242f44;
+      --border: #283349;
+      --text: #e8eef7;
+      --muted: #8b98ae;
       --accent: #5865f2;
       --accent-hover: #4752c4;
+      --accent-soft: rgba(88, 101, 242, 0.16);
       --green: #2ecc71;
       --yellow: #f1c40f;
       --red: #e74c3c;
       --gray: #8b949e;
+      --radius: 14px;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      background: radial-gradient(circle at top right, #171d2c 0%, var(--bg) 55%);
+      background: radial-gradient(circle at top right, #161f35 0%, var(--bg) 55%);
       color: var(--text);
       min-height: 100vh;
-      padding: 20px;
       line-height: 1.5;
     }
-    .container { max-width: 880px; margin: 0 auto; display: grid; gap: 16px; }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 18px 20px;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
-    }
-    .header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-    .title-group h1 { font-size: 1.25rem; font-weight: 700; display: flex; align-items: center; gap: 8px; }
-    .subtitle { color: var(--muted); font-size: 0.85rem; margin-top: 2px; }
-    .header-actions {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 10px;
-    }
-    a.invite-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      text-decoration: none;
-      background: var(--accent);
-      border: 1px solid var(--accent);
-      color: #fff;
-      padding: 7px 14px;
-      border-radius: 999px;
-      font-size: 0.85rem;
-      font-weight: 600;
-      transition: background 0.15s ease, transform 0.08s ease;
-    }
-    a.invite-btn:hover { background: var(--accent-hover); }
-    a.invite-btn:active { transform: scale(0.98); }
-    a.invite-btn.hidden { display: none; }
-    .copy-invite-btn {
-      padding: 7px 12px;
-      border-radius: 999px;
-      font-size: 0.82rem;
-    }
-    .copy-invite-btn.hidden { display: none; }
 
-    .badge {
-      display: inline-flex;
+    /* App Shell Layout */
+    .app-shell {
+      display: grid;
+      grid-template-columns: 248px 1fr;
+      min-height: 100vh;
+    }
+
+    /* Sidebar Navigation */
+    .sidebar {
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      padding: 20px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 6px 8px;
+    }
+    .brand-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--accent), #8a5cf6);
+      display: grid;
+      place-items: center;
+      font-size: 1.25rem;
+      flex-shrink: 0;
+      box-shadow: 0 6px 18px rgba(88, 101, 242, 0.35);
+    }
+    .brand-title { font-size: 0.98rem; font-weight: 700; line-height: 1.25; word-break: break-word; }
+    .brand-sub { font-size: 0.75rem; color: var(--muted); }
+
+    .status-pill {
+      display: flex;
       align-items: center;
       gap: 8px;
-      padding: 6px 12px;
-      border-radius: 999px;
-      font-size: 0.85rem;
+      padding: 8px 12px;
+      border-radius: 10px;
+      font-size: 0.8rem;
       font-weight: 600;
-      background: var(--surface-2);
+      background: var(--surface);
       border: 1px solid var(--border);
     }
     .dot {
-      width: 9px;
-      height: 9px;
+      width: 8px;
+      height: 8px;
       border-radius: 50%;
       background: var(--yellow);
       box-shadow: 0 0 8px currentColor;
+      flex-shrink: 0;
     }
     .dot.connected { background: var(--green); color: var(--green); }
     .dot.connecting { background: var(--yellow); color: var(--yellow); }
     .dot.paused { background: var(--gray); color: var(--gray); }
     .dot.disconnected { background: var(--red); color: var(--red); }
 
-    .stats {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-      gap: 12px;
-      margin-top: 16px;
+    .nav-section-label {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      padding: 0 10px;
+      margin-bottom: 6px;
+      font-weight: 700;
     }
-    .stat {
+    .nav-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .nav-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.88rem;
+      font-weight: 600;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+    .nav-btn:hover {
+      background: var(--surface);
+      color: var(--text);
+    }
+    .nav-btn.active {
+      background: var(--accent-soft);
+      border-color: rgba(88, 101, 242, 0.45);
+      color: #fff;
+    }
+    .nav-left { display: flex; align-items: center; gap: 10px; }
+    .nav-badge {
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
+      color: var(--muted);
     }
-    .stat-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .stat-value { font-size: 0.98rem; font-weight: 600; margin-top: 4px; word-break: break-word; }
+    .nav-btn.active .nav-badge {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .nav-badge.live {
+      background: rgba(46, 204, 113, 0.18);
+      border-color: rgba(46, 204, 113, 0.45);
+      color: #6ee7a0;
+    }
 
-    h2 { font-size: 0.95rem; font-weight: 600; margin-bottom: 12px; color: var(--text); }
-    .btn-grid {
+    .sidebar-footer {
+      margin-top: auto;
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 8px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    a.invite-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      text-decoration: none;
+      background: var(--accent);
+      border: 1px solid var(--accent);
+      color: #fff;
+      padding: 8px 12px;
+      border-radius: 10px;
+      font-size: 0.83rem;
+      font-weight: 600;
+      transition: background 0.15s ease;
+    }
+    a.invite-btn:hover { background: var(--accent-hover); }
+    .hidden { display: none !important; }
+
+    /* Main Content Area */
+    .main-area {
+      padding: 22px 26px 88px;
+      max-width: 1080px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .page-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .page-header h1 { font-size: 1.32rem; font-weight: 700; display: flex; align-items: center; gap: 9px; }
+    .page-subtitle { color: var(--muted); font-size: 0.84rem; margin-top: 2px; }
+
+    .page-view {
+      display: none;
+      flex-direction: column;
+      gap: 16px;
+      animation: fadeSlide 0.18s ease-out;
+    }
+    .page-view.active { display: flex; }
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+    }
+    h2 {
+      font-size: 0.96rem;
+      font-weight: 700;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .subhead {
+      font-size: 0.74rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      margin: 14px 0 8px;
+      font-weight: 700;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
       gap: 10px;
     }
+    .stat {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .stat-label { font-size: 0.71rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .stat-value { font-size: 0.94rem; font-weight: 600; margin-top: 3px; word-break: break-word; }
+
+    /* Buttons & Inputs */
+    .btn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     button {
       appearance: none;
       border: 1px solid var(--border);
       background: var(--surface-2);
       color: var(--text);
-      padding: 10px 14px;
+      padding: 9px 13px;
       border-radius: 10px;
-      font-size: 0.9rem;
+      font-size: 0.85rem;
       font-weight: 600;
       cursor: pointer;
       transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
     }
-    button:hover:not(:disabled) { background: #293241; border-color: #414e63; }
+    button:hover:not(:disabled) { background: var(--surface-3); border-color: #41506b; }
     button:active:not(:disabled) { transform: scale(0.98); }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button:disabled { opacity: 0.42; cursor: not-allowed; }
     button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button.primary:hover:not(:disabled) { background: var(--accent-hover); }
     button.success { background: #1f7a46; border-color: #2ecc71; color: #fff; }
+    button.success:hover:not(:disabled) { background: #248f52; }
     button.danger { background: #8f2820; border-color: #e74c3c; color: #fff; }
-
-    .channel-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      margin-top: 14px;
+    button.danger:hover:not(:disabled) { background: #a93228; }
+    button.sm { padding: 6px 10px; font-size: 0.79rem; border-radius: 8px; }
+    button.pill { padding: 6px 12px; font-size: 0.8rem; border-radius: 999px; }
+    button.pill.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      box-shadow: 0 0 12px rgba(88, 101, 242, 0.4);
     }
-    select, input {
-      flex: 1 1 220px;
+
+    .channel-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+    select, input[type="text"], input[type="password"], input[type="number"] {
+      flex: 1 1 175px;
       background: var(--surface-2);
       border: 1px solid var(--border);
       color: var(--text);
-      padding: 10px 12px;
+      padding: 9px 12px;
       border-radius: 10px;
-      font-size: 0.9rem;
+      font-size: 0.87rem;
       outline: none;
     }
     select:focus, input:focus { border-color: var(--accent); }
+
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--surface-3);
+      outline: none;
+      cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 15px;
+      height: 15px;
+      border-radius: 50%;
+      background: var(--accent);
+      border: 2px solid #fff;
+      cursor: pointer;
+      box-shadow: 0 0 8px rgba(88, 101, 242, 0.5);
+    }
+    input[type="range"]:disabled { opacity: 0.4; cursor: not-allowed; }
 
     .auth-bar {
       display: none;
       align-items: center;
       gap: 10px;
-      margin-bottom: 12px;
-      padding: 10px 12px;
-      border-radius: 10px;
-      background: rgba(88, 101, 242, 0.12);
-      border: 1px solid rgba(88, 101, 242, 0.35);
+      padding: 11px 14px;
+      border-radius: 12px;
+      background: rgba(88, 101, 242, 0.14);
+      border: 1px solid rgba(88, 101, 242, 0.4);
     }
     .auth-bar.visible { display: flex; flex-wrap: wrap; }
 
-    .toast {
-      font-size: 0.84rem;
-      color: var(--muted);
-      margin-top: 10px;
-      min-height: 1.2em;
+    /* Player Box */
+    .player-box {
+      background: linear-gradient(145deg, var(--surface-2), #151c29);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: grid;
+      gap: 13px;
     }
-    .toast.err { color: #ff7b72; }
-    .toast.ok { color: #56d364; }
+    .np-top { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+    .np-thumb {
+      width: 72px;
+      height: 72px;
+      border-radius: 11px;
+      object-fit: cover;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .np-info { flex: 1 1 220px; min-width: 0; }
+    .np-title {
+      font-size: 1.02rem;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .np-title a { color: #8cc2ff; text-decoration: none; }
+    .np-title a:hover { text-decoration: underline; }
+    .np-meta { font-size: 0.82rem; color: var(--muted); margin-top: 3px; }
 
-    .log-header {
-      display: flex;
-      justify-content: space-between;
+    .progress-wrap {
+      display: grid;
+      grid-template-columns: auto 1fr auto;
       align-items: center;
-      margin-bottom: 10px;
+      gap: 10px;
     }
-    .logs {
-      background: #090c10;
+    .time-label {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      color: var(--muted);
+      min-width: 44px;
+    }
+    .time-label.right { text-align: right; }
+
+    .vol-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+    .vol-slider-wrap { flex: 1 1 160px; display: flex; align-items: center; gap: 10px; }
+    .vol-val {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.84rem;
+      font-weight: 700;
+      min-width: 46px;
+      text-align: right;
+    }
+
+    .queue-list, .item-list {
+      margin-top: 10px;
+      display: grid;
+      gap: 6px;
+      max-height: 280px;
+      overflow-y: auto;
+    }
+    .queue-item, .list-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 12px;
+      font-size: 0.84rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .queue-item a { color: var(--text); text-decoration: none; font-weight: 500; }
+    .queue-item a:hover { text-decoration: underline; }
+    .queue-left { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .queue-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .queue-meta { color: var(--muted); white-space: nowrap; font-size: 0.78rem; }
+    .empty-hint { font-size: 0.83rem; color: var(--muted); padding: 8px 2px; }
+
+    .timer-banner {
+      background: var(--accent-soft);
+      border: 1px solid rgba(88, 101, 242, 0.45);
+      border-radius: 10px;
+      padding: 11px 13px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      font-size: 0.85rem;
+    }
+    .custom-node-box {
+      margin-top: 12px;
+      padding: 13px;
+      background: #0d111a;
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 12px;
-      height: 250px;
+      display: grid;
+      gap: 8px;
+    }
+    .checkbox-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.83rem;
+      color: var(--muted);
+      cursor: pointer;
+    }
+
+    /* Presence Preview Card */
+    .presence-card {
+      background: #0d1017;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      align-items: center;
+      gap: 13px;
+      margin-bottom: 14px;
+    }
+    .presence-avatar {
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), #8a5cf6);
+      display: grid;
+      place-items: center;
+      font-size: 1.2rem;
+      position: relative;
+      flex-shrink: 0;
+    }
+    .presence-dot {
+      position: absolute;
+      bottom: -1px;
+      right: -1px;
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      border: 2px solid #0d1017;
+      background: var(--green);
+    }
+
+    /* Logs */
+    .logs {
+      background: #090c12;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px;
+      height: 58vh;
+      min-height: 280px;
       overflow-y: auto;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.8rem;
+      font-size: 0.79rem;
       color: #c9d1d9;
       white-space: pre-wrap;
       word-break: break-word;
     }
-    .now-playing {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      margin-bottom: 12px;
+
+    /* Mini Player Bar (shown on non-player pages when music is active) */
+    .mini-player {
+      position: fixed;
+      bottom: 14px;
+      left: 266px;
+      right: 20px;
+      max-width: 1040px;
+      margin: 0 auto;
+      background: rgba(20, 26, 38, 0.94);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(88, 101, 242, 0.45);
+      border-radius: 14px;
+      padding: 10px 14px;
       display: flex;
-      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 12px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      z-index: 60;
     }
-    .now-playing a { color: #79c0ff; text-decoration: none; font-weight: 600; }
-    .now-playing a:hover { text-decoration: underline; }
-    .queue-list {
-      margin-top: 12px;
-      display: grid;
-      gap: 6px;
-      max-height: 180px;
-      overflow-y: auto;
-    }
-    .queue-item {
+    .mini-left { display: flex; align-items: center; gap: 10px; min-width: 0; cursor: pointer; }
+    .mini-title { font-size: 0.85rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .mini-sub { font-size: 0.75rem; color: var(--muted); }
+
+    /* Floating Toast */
+    .toast-float {
+      position: fixed;
+      top: 18px;
+      right: 18px;
+      z-index: 100;
+      max-width: 380px;
+      padding: 11px 15px;
+      border-radius: 12px;
+      font-size: 0.84rem;
+      font-weight: 500;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 10px;
-      font-size: 0.85rem;
-      display: flex;
-      justify-content: space-between;
-      gap: 10px;
+      color: var(--text);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      transform: translateY(-8px);
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
     }
-    .queue-item a { color: var(--text); text-decoration: none; }
-    .queue-item a:hover { text-decoration: underline; }
-    .queue-meta { color: var(--muted); white-space: nowrap; font-size: 0.8rem; }
+    .toast-float.show { opacity: 1; transform: translateY(0); }
+    .toast-float.ok { border-color: rgba(46, 204, 113, 0.6); color: #6ee7a0; }
+    .toast-float.err { border-color: rgba(231, 76, 60, 0.65); color: #ff8a80; }
+
+    /* Responsive Mobile Layout */
+    @media (max-width: 820px) {
+      .app-shell { grid-template-columns: 1fr; }
+      .sidebar {
+        height: auto;
+        position: sticky;
+        top: 0;
+        z-index: 50;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+        padding: 12px 14px;
+        gap: 10px;
+      }
+      .nav-section-label, .sidebar-footer { display: none; }
+      .nav-list {
+        flex-direction: row;
+        overflow-x: auto;
+        padding-bottom: 2px;
+      }
+      .nav-btn { width: auto; white-space: nowrap; padding: 8px 11px; font-size: 0.82rem; }
+      .main-area { padding: 16px 14px 92px; }
+      .mini-player { left: 12px; right: 12px; }
+    }
   </style>
 </head>
 <body>
-  <div class="container">
-    <div class="card">
-      <div class="header">
-        <div class="title-group">
-          <h1>🎧 <span id="botName">Always-On Voice Bot</span></h1>
-          <div class="subtitle" id="guildInfo">Guild ID: -</div>
+  <div class="app-shell">
+    <!-- Left Sidebar Menu -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">🎧</div>
+        <div style="min-width:0;">
+          <div class="brand-title" id="botName">Kei Archive Bot</div>
+          <div class="brand-sub" id="guildInfo">Memuat...</div>
         </div>
-        <div class="header-actions">
-          <a id="inviteBtn" class="invite-btn hidden" href="#" target="_blank" rel="noopener noreferrer">➕ Tambah ke Server</a>
-          <button id="copyInviteBtn" class="copy-invite-btn hidden" onclick="copyInvite()">📋 Copy Invite</button>
-          <div class="badge">
-            <span class="dot connecting" id="statusDot"></span>
-            <span id="statusText">Connecting...</span>
+      </div>
+
+      <div class="status-pill">
+        <span class="dot connecting" id="statusDot"></span>
+        <span id="statusText" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Connecting...</span>
+      </div>
+
+      <div>
+        <div class="nav-section-label">Menu Halaman</div>
+        <nav class="nav-list" id="navMenu">
+          <button class="nav-btn active" data-page="player" onclick="switchPage('player')">
+            <span class="nav-left">🎵 Music Player</span>
+            <span class="nav-badge" id="badgeQueue">0</span>
+          </button>
+          <button class="nav-btn" data-page="playlists" onclick="switchPage('playlists')">
+            <span class="nav-left">💾 Playlists &amp; Timer</span>
+            <span class="nav-badge" id="badgePlaylists">0</span>
+          </button>
+          <button class="nav-btn" data-page="voice" onclick="switchPage('voice')">
+            <span class="nav-left">🎙️ Voice &amp; Nodes</span>
+            <span class="nav-badge" id="badgeNode">v4</span>
+          </button>
+          <button class="nav-btn" data-page="admin" onclick="switchPage('admin')">
+            <span class="nav-left">🛡️ Admin &amp; Status</span>
+          </button>
+          <button class="nav-btn" data-page="logs" onclick="switchPage('logs')">
+            <span class="nav-left">📟 Console Log</span>
+            <span class="nav-badge" id="badgeLogs">0</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <a id="inviteBtn" class="invite-btn hidden" href="#" target="_blank" rel="noopener noreferrer">➕ Invite Bot ke Server</a>
+        <button id="copyInviteBtn" class="sm hidden" onclick="copyInvite()">📋 Copy Link Invite</button>
+      </div>
+    </aside>
+
+    <!-- Main Page Container -->
+    <main class="main-area">
+      <!-- Auth Bar (shown if WEB_PASSWORD enabled) -->
+      <div class="auth-bar" id="authBar">
+        <span style="font-size:0.85rem;font-weight:600;">🔒 Admin Auth:</span>
+        <input type="password" id="passwordInput" placeholder="Masukkan WEB_PASSWORD untuk kontrol..." />
+        <button class="primary sm" onclick="savePassword()">Simpan Password</button>
+      </div>
+
+      <!-- PAGE 1: MUSIC PLAYER & OVERVIEW -->
+      <section class="page-view active" id="page-player">
+        <div class="page-header">
+          <div>
+            <h1>🎵 Music Player &amp; Overview</h1>
+            <div class="page-subtitle">Kontrol lagu, seek bar, volume, audio filter Lavalink v4, dan antrean.</div>
+          </div>
+          <span class="nav-badge" id="filterBadge">Filter: Normal</span>
+        </div>
+
+        <div class="stats">
+          <div class="stat">
+            <div class="stat-label">Voice Channel</div>
+            <div class="stat-value" id="channelDisplay">-</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Lavalink Node</div>
+            <div class="stat-value" id="nodeDisplay">-</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Audio &amp; Volume</div>
+            <div class="stat-value" id="audioDisplay">-</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Uptime &amp; Ping</div>
+            <div class="stat-value" id="uptimeDisplay">-</div>
           </div>
         </div>
-      </div>
 
-      <div class="stats">
-        <div class="stat">
-          <div class="stat-label">Voice Channel</div>
-          <div class="stat-value" id="channelDisplay">-</div>
+        <div class="card">
+          <div class="player-box">
+            <div class="np-top">
+              <img id="npThumb" class="np-thumb hidden" src="" alt="Cover" />
+              <div class="np-info">
+                <div class="np-title" id="nowPlayingTitle" style="color:var(--muted);">Tidak ada musik diputar.</div>
+                <div class="np-meta" id="nowPlayingMeta">Ketik judul lagu atau tempel link YouTube / YT Music / Spotify di bawah.</div>
+              </div>
+            </div>
+
+            <div class="progress-wrap">
+              <span class="time-label" id="posLabel">00:00</span>
+              <input type="range" id="seekSlider" min="0" max="100" value="0" disabled />
+              <span class="time-label right" id="durLabel">00:00</span>
+            </div>
+
+            <div class="btn-row">
+              <button class="sm" id="btnMusicBack" onclick="sendAction('music_back')" disabled>⏮️ Back</button>
+              <button class="sm" id="btnSeekBack" onclick="sendAction('music_seek_rel', { delta_secs: -15 })" disabled>⏪ -15s</button>
+              <button class="sm primary" id="btnMusicPause" onclick="sendAction('music_pause')" disabled>⏸️ Pause</button>
+              <button class="sm" id="btnSeekFwd" onclick="sendAction('music_seek_rel', { delta_secs: 15 })" disabled>⏩ +15s</button>
+              <button class="sm primary" id="btnMusicSkip" onclick="sendAction('music_skip')" disabled>⏭️ Skip</button>
+              <button class="sm danger" id="btnMusicStop" onclick="sendAction('music_stop')" disabled>⏹️ Stop</button>
+              <button class="sm" id="btnMusicShuffle" onclick="sendAction('music_shuffle')" disabled>🔀 Shuffle</button>
+              <button class="sm" id="btnMusicLoop" onclick="sendAction('music_loop')">🔁 Loop: Off</button>
+              <button class="sm" id="btnMusicAutoplay" onclick="sendAction('music_autoplay')">♾️ AutoPlay</button>
+            </div>
+
+            <div class="vol-row">
+              <span style="font-size:0.84rem;font-weight:600;">🔊 Volume</span>
+              <div class="vol-slider-wrap">
+                <input type="range" id="volumeSlider" min="10" max="150" step="5" value="100" />
+                <span class="vol-val" id="volumeValue">100%</span>
+              </div>
+              <div class="btn-row">
+                <button class="sm" onclick="setVolumeQuick(50)">50%</button>
+                <button class="sm" onclick="setVolumeQuick(100)">100%</button>
+                <button class="sm" onclick="setVolumeQuick(125)">125%</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="subhead">🎛️ Audio Filter Presets (Lavalink v4)</div>
+          <div class="btn-row" id="filterPills">
+            <button class="pill active" data-filter="off" onclick="setFilter('off')">Normal</button>
+            <button class="pill" data-filter="bassboost" onclick="setFilter('bassboost')">🔊 Bassboost</button>
+            <button class="pill" data-filter="nightcore" onclick="setFilter('nightcore')">⚡ Nightcore</button>
+            <button class="pill" data-filter="slowed" onclick="setFilter('slowed')">🌙 Slowed</button>
+            <button class="pill" data-filter="vaporwave" onclick="setFilter('vaporwave')">🌊 Vaporwave</button>
+            <button class="pill" data-filter="8d" onclick="setFilter('8d')">🌀 8D Audio</button>
+            <button class="pill" data-filter="karaoke" onclick="setFilter('karaoke')">🎤 Karaoke</button>
+            <button class="pill" data-filter="tremolo" onclick="setFilter('tremolo')">〰️ Tremolo</button>
+          </div>
+
+          <div class="channel-row">
+            <input type="text" id="musicInput" placeholder="Judul lagu, link YouTube / YT Music, atau Spotify..." onkeydown="if(event.key==='Enter') playMusic()" />
+            <button class="success" onclick="playMusic()">▶️ Play / Antre</button>
+          </div>
         </div>
-        <div class="stat">
-          <div class="stat-label">Audio State</div>
-          <div class="stat-value" id="audioDisplay">-</div>
+
+        <div class="card">
+          <h2 id="queueHeader">📜 Antrean Lagu (0)</h2>
+          <div class="queue-list" id="queueList">
+            <div class="empty-hint">Antrean kosong.</div>
+          </div>
         </div>
-        <div class="stat">
-          <div class="stat-label">DAVE E2EE</div>
-          <div class="stat-value" id="daveDisplay">-</div>
+      </section>
+
+      <!-- PAGE 2: PLAYLISTS & SLEEP TIMER -->
+      <section class="page-view" id="page-playlists">
+        <div class="page-header">
+          <div>
+            <h1>💾 Saved Playlists &amp; Sleep Timer</h1>
+            <div class="page-subtitle">Simpan antrean favorit permanen dan jadwalkan waktu berhenti otomatis.</div>
+          </div>
         </div>
-        <div class="stat">
-          <div class="stat-label">Uptime</div>
-          <div class="stat-value" id="uptimeDisplay">-</div>
+
+        <div class="two-col">
+          <div class="card">
+            <h2>📁 Saved Playlists</h2>
+            <div class="channel-row" style="margin-top:0;">
+              <input type="text" id="playlistNameInput" placeholder="Nama playlist baru (simpan antrean)..." onkeydown="if(event.key==='Enter') savePlaylist()" />
+              <button class="primary sm" onclick="savePlaylist()">💾 Simpan</button>
+            </div>
+            <div class="item-list" id="playlistList" style="max-height:360px;">
+              <div class="empty-hint">Belum ada playlist tersimpan.</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>⏰ Sleep Timer</h2>
+            <div id="timerActiveBanner" class="timer-banner hidden">
+              <div id="timerActiveText">Timer aktif</div>
+              <button class="danger sm" onclick="sendAction('timer_cancel')">✖️ Batal</button>
+            </div>
+
+            <div class="subhead" style="margin-top:0;">Preset Cepat</div>
+            <div class="btn-row" style="margin-bottom:14px;">
+              <button class="sm" onclick="setQuickTimer(15)">15 Menit</button>
+              <button class="sm" onclick="setQuickTimer(30)">30 Menit</button>
+              <button class="sm" onclick="setQuickTimer(60)">1 Jam</button>
+              <button class="sm" onclick="setQuickTimer(90)">90 Menit</button>
+              <button class="sm" onclick="setQuickTimer(120)">2 Jam</button>
+            </div>
+
+            <div class="subhead">Durasi &amp; Aksi Kustom</div>
+            <div class="channel-row" style="margin-top:0;">
+              <input type="number" id="timerMinutes" min="1" max="480" value="30" placeholder="Menit (1-480)" style="flex:0 1 115px;" />
+              <select id="timerAction" style="flex:1 1 170px;">
+                <option value="leave">Keluar Voice &amp; Stop</option>
+                <option value="stop">Stop Musik (Tetap di Voice)</option>
+              </select>
+              <button class="primary sm" onclick="setCustomTimer()">Pasang</button>
+            </div>
+          </div>
         </div>
+      </section>
+
+      <!-- PAGE 3: VOICE & LAVALINK NODES -->
+      <section class="page-view" id="page-voice">
+        <div class="page-header">
+          <div>
+            <h1>🎙️ Voice Controls &amp; Lavalink Nodes</h1>
+            <div class="page-subtitle">Atur koneksi voice channel 24/7, pengaturan izin, dan server audio Lavalink v4.</div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <h2>🎧 Kontrol Voice Channel</h2>
+            <div class="btn-grid">
+              <button class="primary" id="btnJoin" onclick="sendAction('join')">🔄 Reconnect</button>
+              <button class="danger" id="btnLeave" onclick="sendAction('leave')">⏹️ Leave</button>
+              <button id="btnMute" onclick="sendAction('mute')">🔇 Mute</button>
+              <button id="btnDeaf" onclick="sendAction('deaf')">🎧 Deafen</button>
+            </div>
+
+            <div class="subhead">Pindah Voice Channel</div>
+            <div class="channel-row" style="margin-top:0;">
+              <select id="channelSelect" onchange="onSelectChannel()">
+                <option value="">-- Pilih Voice Channel --</option>
+              </select>
+            </div>
+            <div class="channel-row">
+              <input type="text" id="channelInput" placeholder="Atau masukkan Voice Channel ID..." />
+              <button class="primary sm" onclick="switchChannel()">Pindah Channel</button>
+            </div>
+
+            <div class="subhead">Pengaturan Server Live</div>
+            <div class="btn-row">
+              <button class="sm" id="btnPublicControls" onclick="sendAction('toggle_public_controls')">🔒 Kontrol: Admin</button>
+              <button class="sm" id="btnAutoLeave" onclick="sendAction('toggle_auto_leave')">♾️ Mode: 24/7</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>
+              <span>🛰️ Lavalink v4 Nodes</span>
+              <button class="sm" onclick="toggleCustomNodeForm()">+ Node Kustom</button>
+            </h2>
+            <div style="font-size:0.84rem;color:var(--muted);margin-bottom:12px;" id="nodeSummary">
+              Mengecek koneksi Lavalink...
+            </div>
+
+            <div class="channel-row" style="margin-top:0;">
+              <select id="nodeSelect">
+                <option value="">-- Pilih Node Lavalink --</option>
+              </select>
+              <button class="primary sm" onclick="switchSelectedNode()">Pindah</button>
+              <button class="sm" onclick="sendAction('node_switch', { node: '' })">⚡ Auto</button>
+            </div>
+
+            <div id="customNodeBox" class="custom-node-box hidden">
+              <div style="font-size:0.82rem;font-weight:700;">Tambah Custom Lavalink v4 Node</div>
+              <div class="channel-row" style="margin-top:0;">
+                <input type="text" id="nodeName" placeholder="Nama label (opsional)" />
+                <input type="text" id="nodeHost" placeholder="Host (contoh: lava.example.com)" />
+              </div>
+              <div class="channel-row" style="margin-top:0;">
+                <input type="number" id="nodePort" placeholder="Port (443 / 2333)" value="443" style="flex:0 1 120px;" />
+                <input type="text" id="nodePass" placeholder="Password node" />
+                <label class="checkbox-label">
+                  <input type="checkbox" id="nodeSecure" checked /> SSL
+                </label>
+              </div>
+              <div class="btn-row">
+                <button class="success sm" onclick="addCustomNode()">💾 Simpan &amp; Sambungkan</button>
+                <button class="danger sm" id="btnClearCustomNodes" onclick="sendAction('node_clear_custom')">🗑️ Hapus Custom</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 4: ADMIN & BOT PRESENCE -->
+      <section class="page-view" id="page-admin">
+        <div class="page-header">
+          <div>
+            <h1>🛡️ Admin Panel &amp; Custom Status</h1>
+            <div class="page-subtitle">Ubah tampilan status/aktivitas bot di Discord dan kelola sinkronisasi slash command.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>✨ Custom Bot Presence</h2>
+          <div class="presence-card">
+            <div class="presence-avatar">
+              🎧
+              <span class="presence-dot" id="presenceDot"></span>
+            </div>
+            <div>
+              <div style="font-weight:700;font-size:0.95rem;" id="presenceBotName">Kei Archive Bot</div>
+              <div style="font-size:0.83rem;color:var(--muted);">
+                <span id="presencePreviewLabel">Listening to</span>
+                <strong style="color:var(--text);" id="presencePreviewText">/voice | /play</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="channel-row" style="margin-top:0;">
+            <select id="presenceOnline" style="flex:0 1 165px;" onchange="updatePresencePreview()">
+              <option value="online">🟢 Online</option>
+              <option value="idle">🟡 Idle</option>
+              <option value="dnd">🔴 Do Not Disturb</option>
+              <option value="invisible">⚫ Invisible</option>
+            </select>
+            <select id="presenceType" style="flex:0 1 170px;" onchange="updatePresencePreview()">
+              <option value="2">Listening to</option>
+              <option value="0">Playing</option>
+              <option value="3">Watching</option>
+              <option value="5">Competing in</option>
+              <option value="4">Custom</option>
+            </select>
+            <input type="text" id="presenceText" placeholder="Teks status (misal: /voice | /play)" oninput="updatePresencePreview()" />
+            <button class="primary" onclick="savePresence()">💾 Simpan Status</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>🧹 Reset Cache &amp; Filter Audio</h2>
+          <div style="font-size:0.84rem;color:var(--muted);margin-bottom:12px;">
+            Bersihkan cache pencarian &amp; lirik di memori, hapus riwayat lagu, serta kembalikan filter audio &amp; volume ke default (100%).
+          </div>
+          <div class="stats" style="margin-bottom:14px;">
+            <div class="stat">
+              <div class="stat-label">Search Cache</div>
+              <div class="stat-value" id="adminSearchCache">0 entri</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">Lyrics Cache</div>
+              <div class="stat-value" id="adminLyricsCache">0 entri</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">Riwayat Lagu</div>
+              <div class="stat-value" id="adminHistoryCount">0 lagu</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">Filter &amp; Volume</div>
+              <div class="stat-value" id="adminFilterVol">Normal (Off) • 100%</div>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button class="primary" onclick="sendAction('admin_reset_all')">🧹 Reset Cache &amp; Filter</button>
+            <button onclick="sendAction('admin_clear_cache')">🗄️ Clear Cache</button>
+            <button onclick="sendAction('admin_reset_filter')">🎛️ Reset Filter</button>
+            <button onclick="sendAction('admin_reset_volume')">🔊 Volume 100%</button>
+            <button class="danger" onclick="sendAction('admin_clear_history')">🗑️ Clear History</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>🔄 Maintenance Slash Commands &amp; Invite</h2>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+            <div style="font-size:0.85rem;color:var(--muted);max-width:600px;">
+              Bersihkan global slash command lama dan daftarkan ulang seluruh 17 slash command secara atomik ke semua server agar tidak bentrok setelah update.
+            </div>
+            <button class="primary" onclick="sendAction('reset_commands')">🔄 Reset &amp; Sync Commands</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 5: LIVE CONSOLE LOGS -->
+      <section class="page-view" id="page-logs">
+        <div class="page-header">
+          <div>
+            <h1>📟 Live Console Log</h1>
+            <div class="page-subtitle">Pantau aktivitas Gateway, Lavalink, musik, dan aksi dashboard secara real-time.</div>
+          </div>
+          <div class="btn-row">
+            <button class="sm" id="btnAutoScroll" onclick="toggleAutoScroll()">⬇️ Auto-Scroll: ON</button>
+            <button class="sm" onclick="copyLogs()">📋 Copy</button>
+            <button class="sm primary" onclick="refreshStatus()">🔄 Refresh</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="channel-row" style="margin-top:0;margin-bottom:10px;">
+            <input type="text" id="logFilterInput" placeholder="Filter log (misal: Music, Lavalink, Web UI, Error)..." oninput="renderLogs()" />
+          </div>
+          <div class="logs" id="logBox">Memuat status...</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Persistent Mini-Player (shown on other pages when music is playing) -->
+  <div class="mini-player hidden" id="miniPlayer">
+    <div class="mini-left" onclick="switchPage('player')">
+      <span style="font-size:1.1rem;">🎶</span>
+      <div style="min-width:0;">
+        <div class="mini-title" id="miniTitle">-</div>
+        <div class="mini-sub" id="miniSub">00:00 / 00:00</div>
       </div>
     </div>
-
-    <div class="card">
-      <h2>Kontrol Bot</h2>
-      <div class="auth-bar" id="authBar">
-        <input type="password" id="passwordInput" placeholder="Masukkan WEB_PASSWORD untuk kontrol..." />
-        <button onclick="savePassword()">Simpan Password</button>
-      </div>
-
-      <div class="btn-grid">
-        <button class="primary" id="btnJoin" onclick="sendAction('join')">🔄 Reconnect</button>
-        <button class="danger" id="btnLeave" onclick="sendAction('leave')">⏹️ Leave</button>
-        <button id="btnMute" onclick="sendAction('mute')">🔇 Mute</button>
-        <button id="btnDeaf" onclick="sendAction('deaf')">🎧 Deafen</button>
-      </div>
-
-      <div class="channel-row">
-        <select id="channelSelect" onchange="onSelectChannel()">
-          <option value="">-- Pilih Voice Channel --</option>
-        </select>
-        <input type="text" id="channelInput" placeholder="Atau masukkan Voice Channel ID..." />
-        <button class="primary" onclick="switchChannel()">Pindah Channel</button>
-      </div>
-      <div class="toast" id="toast"></div>
-    </div>
-
-    <div class="card">
-      <h2>🎵 Music Player (YouTube / YT Music / Spotify)</h2>
-      <div class="now-playing">
-        <div id="nowPlayingText" style="font-size:0.92rem;color:var(--muted);">Tidak ada musik diputar.</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button id="btnMusicBack" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_back')" disabled>⏮️ Back</button>
-          <button id="btnMusicPause" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_pause')" disabled>⏸️ Pause</button>
-          <button id="btnMusicSkip" class="primary" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_skip')" disabled>⏭️ Skip</button>
-          <button id="btnMusicStop" class="danger" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_stop')" disabled>⏹️ Stop</button>
-          <button id="btnMusicShuffle" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_shuffle')" disabled>🔀 Shuffle</button>
-          <button id="btnMusicLoop" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_loop')">🔁 Loop: Off</button>
-          <button id="btnMusicAutoplay" style="padding:7px 12px;font-size:0.84rem;" onclick="sendAction('music_autoplay')">♾️ AutoPlay</button>
-        </div>
-      </div>
-      <div class="channel-row" style="margin-top:0;">
-        <input type="text" id="musicInput" placeholder="Judul lagu, link YouTube / YT Music, atau Spotify..." onkeydown="if(event.key==='Enter') playMusic()" />
-        <button class="success" onclick="playMusic()">▶️ Play / Antre</button>
-      </div>
-      <div class="queue-list" id="queueList"></div>
-    </div>
-
-    <div class="card">
-      <h2>🛡️ Admin Panel — Custom Status Bot</h2>
-      <div style="background:#090c10;border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px;">
-        <div id="presencePreviewLabel" style="font-size:0.78rem;color:var(--muted);">Listening to</div>
-        <div id="presencePreviewText" style="font-size:0.98rem;font-weight:700;margin-top:2px;">/voice | /play</div>
-      </div>
-      <div class="channel-row" style="margin-top:0;">
-        <select id="presenceOnline" style="flex:0 1 160px;" onchange="updatePresencePreview()">
-          <option value="online">🟢 Online</option>
-          <option value="idle">🟡 Idle</option>
-          <option value="dnd">🔴 Do Not Disturb</option>
-          <option value="invisible">⚫ Invisible</option>
-        </select>
-        <select id="presenceType" style="flex:0 1 170px;" onchange="updatePresencePreview()">
-          <option value="2">Listening to</option>
-          <option value="0">Playing</option>
-          <option value="3">Watching</option>
-          <option value="5">Competing in</option>
-          <option value="4">Custom</option>
-        </select>
-        <input type="text" id="presenceText" placeholder="Teks status (misal: /voice | /play atau m!help)" oninput="updatePresencePreview()" />
-        <button class="primary" onclick="savePresence()">💾 Simpan Status</button>
-      </div>
-      <div style="margin-top:12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding-top:12px;border-top:1px solid var(--border);">
-        <span style="font-size:0.84rem;color:var(--muted);">Bersihkan command global lama & sinkron ulang semua slash command agar tidak dobel/bentrok setelah update.</span>
-        <button onclick="sendAction('reset_commands')">🔄 Reset & Sync Slash Commands</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="log-header">
-        <h2 style="margin:0;">Live Console Log</h2>
-        <button style="padding:6px 10px;font-size:0.8rem;" onclick="refreshStatus()">Refresh</button>
-      </div>
-      <div class="logs" id="logBox">Memuat status...</div>
+    <div class="btn-row" style="flex-shrink:0;">
+      <button class="sm primary" id="miniPauseBtn" onclick="sendAction('music_pause')">⏸️</button>
+      <button class="sm" onclick="sendAction('music_skip')">⏭️</button>
+      <button class="sm" onclick="switchPage('player')">Buka Player</button>
     </div>
   </div>
 
+  <div class="toast-float" id="toast"></div>
+
   <script>
+    // --- Multi-Page Navigation ---
+    const VALID_PAGES = ["player", "playlists", "voice", "admin", "logs"];
+    let currentPage = "player";
+
+    function switchPage(page, updateHash = true) {
+      if (!VALID_PAGES.includes(page)) page = "player";
+      currentPage = page;
+      document.querySelectorAll(".page-view").forEach(el => {
+        el.classList.toggle("active", el.id === "page-" + page);
+      });
+      document.querySelectorAll("#navMenu .nav-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.page === page);
+      });
+      if (updateHash && location.hash !== "#" + page) {
+        history.replaceState(null, "", "#" + page);
+      }
+      updateMiniPlayerVisibility();
+    }
+
+    window.addEventListener("hashchange", () => {
+      const h = location.hash.replace("#", "");
+      if (VALID_PAGES.includes(h)) switchPage(h, false);
+    });
+    const initHash = location.hash.replace("#", "");
+    if (VALID_PAGES.includes(initHash)) switchPage(initHash, false);
+
+    // --- Auth & Toast ---
     let savedPassword = localStorage.getItem("kei_web_pw") || "";
     const pwInput = document.getElementById("passwordInput");
     if (savedPassword) pwInput.value = savedPassword;
@@ -365,10 +1023,23 @@
       setToast("Password disimpan di browser.", "ok");
     }
 
+    let toastTimer = null;
     function setToast(msg, cls = "") {
       const el = document.getElementById("toast");
       el.textContent = msg;
-      el.className = "toast " + cls;
+      el.className = "toast-float show " + cls;
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.classList.remove("show"); }, 3200);
+    }
+
+    function fmtTime(totalSecs) {
+      totalSecs = Math.max(0, Math.floor(totalSecs || 0));
+      const h = Math.floor(totalSecs / 3600);
+      const m = Math.floor((totalSecs % 3600) / 60);
+      const s = totalSecs % 60;
+      const mm = String(m).padStart(2, "0");
+      const ss = String(s).padStart(2, "0");
+      return h > 0 ? (h + ":" + mm + ":" + ss) : (mm + ":" + ss);
     }
 
     function onSelectChannel() {
@@ -415,31 +1086,160 @@
       const input = document.getElementById("musicInput");
       const query = input.value.trim();
       if (!query) {
-        setToast("Masukkan judul lagu atau link YouTube.", "err");
+        setToast("Masukkan judul lagu atau link YouTube / Spotify.", "err");
         return;
       }
       input.value = "";
       sendAction("play", { query });
     }
 
-    const ACTIVITY_LABELS = { "0": "Playing", "2": "Listening to", "3": "Watching", "4": "Custom Status", "5": "Competing in" };
-    let presenceInitialized = false;
+    // --- Seek Bar & Mini-Player Live Tick ---
+    const seekSlider = document.getElementById("seekSlider");
+    let isSeeking = false;
+    let liveTrack = { active: false, paused: false, posMs: 0, durSecs: 0, syncedAt: 0, title: "" };
 
+    function updateMiniPlayerVisibility() {
+      const bar = document.getElementById("miniPlayer");
+      bar.classList.toggle("hidden", currentPage === "player" || !liveTrack.active);
+    }
+
+    seekSlider.addEventListener("input", () => {
+      isSeeking = true;
+      document.getElementById("posLabel").textContent = fmtTime(Number(seekSlider.value));
+    });
+    seekSlider.addEventListener("change", () => {
+      const targetSecs = Number(seekSlider.value);
+      isSeeking = false;
+      liveTrack.posMs = targetSecs * 1000;
+      liveTrack.syncedAt = Date.now();
+      sendAction("music_seek", { position_ms: targetSecs * 1000 });
+    });
+
+    setInterval(() => {
+      if (!liveTrack.active || liveTrack.paused || isSeeking) return;
+      const elapsed = Date.now() - liveTrack.syncedAt;
+      const curSecs = Math.floor((liveTrack.posMs + elapsed) / 1000);
+      if (liveTrack.durSecs > 0) {
+        const clamped = Math.min(curSecs, liveTrack.durSecs);
+        seekSlider.value = clamped;
+        document.getElementById("posLabel").textContent = fmtTime(clamped);
+        document.getElementById("miniSub").textContent = fmtTime(clamped) + " / " + fmtTime(liveTrack.durSecs);
+      } else {
+        document.getElementById("posLabel").textContent = fmtTime(curSecs);
+        document.getElementById("miniSub").textContent = fmtTime(curSecs) + " / LIVE";
+      }
+    }, 500);
+
+    // --- Volume Slider ---
+    const volumeSlider = document.getElementById("volumeSlider");
+    let isDraggingVolume = false;
+    volumeSlider.addEventListener("input", () => {
+      isDraggingVolume = true;
+      document.getElementById("volumeValue").textContent = volumeSlider.value + "%";
+    });
+    volumeSlider.addEventListener("change", () => {
+      isDraggingVolume = false;
+      sendAction("music_volume", { volume: parseInt(volumeSlider.value, 10) });
+    });
+    function setVolumeQuick(val) {
+      volumeSlider.value = val;
+      document.getElementById("volumeValue").textContent = val + "%";
+      sendAction("music_volume", { volume: val });
+    }
+
+    // --- Audio Filter ---
+    function setFilter(preset) { sendAction("music_filter", { filter: preset }); }
+
+    // --- Playlists ---
+    function savePlaylist() {
+      const inp = document.getElementById("playlistNameInput");
+      const name = inp.value.trim();
+      if (!name) {
+        setToast("Masukkan nama playlist terlebih dahulu.", "err");
+        return;
+      }
+      inp.value = "";
+      sendAction("playlist_save", { name });
+    }
+
+    // --- Sleep Timer ---
+    function setQuickTimer(minutes) {
+      sendAction("timer_set", { minutes, timer_action: document.getElementById("timerAction").value });
+    }
+    function setCustomTimer() {
+      const minutes = parseInt(document.getElementById("timerMinutes").value, 10);
+      if (!minutes || minutes < 1 || minutes > 480) {
+        setToast("Durasi timer harus antara 1 sampai 480 menit.", "err");
+        return;
+      }
+      sendAction("timer_set", { minutes, timer_action: document.getElementById("timerAction").value });
+    }
+
+    // --- Lavalink Nodes ---
+    function toggleCustomNodeForm() { document.getElementById("customNodeBox").classList.toggle("hidden"); }
+    function switchSelectedNode() {
+      const node = document.getElementById("nodeSelect").value;
+      if (!node) { setToast("Pilih node Lavalink dulu atau klik Auto.", "err"); return; }
+      sendAction("node_switch", { node });
+    }
+    function addCustomNode() {
+      const name = document.getElementById("nodeName").value.trim();
+      const host = document.getElementById("nodeHost").value.trim();
+      const port = parseInt(document.getElementById("nodePort").value, 10);
+      const password = document.getElementById("nodePass").value.trim();
+      const secure = document.getElementById("nodeSecure").checked;
+      if (!host || !port || !password) {
+        setToast("Isi Host, Port, dan Password node Lavalink.", "err");
+        return;
+      }
+      sendAction("node_add", { name, host, port, password, secure });
+    }
+
+    // --- Presence ---
+    const ACTIVITY_LABELS = { "0": "Playing", "2": "Listening to", "3": "Watching", "4": "Custom Status", "5": "Competing in" };
+    const ONLINE_COLORS = { online: "#2ecc71", idle: "#f1c40f", dnd: "#e74c3c", invisible: "#8b949e" };
+    let presenceInitialized = false;
     function updatePresencePreview() {
+      const online = document.getElementById("presenceOnline").value;
       const t = document.getElementById("presenceType").value;
       const txt = document.getElementById("presenceText").value.trim();
       document.getElementById("presencePreviewLabel").textContent = ACTIVITY_LABELS[t] || "Listening to";
       document.getElementById("presencePreviewText").textContent = txt || "(kosong)";
+      document.getElementById("presenceDot").style.background = ONLINE_COLORS[online] || "#2ecc71";
+    }
+    function savePresence() {
+      sendAction("presence", {
+        online_status: document.getElementById("presenceOnline").value,
+        activity_type: parseInt(document.getElementById("presenceType").value, 10),
+        activity_text: document.getElementById("presenceText").value.trim()
+      });
     }
 
-    function savePresence() {
-      const online_status = document.getElementById("presenceOnline").value;
-      const activity_type = parseInt(document.getElementById("presenceType").value, 10);
-      const activity_text = document.getElementById("presenceText").value.trim();
-      sendAction("presence", { online_status, activity_type, activity_text });
+    // --- Logs ---
+    let latestLogs = [];
+    let autoScrollLogs = true;
+    function toggleAutoScroll() {
+      autoScrollLogs = !autoScrollLogs;
+      document.getElementById("btnAutoScroll").textContent = "⬇️ Auto-Scroll: " + (autoScrollLogs ? "ON" : "OFF");
+    }
+    function renderLogs() {
+      const q = document.getElementById("logFilterInput").value.trim().toLowerCase();
+      const filtered = q ? latestLogs.filter(l => l.toLowerCase().includes(q)) : latestLogs;
+      const logBox = document.getElementById("logBox");
+      logBox.textContent = filtered.join("\n") || "Tidak ada log yang cocok.";
+      if (autoScrollLogs) logBox.scrollTop = logBox.scrollHeight;
+    }
+    async function copyLogs() {
+      try {
+        await navigator.clipboard.writeText(document.getElementById("logBox").textContent);
+        setToast("Log berhasil disalin!", "ok");
+      } catch (_) {
+        setToast("Gagal menyalin log.", "err");
+      }
     }
 
     let lastChannelSignature = "";
+    let lastNodeSignature = "";
     let currentInviteUrl = "";
 
     async function copyInvite() {
@@ -458,12 +1258,12 @@
         if (!res.ok) return;
         const s = await res.json();
 
-        document.getElementById("botName").textContent = s.bot_username || "Always-On Voice Bot";
-        const serverBadge = s.guild_count ? (s.guild_count + " Server • ") : "";
+        const bName = s.bot_username || "Kei Archive Bot";
+        document.getElementById("botName").textContent = bName;
+        document.getElementById("presenceBotName").textContent = bName;
         document.getElementById("guildInfo").textContent =
-          serverBadge +
-          (s.guild_id ? ("Guild ID: " + s.guild_id) : "Standby — pilih channel di bawah atau tag @Bot #nama-voice") +
-          (s.endpoint ? " • " + s.endpoint : "");
+          (s.guild_count ? (s.guild_count + " Server") : "Standby") +
+          (s.ping_ms ? (" • " + s.ping_ms + " ms") : "");
 
         const inviteBtn = document.getElementById("inviteBtn");
         const copyInviteBtn = document.getElementById("copyInviteBtn");
@@ -483,26 +1283,54 @@
 
         const chLabel = !s.channel_id
           ? "Belum dipilih"
-          : (s.channel_name ? ("🔊 " + s.channel_name + " (" + s.channel_id + ")") : s.channel_id);
+          : (s.channel_name ? ("🔊 " + s.channel_name) : s.channel_id);
         document.getElementById("channelDisplay").textContent = chLabel;
+
+        const lv = s.lavalink || {};
+        const lvPing = lv.ping_ms ? (" • " + lv.ping_ms + " ms") : "";
+        document.getElementById("nodeDisplay").textContent =
+          lv.active_node ? ("🛰️ " + lv.active_node + lvPing) : "Menghubungkan...";
+        const badgeNode = document.getElementById("badgeNode");
+        badgeNode.textContent = lv.active_node ? (lv.ping_ms ? (lv.ping_ms + "ms") : "OK") : "...";
+        badgeNode.classList.toggle("live", !!lv.active_node);
+
+        const vol = s.volume ?? 100;
         document.getElementById("audioDisplay").textContent =
-          (s.self_mute ? "🔇 Muted" : "🎙️ Unmuted") + " • " + (s.self_deaf ? "🎧 Deafened" : "🔊 Undeafened");
-        document.getElementById("daveDisplay").textContent =
-          s.dave_version !== null ? ("DAVE v" + s.dave_version) : "-";
+          (s.self_mute ? "🔇 Muted" : "🎙️ Unmuted") + " • 🔊 " + vol + "%";
         document.getElementById("uptimeDisplay").textContent =
           s.uptime + (s.ping_ms ? (" • " + s.ping_ms + " ms") : "");
+
+        if (!isDraggingVolume) {
+          volumeSlider.value = vol;
+          document.getElementById("volumeValue").textContent = vol + "%";
+        }
+
+        const activeFilter = s.audio_filter || "off";
+        document.getElementById("filterBadge").textContent =
+          "Filter: " + (activeFilter === "off" ? "Normal" : activeFilter);
+        document.querySelectorAll("#filterPills button").forEach(btn => {
+          btn.classList.toggle("active", btn.dataset.filter === activeFilter);
+        });
 
         const btnJoin = document.getElementById("btnJoin");
         btnJoin.textContent = (s.paused || !s.has_target) ? "▶️ Join Voice" : "🔄 Reconnect";
         btnJoin.className = (s.paused || !s.has_target) ? "success" : "primary";
         btnJoin.disabled = !s.has_target;
-
         document.getElementById("btnLeave").disabled = s.paused || !s.has_target;
         document.getElementById("btnMute").textContent = s.self_mute ? "🎙️ Unmute" : "🔇 Mute";
         document.getElementById("btnDeaf").textContent = s.self_deaf ? "🔊 Undeafen" : "🎧 Deafen";
 
+        const st = s.settings || {};
+        const btnPub = document.getElementById("btnPublicControls");
+        btnPub.textContent = st.public_controls ? "🔓 Public Controls: ON" : "🔒 Public Controls: Admin";
+        btnPub.className = "sm " + (st.public_controls ? "success" : "");
+        const btnAutoLeave = document.getElementById("btnAutoLeave");
+        btnAutoLeave.textContent = st.auto_leave_empty ? "🚪 Mode: Auto-Leave Sepi" : "♾️ Mode: Always-On 24/7";
+        btnAutoLeave.className = "sm " + (st.auto_leave_empty ? "primary" : "");
+
         document.getElementById("authBar").className = "auth-bar" + (s.auth_required ? " visible" : "");
 
+        // Channels
         const channels = s.voice_channels || [];
         const sig = channels.map(c => c.guild_id + ":" + c.id + ":" + c.name).join("|") + "::" + (s.channel_id || "");
         if (sig !== lastChannelSignature) {
@@ -520,33 +1348,92 @@
           }
         }
 
-        const logBox = document.getElementById("logBox");
-        const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 40;
-        logBox.textContent = (s.logs || []).join("\n") || "Belum ada log.";
-        if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+        // Nodes
+        const nodes = lv.nodes || [];
+        document.getElementById("nodeSummary").textContent = lv.active_node
+          ? ("Aktif: " + lv.active_node + lvPing + (lv.voice_connected ? " • Voice Terhubung" : " • Menunggu Voice"))
+          : "Belum terhubung ke node Lavalink.";
+        document.getElementById("btnClearCustomNodes").disabled = !(lv.custom_count > 0);
+        const nodeSig = nodes.map(n => n.name + ":" + n.host + ":" + n.port).join("|") + "::" + (lv.active_node || "");
+        if (nodeSig !== lastNodeSignature) {
+          lastNodeSignature = nodeSig;
+          const nsel = document.getElementById("nodeSelect");
+          nsel.innerHTML = '<option value="">-- Pilih Node (' + nodes.length + ') --</option>';
+          for (const n of nodes) {
+            const opt = document.createElement("option");
+            opt.value = n.name;
+            opt.textContent = (n.is_custom ? "⭐ " : "") + n.name + " (" + n.host + ":" + n.port + (n.secure ? " SSL" : "") + ")";
+            if (n.name === lv.active_node) opt.selected = true;
+            nsel.appendChild(opt);
+          }
+        }
 
+        // Now Playing
         const np = s.now_playing;
         const q = s.music_queue || [];
-        const npEl = document.getElementById("nowPlayingText");
+        document.getElementById("badgeQueue").textContent = q.length + (np ? 1 : 0);
+        const titleEl = document.getElementById("nowPlayingTitle");
+        const metaEl = document.getElementById("nowPlayingMeta");
+        const thumbEl = document.getElementById("npThumb");
+
         if (np) {
-          npEl.innerHTML = "";
-          const prefix = document.createTextNode((s.music_paused ? "⏸️ " : "🎶 ") + "Now Playing: ");
+          titleEl.innerHTML = "";
+          const prefix = document.createTextNode(s.music_paused ? "⏸️ " : "🎶 ");
           const link = document.createElement("a");
           link.href = np.url;
           link.target = "_blank";
           link.rel = "noopener noreferrer";
           link.textContent = np.title;
-          const suffix = document.createTextNode(" • " + (np.author || "") + " (" + np.duration + ") • req: " + np.requested_by);
-          npEl.appendChild(prefix);
-          npEl.appendChild(link);
-          npEl.appendChild(suffix);
-          npEl.style.color = "var(--text)";
+          titleEl.appendChild(prefix);
+          titleEl.appendChild(link);
+          titleEl.style.color = "var(--text)";
+          metaEl.textContent = (np.author || "Unknown Artist") + " • Durasi: " + np.duration + " • Req: " + np.requested_by;
+
+          if (np.thumbnail) {
+            thumbEl.src = np.thumbnail;
+            thumbEl.classList.remove("hidden");
+          } else {
+            thumbEl.classList.add("hidden");
+          }
+
+          const durSecs = np.duration_secs || 0;
+          const posMs = np.position_ms || 0;
+          liveTrack = { active: true, paused: !!s.music_paused, posMs, durSecs, syncedAt: Date.now(), title: np.title };
+          document.getElementById("miniTitle").textContent = np.title;
+          document.getElementById("miniSub").textContent = fmtTime(posMs / 1000) + " / " + (durSecs > 0 ? fmtTime(durSecs) : "LIVE");
+          document.getElementById("miniPauseBtn").textContent = s.music_paused ? "▶️" : "⏸️";
+
+          if (!isSeeking) {
+            if (durSecs > 0) {
+              seekSlider.disabled = false;
+              seekSlider.max = durSecs;
+              seekSlider.value = Math.min(Math.floor(posMs / 1000), durSecs);
+              document.getElementById("posLabel").textContent = fmtTime(posMs / 1000);
+              document.getElementById("durLabel").textContent = fmtTime(durSecs);
+            } else {
+              seekSlider.disabled = true;
+              seekSlider.max = 100;
+              seekSlider.value = 100;
+              document.getElementById("posLabel").textContent = fmtTime(posMs / 1000);
+              document.getElementById("durLabel").textContent = "LIVE";
+            }
+          }
         } else {
-          npEl.textContent = "Tidak ada musik diputar.";
-          npEl.style.color = "var(--muted)";
+          liveTrack = { active: false, paused: false, posMs: 0, durSecs: 0, syncedAt: 0, title: "" };
+          titleEl.textContent = "Tidak ada musik diputar.";
+          titleEl.style.color = "var(--muted)";
+          metaEl.textContent = "Ketik judul lagu atau tempel link YouTube / YT Music / Spotify di bawah.";
+          thumbEl.classList.add("hidden");
+          seekSlider.disabled = true;
+          seekSlider.value = 0;
+          document.getElementById("posLabel").textContent = "00:00";
+          document.getElementById("durLabel").textContent = "00:00";
         }
+        updateMiniPlayerVisibility();
 
         document.getElementById("btnMusicBack").disabled = !s.has_history;
+        document.getElementById("btnSeekBack").disabled = !np;
+        document.getElementById("btnSeekFwd").disabled = !np;
         const btnMP = document.getElementById("btnMusicPause");
         btnMP.disabled = !np;
         btnMP.textContent = s.music_paused ? "▶️ Resume" : "⏸️ Pause";
@@ -555,10 +1442,109 @@
         document.getElementById("btnMusicShuffle").disabled = q.length < 2;
         const btnLoop = document.getElementById("btnMusicLoop");
         btnLoop.textContent = "🔁 Loop: " + (s.loop_mode || "Off");
-        btnLoop.className = (s.loop_mode && s.loop_mode !== "Off") ? "primary" : "";
+        btnLoop.className = "sm " + ((s.loop_mode && s.loop_mode !== "Off") ? "primary" : "");
         const btnAP = document.getElementById("btnMusicAutoplay");
         btnAP.textContent = s.autoplay ? "♾️ AutoPlay: On" : "♾️ AutoPlay";
-        btnAP.className = s.autoplay ? "success" : "";
+        btnAP.className = "sm " + (s.autoplay ? "success" : "");
+
+        // Queue
+        document.getElementById("queueHeader").textContent = "📜 Antrean Lagu (" + q.length + ")";
+        const qEl = document.getElementById("queueList");
+        qEl.innerHTML = "";
+        if (q.length === 0) {
+          qEl.innerHTML = '<div class="empty-hint">Antrean kosong.</div>';
+        } else {
+          q.forEach((t, idx) => {
+            const row = document.createElement("div");
+            row.className = "queue-item";
+            const left = document.createElement("div");
+            left.className = "queue-left";
+            const link = document.createElement("a");
+            link.href = t.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = (idx + 1) + ". " + t.title;
+            left.appendChild(link);
+
+            const right = document.createElement("div");
+            right.className = "queue-right";
+            const meta = document.createElement("span");
+            meta.className = "queue-meta";
+            meta.textContent = t.duration + " • " + t.requested_by;
+            const rmBtn = document.createElement("button");
+            rmBtn.className = "sm";
+            rmBtn.textContent = "✕";
+            rmBtn.title = "Hapus dari antrean";
+            rmBtn.onclick = () => sendAction("music_remove", { index: idx });
+            right.appendChild(meta);
+            right.appendChild(rmBtn);
+
+            row.appendChild(left);
+            row.appendChild(right);
+            qEl.appendChild(row);
+          });
+        }
+
+        // Playlists & Timer
+        const pls = s.playlists || [];
+        const tm = s.sleep_timer;
+        const badgePl = document.getElementById("badgePlaylists");
+        badgePl.textContent = tm ? "⏰" : String(pls.length);
+        badgePl.classList.toggle("live", !!tm);
+
+        const plEl = document.getElementById("playlistList");
+        plEl.innerHTML = "";
+        if (pls.length === 0) {
+          plEl.innerHTML = '<div class="empty-hint">Belum ada playlist tersimpan.</div>';
+        } else {
+          pls.forEach(p => {
+            const row = document.createElement("div");
+            row.className = "list-item";
+            const left = document.createElement("div");
+            left.style.minWidth = "0";
+            const nameDiv = document.createElement("div");
+            nameDiv.style.fontWeight = "600";
+            nameDiv.textContent = "📁 " + p.name + " (" + p.track_count + " lagu)";
+            const subDiv = document.createElement("div");
+            subDiv.style.fontSize = "0.76rem";
+            subDiv.style.color = "var(--muted)";
+            subDiv.style.overflow = "hidden";
+            subDiv.style.textOverflow = "ellipsis";
+            subDiv.style.whiteSpace = "nowrap";
+            subDiv.textContent = (p.preview && p.preview.length) ? p.preview.join(" • ") : ("oleh " + p.saved_by);
+            left.appendChild(nameDiv);
+            left.appendChild(subDiv);
+
+            const right = document.createElement("div");
+            right.className = "queue-right";
+            const loadBtn = document.createElement("button");
+            loadBtn.className = "success sm";
+            loadBtn.textContent = "▶️";
+            loadBtn.title = "Putar playlist";
+            loadBtn.onclick = () => sendAction("playlist_load", { name: p.name });
+            const delBtn = document.createElement("button");
+            delBtn.className = "danger sm";
+            delBtn.textContent = "🗑️";
+            delBtn.title = "Hapus playlist";
+            delBtn.onclick = () => sendAction("playlist_delete", { name: p.name });
+            right.appendChild(loadBtn);
+            right.appendChild(delBtn);
+
+            row.appendChild(left);
+            row.appendChild(right);
+            plEl.appendChild(row);
+          });
+        }
+
+        const tmBanner = document.getElementById("timerActiveBanner");
+        if (tm) {
+          tmBanner.classList.remove("hidden");
+          const actLabel = tm.action === "stop" ? "Stop Musik" : "Keluar Voice";
+          document.getElementById("timerActiveText").textContent =
+            "⏰ Sisa " + tm.remaining_label + " → " + actLabel + " (oleh " + tm.set_by + ")";
+        } else {
+          tmBanner.classList.add("hidden");
+        }
 
         if (s.presence && !presenceInitialized) {
           presenceInitialized = true;
@@ -568,23 +1554,16 @@
           updatePresencePreview();
         }
 
-        const qEl = document.getElementById("queueList");
-        qEl.innerHTML = "";
-        q.forEach((t, idx) => {
-          const row = document.createElement("div");
-          row.className = "queue-item";
-          const link = document.createElement("a");
-          link.href = t.url;
-          link.target = "_blank";
-          link.rel = "noopener noreferrer";
-          link.textContent = (idx + 1) + ". " + t.title;
-          const meta = document.createElement("span");
-          meta.className = "queue-meta";
-          meta.textContent = t.duration + " • " + t.requested_by;
-          row.appendChild(link);
-          row.appendChild(meta);
-          qEl.appendChild(row);
-        });
+        const maint = s.maintenance || {};
+        document.getElementById("adminSearchCache").textContent = (maint.search_cache_count ?? 0) + " entri";
+        document.getElementById("adminLyricsCache").textContent = (maint.lyrics_cache_count ?? 0) + " entri";
+        document.getElementById("adminHistoryCount").textContent = (maint.history_count ?? 0) + " lagu";
+        document.getElementById("adminFilterVol").textContent =
+          (maint.audio_filter_label || "Normal (Off)") + " • " + (maint.volume ?? vol) + "%";
+
+        latestLogs = s.logs || [];
+        document.getElementById("badgeLogs").textContent = latestLogs.length;
+        renderLogs();
       } catch (_) {}
     }
 

@@ -1,3 +1,4 @@
+mod admin_tools;
 mod config;
 mod dashboard;
 mod discord;

@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use crate::{
     config::{activity_type_label, parse_activity_type, LavalinkNodeConfig, PresenceConfig},
     discord::{
+        admin::{handle_admin_component, handle_admin_slash},
         panels_extra::{
             build_info_panel, build_lyrics_panel, build_playlist_panel, build_save_playlist_modal,
             build_search_panel, build_settings_panel, build_timer_panel,
@@ -341,6 +342,9 @@ async fn handle_slash_command(
         "settings" => {
             let payload = json!({ "type": 4, "data": build_settings_panel(state) });
             let _ = send_interaction_callback(http, id, token, payload).await;
+        }
+        "admin" => {
+            handle_admin_slash(http, state, interaction, id, token).await;
         }
         "search" => {
             let query = interaction
@@ -704,6 +708,7 @@ async fn handle_component(
         || custom_id.starts_with("pl:")
         || custom_id.starts_with("timer:")
         || custom_id.starts_with("set:")
+        || custom_id.starts_with("admin:")
         || custom_id.starts_with("info:");
     if !is_public_btn
         && custom_id != "voice:refresh"
@@ -717,6 +722,19 @@ async fn handle_component(
             }
         });
         let _ = send_interaction_callback(http, id, token, denied).await;
+        return;
+    }
+
+    if custom_id == "menu:jump" {
+        let page = interaction
+            .pointer("/data/values/0")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let payload = json!({ "type": 7, "data": build_menu_hub(state, page) });
+        if let Err(err) = send_interaction_callback(http, id, token, payload).await {
+            state.log_err(format!("[Discord UI] {err}"));
+        }
         return;
     }
 
@@ -958,6 +976,21 @@ async fn handle_component(
             id,
             token,
             json!({ "type": 7, "data": build_timer_panel(state) }),
+        )
+        .await;
+        return;
+    }
+
+    if custom_id.starts_with("admin:") {
+        handle_admin_component(
+            http,
+            state,
+            interaction,
+            id,
+            token,
+            guild_id,
+            &username,
+            custom_id,
         )
         .await;
         return;

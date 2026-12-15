@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod gateway;
 pub mod guild_cache;
 pub mod interactions;

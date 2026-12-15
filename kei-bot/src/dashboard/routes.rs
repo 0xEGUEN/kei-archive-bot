@@ -1,13 +1,17 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use reqwest::Client as HttpClient;
 use serde_json::{json, Value};
 
 use crate::{
-    config::{parse_activity_type, PresenceConfig},
+    config::{parse_activity_type, LavalinkNodeConfig, PresenceConfig},
+    dashboard::admin_actions,
     discord::slash_commands::reset_and_resync_commands,
-    music,
-    state::{format_duration, format_track_duration, AppState, BotCommand, MusicCommand, VoiceStatus},
+    music::{self, lavalink},
+    state::{
+        format_duration, format_mm_ss, format_track_duration, parse_seek_input, AppState,
+        BotCommand, MusicCommand, SleepTimerAction, VoiceStatus,
+    },
 };
 
 // VIEW_CHANNEL (1<<10) | SEND_MESSAGES (1<<11) | EMBED_LINKS (1<<14) | CONNECT (1<<20) | SPEAK (1<<21)
@@ -80,12 +84,17 @@ pub fn build_status_json(state: &AppState) -> Value {
     let guild_count = state.guild_names.read().map(|m| m.len()).unwrap_or(0);
     let invite_url = build_invite_url(state);
     let presence = state.get_presence();
+    let position_ms = state.current_position_ms();
     let now_playing = state.current_track().map(|t| {
         json!({
             "title": t.title,
             "author": t.author,
             "url": t.webpage_url,
+            "thumbnail": t.thumbnail,
             "duration": format_track_duration(t.duration_secs),
+            "duration_secs": t.duration_secs,
+            "position_ms": position_ms,
+            "position_label": format_mm_ss(position_ms / 1000),
             "requested_by": t.requested_by
         })
     });
@@ -95,9 +104,56 @@ pub fn build_status_json(state: &AppState) -> Value {
         .map(|t| {
             json!({
                 "title": t.title,
+                "author": t.author,
                 "url": t.webpage_url,
                 "duration": format_track_duration(t.duration_secs),
                 "requested_by": t.requested_by
+            })
+        })
+        .collect();
+
+    let active_node = state.active_lavalink().map(|s| s.name);
+    let custom_nodes = state.custom_lavalink_nodes();
+    let nodes: Vec<Value> = lavalink::available_nodes(state)
+        .into_iter()
+        .map(|n| {
+            let is_custom = custom_nodes
+                .iter()
+                .any(|c| c.host.eq_ignore_ascii_case(&n.host) && c.port == n.port);
+            json!({
+                "name": n.name,
+                "host": n.host,
+                "port": n.port,
+                "secure": n.secure,
+                "is_custom": is_custom
+            })
+        })
+        .collect();
+
+    let sleep_timer = state.get_sleep_timer().map(|t| {
+        let now = Instant::now();
+        let remaining_secs = t.expires_at.saturating_duration_since(now).as_secs();
+        json!({
+            "remaining_secs": remaining_secs,
+            "remaining_label": format_duration(remaining_secs),
+            "action": match t.action {
+                SleepTimerAction::LeaveVoice => "leave",
+                SleepTimerAction::StopMusic => "stop",
+            },
+            "set_by": t.set_by
+        })
+    });
+
+    let playlists: Vec<Value> = state
+        .list_playlists()
+        .into_iter()
+        .map(|p| {
+            let preview: Vec<String> = p.tracks.iter().take(3).map(|t| t.title.clone()).collect();
+            json!({
+                "name": p.name,
+                "saved_by": p.saved_by,
+                "track_count": p.tracks.len(),
+                "preview": preview
             })
         })
         .collect();
@@ -118,11 +174,27 @@ pub fn build_status_json(state: &AppState) -> Value {
         "self_deaf": state.is_deafened(),
         "paused": state.is_paused(),
         "music_paused": state.is_music_paused(),
+        "volume": state.volume_percent(),
+        "audio_filter": state.audio_filter(),
         "loop_mode": state.loop_mode_label(),
         "autoplay": state.is_autoplay(),
         "has_history": state.has_history(),
         "now_playing": now_playing,
         "music_queue": music_queue,
+        "lavalink": {
+            "active_node": active_node,
+            "voice_connected": state.is_lavalink_voice_connected(),
+            "ping_ms": state.lavalink_ping_ms(),
+            "custom_count": custom_nodes.len(),
+            "nodes": nodes
+        },
+        "sleep_timer": sleep_timer,
+        "playlists": playlists,
+        "settings": {
+            "public_controls": state.is_public_controls(),
+            "auto_leave_empty": state.auto_leave_empty()
+        },
+        "maintenance": admin_actions::build_maintenance_json(state),
         "presence": {
             "online_status": presence.online_status,
             "activity_type": presence.activity_type,
@@ -136,24 +208,31 @@ pub fn build_status_json(state: &AppState) -> Value {
     })
 }
 
-pub fn handle_action(state: &Arc<AppState>, http: &HttpClient, req_json: &Value) -> Result<&'static str, &'static str> {
+pub fn handle_action(
+    state: &Arc<AppState>,
+    http: &HttpClient,
+    req_json: &Value,
+) -> Result<String, String> {
     let action = req_json.get("action").and_then(Value::as_str).unwrap_or("");
+    if let Some(res) = admin_actions::handle_action(state, action) {
+        return res;
+    }
     match action {
         "join" => {
             state.send_cmd(BotCommand::JoinOrReconnect);
-            Ok("Meminta bot untuk join / reconnect...")
+            Ok("Meminta bot untuk join / reconnect...".to_string())
         }
         "leave" => {
             state.send_cmd(BotCommand::Leave(None));
-            Ok("Bot keluar dari voice (mode jeda).")
+            Ok("Bot keluar dari voice (mode jeda).".to_string())
         }
         "mute" => {
             state.send_cmd(BotCommand::ToggleMute);
-            Ok("Status mute diubah.")
+            Ok("Status mute diubah.".to_string())
         }
         "deaf" => {
             state.send_cmd(BotCommand::ToggleDeaf);
-            Ok("Status deafen diubah.")
+            Ok("Status deafen diubah.".to_string())
         }
         "channel" => {
             let ch_opt = req_json
@@ -172,10 +251,12 @@ pub fn handle_action(state: &Arc<AppState>, http: &HttpClient, req_json: &Value)
                         guild_id: gid,
                         channel_id: ch_id,
                     });
-                    Ok("Berpindah voice channel...")
+                    Ok("Berpindah voice channel...".to_string())
                 }
-                (None, Some(_)) => Err("Server (Guild) untuk channel tersebut tidak ditemukan."),
-                _ => Err("channel_id harus berupa angka valid."),
+                (None, Some(_)) => {
+                    Err("Server (Guild) untuk channel tersebut tidak ditemukan.".to_string())
+                }
+                _ => Err("channel_id harus berupa angka valid.".to_string()),
             }
         }
         "play" => {
@@ -186,9 +267,9 @@ pub fn handle_action(state: &Arc<AppState>, http: &HttpClient, req_json: &Value)
                 .trim()
                 .to_string();
             if query.is_empty() {
-                Err("Masukkan judul lagu atau link YouTube / Spotify.")
+                Err("Masukkan judul lagu atau link YouTube / Spotify.".to_string())
             } else if state.target().is_none() {
-                Err("Pilih voice channel dulu sebelum memutar musik.")
+                Err("Pilih voice channel dulu sebelum memutar musik.".to_string())
             } else {
                 if state.is_paused() {
                     state.send_cmd(BotCommand::JoinOrReconnect);
@@ -197,14 +278,16 @@ pub fn handle_action(state: &Arc<AppState>, http: &HttpClient, req_json: &Value)
                 let http_c = http.clone();
                 tokio::spawn(async move {
                     st_c.log(format!("[Music] Searching via Web UI: {query}"));
-                    match music::resolve_input(&http_c, &st_c, &query, "Web UI".to_string(), None).await {
+                    match music::resolve_input(&http_c, &st_c, &query, "Web UI".to_string(), None)
+                        .await
+                    {
                         Ok(music::ResolvedInput::Single(track)) => {
                             st_c.log(format!("[Music] Queued: {}", track.title));
                             st_c.send_music(MusicCommand::Enqueue(track));
                         }
                         Ok(music::ResolvedInput::Playlist { name, tracks }) => {
                             st_c.log(format!(
-                                "[Music] Queued {} track(s) from Spotify '{name}'",
+                                "[Music] Queued {} track(s) from '{name}'",
                                 tracks.len()
                             ));
                             for track in tracks {
@@ -216,36 +299,288 @@ pub fn handle_action(state: &Arc<AppState>, http: &HttpClient, req_json: &Value)
                         }
                     }
                 });
-                Ok("Memproses lagu / playlist (YouTube, YT Music, Spotify)... pantau di Now Playing / Log.")
+                Ok("Memproses lagu / playlist (YouTube, YT Music, Spotify)... pantau di Now Playing / Log.".to_string())
             }
         }
         "music_pause" => {
             state.send_music(MusicCommand::TogglePause);
-            Ok("Status pause/resume musik diubah.")
+            Ok("Status pause/resume musik diubah.".to_string())
         }
         "music_back" => {
             state.send_music(MusicCommand::Back);
-            Ok("Memutar ulang lagu sebelumnya.")
+            Ok("Memutar ulang lagu sebelumnya.".to_string())
         }
         "music_skip" => {
             state.send_music(MusicCommand::Skip);
-            Ok("Melewati lagu saat ini.")
+            Ok("Melewati lagu saat ini.".to_string())
         }
         "music_stop" => {
             state.send_music(MusicCommand::Stop);
-            Ok("Musik dihentikan dan antrean dikosongkan.")
+            Ok("Musik dihentikan dan antrean dikosongkan.".to_string())
         }
         "music_shuffle" => {
             state.send_music(MusicCommand::Shuffle);
-            Ok("Antrean lagu diacak.")
+            Ok("Antrean lagu diacak.".to_string())
         }
         "music_loop" => {
             state.send_music(MusicCommand::CycleLoop);
-            Ok("Mode loop diubah.")
+            Ok("Mode loop diubah.".to_string())
         }
         "music_autoplay" => {
             state.send_music(MusicCommand::ToggleAutoplay);
-            Ok("Status AutoPlay diubah.")
+            Ok("Status AutoPlay diubah.".to_string())
+        }
+        "music_volume" => {
+            let vol = req_json
+                .get("volume")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "Nilai volume tidak valid.".to_string())?;
+            let clamped = (vol as u16).clamp(10, 150);
+            state.send_music(MusicCommand::SetVolume(clamped));
+            Ok(format!("Volume diatur ke {clamped}%."))
+        }
+        "music_seek" => {
+            if state.current_track().is_none() {
+                return Err("Tidak ada lagu yang sedang diputar.".to_string());
+            }
+            if let Some(pos_ms) = req_json.get("position_ms").and_then(Value::as_u64) {
+                state.send_music(MusicCommand::Seek(pos_ms));
+                return Ok(format!("Melompat ke {}.", format_mm_ss(pos_ms / 1000)));
+            }
+            if let Some(time_str) = req_json.get("time").and_then(Value::as_str) {
+                let (is_rel, secs) = parse_seek_input(time_str)?;
+                if is_rel {
+                    state.send_music(MusicCommand::SeekRelative(secs.saturating_mul(1000)));
+                    return Ok(format!("Seek relatif {secs:+} detik."));
+                } else {
+                    let target_ms = (secs.max(0) as u64).saturating_mul(1000);
+                    state.send_music(MusicCommand::Seek(target_ms));
+                    return Ok(format!("Melompat ke {}.", format_mm_ss(target_ms / 1000)));
+                }
+            }
+            Err("Masukkan position_ms atau time yang valid.".to_string())
+        }
+        "music_seek_rel" => {
+            if state.current_track().is_none() {
+                return Err("Tidak ada lagu yang sedang diputar.".to_string());
+            }
+            let delta = req_json
+                .get("delta_secs")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| "delta_secs tidak valid.".to_string())?;
+            state.send_music(MusicCommand::SeekRelative(delta.saturating_mul(1000)));
+            Ok(format!("Seek {delta:+} detik."))
+        }
+        "music_filter" => {
+            let preset = req_json
+                .get("filter")
+                .and_then(Value::as_str)
+                .unwrap_or("off")
+                .to_string();
+            let norm = state.set_audio_filter(&preset);
+            state.send_music(MusicCommand::SetFilter(norm.clone()));
+            Ok(if norm == "off" {
+                "Filter audio dimatikan (normal).".to_string()
+            } else {
+                format!("Filter audio aktif: {norm}.")
+            })
+        }
+        "music_remove" => {
+            let idx = req_json
+                .get("index")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "Index antrean tidak valid.".to_string())?
+                as usize;
+            state.send_music(MusicCommand::RemoveAt(idx));
+            Ok(format!("Menghapus lagu urutan #{} dari antrean.", idx + 1))
+        }
+        "node_switch" => {
+            let node = req_json
+                .get("node")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let msg = match &node {
+                Some(name) => format!("Berpindah ke node Lavalink '{name}'..."),
+                None => "Mencari & berpindah otomatis ke node Lavalink terbaik...".to_string(),
+            };
+            state.log(format!("[Web UI] {msg}"));
+            state.request_lavalink_node(node);
+            Ok(msg)
+        }
+        "node_add" => {
+            let host = req_json
+                .get("host")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
+                .to_string();
+            if host.is_empty() {
+                return Err("Host Lavalink tidak boleh kosong.".to_string());
+            }
+            let port = req_json
+                .get("port")
+                .and_then(|v| {
+                    v.as_u64()
+                        .map(|n| n as u16)
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+                })
+                .filter(|&p| p > 0)
+                .ok_or_else(|| "Port Lavalink harus angka valid (1-65535).".to_string())?;
+            let password = req_json
+                .get("password")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if password.is_empty() {
+                return Err("Password Lavalink tidak boleh kosong.".to_string());
+            }
+            let secure = req_json
+                .get("secure")
+                .and_then(Value::as_bool)
+                .unwrap_or(port == 443);
+            let raw_name = req_json
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = if raw_name.is_empty() {
+                format!("custom-{host}")
+            } else {
+                raw_name
+            };
+            state.add_custom_lavalink_node(LavalinkNodeConfig {
+                name: name.clone(),
+                host: host.clone(),
+                port,
+                password,
+                secure,
+            });
+            state.request_lavalink_node(Some(name.clone()));
+            state.log(format!(
+                "[Web UI] Added custom Lavalink node '{name}' ({host}:{port}, ssl={secure})"
+            ));
+            Ok(format!(
+                "Node kustom '{name}' disimpan & mencoba terhubung..."
+            ))
+        }
+        "node_clear_custom" => {
+            let removed = state.clear_custom_lavalink_nodes();
+            Ok(format!("Menghapus {removed} custom Lavalink node."))
+        }
+        "playlist_save" => {
+            let name = req_json
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let (saved_name, count) = state.save_current_playlist(name, "Web UI".to_string())?;
+            state.log(format!(
+                "[Web UI] Saved playlist '{saved_name}' ({count} tracks)"
+            ));
+            Ok(format!("Playlist '{saved_name}' disimpan ({count} lagu)."))
+        }
+        "playlist_load" => {
+            let name = req_json
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if state.target().is_none() {
+                return Err("Pilih voice channel dulu sebelum memutar playlist.".to_string());
+            }
+            let pl = state
+                .get_playlist_by_name(name)
+                .ok_or_else(|| format!("Playlist '{name}' tidak ditemukan."))?;
+            if state.is_paused() {
+                state.send_cmd(BotCommand::JoinOrReconnect);
+            }
+            let count = pl.tracks.len();
+            for st in pl.tracks {
+                state.send_music(MusicCommand::Enqueue(
+                    st.to_runtime_track("Web UI".to_string(), None),
+                ));
+            }
+            state.log(format!(
+                "[Web UI] Loaded playlist '{}' ({count} tracks)",
+                pl.name
+            ));
+            Ok(format!(
+                "Memuat playlist '{}' ({count} lagu) ke antrean.",
+                pl.name
+            ))
+        }
+        "playlist_delete" => {
+            let name = req_json
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if state.delete_playlist(name) {
+                state.log(format!("[Web UI] Deleted playlist '{name}'"));
+                Ok(format!("Playlist '{name}' dihapus."))
+            } else {
+                Err(format!("Playlist '{name}' tidak ditemukan."))
+            }
+        }
+        "timer_set" => {
+            let minutes = req_json
+                .get("minutes")
+                .and_then(Value::as_u64)
+                .filter(|&m| (1..=480).contains(&m))
+                .ok_or_else(|| "Durasi timer harus antara 1 sampai 480 menit.".to_string())?;
+            let action_str = req_json
+                .get("timer_action")
+                .and_then(Value::as_str)
+                .unwrap_or("leave");
+            let timer_action = if action_str == "stop" {
+                SleepTimerAction::StopMusic
+            } else {
+                SleepTimerAction::LeaveVoice
+            };
+            state.set_sleep_timer(minutes, timer_action, "Web UI".to_string());
+            let label = match timer_action {
+                SleepTimerAction::LeaveVoice => "Keluar Voice & Stop Musik",
+                SleepTimerAction::StopMusic => "Stop Musik (Tetap di Voice)",
+            };
+            state.log(format!("[Web UI] Sleep timer set: {minutes}m ({label})"));
+            Ok(format!("Sleep timer dipasang: {minutes} menit ({label})."))
+        }
+        "timer_cancel" => {
+            if state.clear_sleep_timer() {
+                state.log("[Web UI] Sleep timer dibatalkan.");
+                Ok("Sleep timer dibatalkan.".to_string())
+            } else {
+                Err("Tidak ada sleep timer yang aktif.".to_string())
+            }
+        }
+        "toggle_public_controls" => {
+            let on = state.toggle_public_controls();
+            state.log(format!(
+                "[Web UI] Public controls: {}",
+                if on { "ON" } else { "OFF" }
+            ));
+            Ok(format!(
+                "Public Controls sekarang: {}.",
+                if on { "Aktif (Semua Member)" } else { "Hanya Admin/Owner" }
+            ))
+        }
+        "toggle_auto_leave" => {
+            let on = state.toggle_auto_leave_empty();
+            state.log(format!(
+                "[Web UI] Auto-leave empty: {}",
+                if on { "ON" } else { "OFF" }
+            ));
+            Ok(format!(
+                "Mode Voice: {}.",
+                if on { "Auto-Leave saat sepi" } else { "Always-On 24/7" }
+            ))
         }
         "presence" => {
             let current = state.get_presence();
@@ -274,7 +609,7 @@ pub fn handle_action(state: &Arc<AppState>, http: &HttpClient, req_json: &Value)
                 activity_type,
                 activity_text,
             }));
-            Ok("Status bot berhasil diperbarui!")
+            Ok("Status bot berhasil diperbarui!".to_string())
         }
         "reset_commands" => {
             let st_c = Arc::clone(state);
@@ -287,8 +622,9 @@ pub fn handle_action(state: &Arc<AppState>, http: &HttpClient, req_json: &Value)
                     Err(err) => st_c.log_err(format!("[Admin] Reset commands error: {err}")),
                 }
             });
-            Ok("Mereset global command & menyinkronkan ulang slash command di semua server...")
+            Ok("Mereset global command & menyinkronkan ulang slash command di semua server..."
+                .to_string())
         }
-        _ => Err("Aksi tidak dikenal."),
+        _ => Err("Aksi tidak dikenal.".to_string()),
     }
 }

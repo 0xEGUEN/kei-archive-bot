@@ -122,6 +122,16 @@ pub fn spawn_music_player(
                                 }
                                 sync_music_panel(&http, &state).await;
                             }
+                            Some(MusicCommand::RemoveAt(idx)) => {
+                                if let Ok(mut q) = state.music_queue.write() {
+                                    if idx < q.len() {
+                                        if let Some(removed) = q.remove(idx) {
+                                            state.log(format!("[Music] Removed from queue: {}", removed.title));
+                                        }
+                                    }
+                                }
+                                sync_music_panel(&http, &state).await;
+                            }
                             Some(MusicCommand::Back) => {
                                 if let Some(prev) = state.pop_history() {
                                     if let Ok(mut q) = state.music_queue.write() {
@@ -166,6 +176,14 @@ pub fn spawn_music_player(
                                 if let Some(gid) = state.guild_id() {
                                     let _ = lavalink::set_volume(&http, &state, gid, v).await;
                                 }
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::SetFilter(preset)) => {
+                                let norm = state.set_audio_filter(&preset);
+                                if let Some(gid) = state.guild_id() {
+                                    let _ = lavalink::set_filters(&http, &state, gid, &norm).await;
+                                }
+                                state.log(format!("[Music] Audio filter: {norm}"));
                                 sync_music_panel(&http, &state).await;
                             }
                             Some(MusicCommand::Stop) => {
@@ -340,6 +358,16 @@ pub fn spawn_music_player(
                                 }
                                 sync_music_panel(&http, &state).await;
                             }
+                            Some(MusicCommand::RemoveAt(idx)) => {
+                                if let Ok(mut q) = state.music_queue.write() {
+                                    if idx < q.len() {
+                                        if let Some(removed) = q.remove(idx) {
+                                            state.log(format!("[Music] Removed from queue: {}", removed.title));
+                                        }
+                                    }
+                                }
+                                sync_music_panel(&http, &state).await;
+                            }
                             Some(MusicCommand::Skip) => {
                                 state.log("[Music] Skipping current track.");
                                 skipped = true;
@@ -404,6 +432,15 @@ pub fn spawn_music_player(
                                 let v = state.set_volume_percent(vol);
                                 let _ = lavalink::set_volume(&http, &state, guild_id, v).await;
                                 state.log(format!("[Music] Volume: {v}%"));
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::SetFilter(preset)) => {
+                                let norm = state.set_audio_filter(&preset);
+                                if let Err(err) = lavalink::set_filters(&http, &state, guild_id, &norm).await {
+                                    state.log_err(format!("[Music] Filter error: {err}"));
+                                } else {
+                                    state.log(format!("[Music] Audio filter: {norm}"));
+                                }
                                 sync_music_panel(&http, &state).await;
                             }
                             Some(MusicCommand::Seek(target_ms)) => {

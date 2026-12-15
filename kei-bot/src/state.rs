@@ -75,6 +75,7 @@ pub struct SleepTimer {
 #[derive(Clone, Debug)]
 pub enum MusicCommand {
     Enqueue(Track),
+    RemoveAt(usize),
     Back,
     Skip,
     Stop,
@@ -82,6 +83,7 @@ pub enum MusicCommand {
     VolumeDown,
     VolumeUp,
     SetVolume(u16),
+    SetFilter(String),
     Seek(u64),
     SeekRelative(i64),
     Shuffle,
@@ -142,6 +144,7 @@ pub struct AppState {
     pub music_history: RwLock<VecDeque<Track>>,
     pub music_paused: AtomicBool,
     pub volume: AtomicU16,
+    pub audio_filter: RwLock<String>,
     pub loop_mode: AtomicU8, // 0 = Off, 1 = Track, 2 = Queue
     pub autoplay: AtomicBool,
     pub public_controls: AtomicBool,
@@ -230,6 +233,7 @@ impl AppState {
             music_history: RwLock::new(VecDeque::new()),
             music_paused: AtomicBool::new(false),
             volume: AtomicU16::new(default_volume),
+            audio_filter: RwLock::new("off".to_string()),
             loop_mode: AtomicU8::new(0),
             autoplay: AtomicBool::new(false),
             public_controls: AtomicBool::new(public_controls),
@@ -619,6 +623,31 @@ impl AppState {
         let clamped = vol.clamp(10, 150);
         self.volume.store(clamped, Ordering::Relaxed);
         clamped
+    }
+
+    pub fn audio_filter(&self) -> String {
+        self.audio_filter
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "off".to_string())
+    }
+
+    pub fn set_audio_filter(&self, preset: &str) -> String {
+        let normalized = match preset.trim().to_ascii_lowercase().as_str() {
+            "bassboost" | "bass" => "bassboost",
+            "nightcore" | "nc" => "nightcore",
+            "slowed" | "slow" => "slowed",
+            "vaporwave" | "vw" => "vaporwave",
+            "8d" | "rotation" => "8d",
+            "karaoke" => "karaoke",
+            "tremolo" => "tremolo",
+            _ => "off",
+        }
+        .to_string();
+        if let Ok(mut guard) = self.audio_filter.write() {
+            *guard = normalized.clone();
+        }
+        normalized
     }
 
     pub fn set_lavalink_ping(&self, ms: u64) {

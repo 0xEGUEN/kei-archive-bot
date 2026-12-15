@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use crate::{
     discord::{
+        admin::handle_admin_mention,
         panels_extra::{
             build_info_panel, build_lyrics_panel, build_playlist_panel, build_search_panel,
             build_settings_panel, build_timer_panel,
@@ -424,6 +425,22 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
             return;
         }
         _ => {}
+    }
+
+    // 2b. Owner/Admin panel & cache/filter reset shortcuts
+    if handle_admin_mention(
+        &http,
+        &state,
+        guild_id,
+        channel_id,
+        message_id,
+        &msg,
+        &author_name,
+        &cleaned_lower,
+    )
+    .await
+    {
+        return;
     }
 
     // 3. Owner/Admin slash command reset

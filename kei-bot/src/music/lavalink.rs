@@ -936,6 +936,62 @@ pub async fn update_player_voice(
     Ok(())
 }
 
+pub fn filter_payload(preset: &str) -> Value {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "bassboost" | "bass" => json!({
+            "equalizer": [
+                { "band": 0, "gain": 0.25 },
+                { "band": 1, "gain": 0.20 },
+                { "band": 2, "gain": 0.15 },
+                { "band": 3, "gain": 0.08 }
+            ]
+        }),
+        "nightcore" | "nc" => json!({
+            "timescale": { "speed": 1.25, "pitch": 1.25, "rate": 1.0 }
+        }),
+        "slowed" | "slow" => json!({
+            "timescale": { "speed": 0.85, "pitch": 0.85, "rate": 1.0 }
+        }),
+        "vaporwave" | "vw" => json!({
+            "timescale": { "speed": 0.80, "pitch": 0.80, "rate": 1.0 },
+            "tremolo": { "frequency": 2.0, "depth": 0.25 }
+        }),
+        "8d" | "rotation" => json!({
+            "rotation": { "rotationHz": 0.2 }
+        }),
+        "karaoke" => json!({
+            "karaoke": {
+                "level": 1.0,
+                "monoLevel": 1.0,
+                "filterBand": 220.0,
+                "filterWidth": 100.0
+            }
+        }),
+        "tremolo" => json!({
+            "tremolo": { "frequency": 4.0, "depth": 0.5 }
+        }),
+        _ => json!({}),
+    }
+}
+
+pub async fn set_filters(
+    http: &Client,
+    state: &AppState,
+    guild_id: u64,
+    preset: &str,
+) -> Result<(), String> {
+    let Some(session) = state.active_lavalink() else {
+        return Ok(());
+    };
+    patch_player(
+        http,
+        &session,
+        guild_id,
+        json!({ "filters": filter_payload(preset) }),
+    )
+    .await
+}
+
 pub async fn play_track(
     http: &Client,
     state: &AppState,
@@ -946,17 +1002,16 @@ pub async fn play_track(
     let Some(session) = state.active_lavalink() else {
         return Err("Lavalink belum terhubung".to_string());
     };
-    patch_player(
-        http,
-        &session,
-        guild_id,
-        json!({
-            "track": { "encoded": encoded },
-            "paused": false,
-            "volume": volume
-        }),
-    )
-    .await
+    let active_filter = state.audio_filter();
+    let mut body = json!({
+        "track": { "encoded": encoded },
+        "paused": false,
+        "volume": volume
+    });
+    if active_filter != "off" {
+        body["filters"] = filter_payload(&active_filter);
+    }
+    patch_player(http, &session, guild_id, body).await
 }
 
 pub async fn stop_player(http: &Client, state: &AppState, guild_id: u64) -> Result<(), String> {

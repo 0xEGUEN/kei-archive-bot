@@ -1,55 +1,130 @@
-# Kei Archive Bot 24/7 Discord Voice & Music Bot (Rust)
+# Kei Archive Bot — 24/7 Discord Voice & Music Bot (Rust + Lavalink v4)
 
-Bot Discord ultra-ringan berbasis Rust murni (Gateway v10 + Voice Gateway v8 + UDP IP Discovery + DAVE E2EE) dengan **Music Player (YouTube, YouTube Music, Spotify)**, **Discord UI interaktif**, dan **Web Dashboard**, dioptimalkan untuk hosting hemat resource (512 MB RAM / 1 GB Disk / watchdog CPU).
+Bot Discord ultra-ringan berbasis **Rust murni** (Discord Gateway v10 + **Lavalink v4** auto-failover pool) dengan **Music Player (YouTube, YouTube Music, Spotify, SoundCloud/Deezer fallback)**, **UI Discord interaktif**, dan **Web Dashboard lengkap** — dioptimalkan untuk hosting hemat resource (512 MB RAM / 1 GB Disk / Pterodactyl).
+
+## Fitur Utama
+
+- **Always-On Voice 24/7 & Auto-Leave:** Bisa standby 24/7 di voice channel atau otomatis keluar saat channel sepi (atur di `/settings` atau Web Dashboard). Tidak wajib mengisi `GUILD_ID`/`VOICE_CHANNEL_ID` di `.env` — cukup pilih via `/voice`, `@Bot #voice-channel`, atau Web UI.
+- **Lavalink v4 Auto-Failover & Node Manager:**
+  - Terhubung otomatis ke pool public Lavalink v4 dengan ranking berbasis ping & CPU, auto-failover saat node bermasalah, serta fallback otomatis ke SoundCloud/Deezer jika track YouTube dibatasi (*age-gated* / gagal muat).
+  - Menu `/node` di Discord (termasuk modal untuk menambah custom node) dan switcher/custom node langsung di Web Dashboard.
+- **Music Player Lengkap:**
+  - Mendukung pencarian judul, link **YouTube**, **YouTube Music**, dan **Spotify** (track / album / playlist / shortlink).
+  - **Progress Bar + `/seek`** (dukung format `1:30`, `90`, `+15`, `-15`), kontrol Back, Pause/Resume, Skip, Stop, Shuffle, Loop (`Off`/`Track`/`Queue`), AutoPlay, & Volume (`10%–150%`).
+  - **Audio Filter Presets (Lavalink v4):** Normal, Bassboost, Nightcore, Slowed, Vaporwave, 8D Audio, Karaoke, dan Tremolo.
+  - **`/search`** interaktif (pilih dari 5 hasil terbaik lewat dropdown) dan **`/lyrics`** dengan navigasi halaman.
+  - **Saved Playlists (`/playlist`):** Simpan antrean lagu permanen di `.bin/playlists.json`, muat kembali, atau hapus kapan saja.
+  - **Sleep Timer (`/timer`):** Atur waktu otomatis keluar voice atau berhenti memutar musik (1–480 menit).
+- **Menu Hub & Kontrol Admin:**
+  - Menu Hub 5 halaman (`/help` atau tag `@Bot`), `/info` (statistik ping, uptime, node, & tombol Invite), `/settings` (Public Controls, 24/7 vs Auto-Leave, Volume Default), `/admin` (Reset Cache memori, Filter Audio, Volume 100%, & Riwayat Lagu), dan `/status` (custom bot presence).
+  - Auto-detect pemilik bot dari Discord Application API untuk kontrol admin/voice.
+- **Web Dashboard Modern:**
+  - Live progress bar & interactive seek slider (`-15s` / `+15s` / drag), volume slider, audio filter pills, queue manager (hapus lagu per item), playlist manager, sleep timer, Lavalink node switcher + form tambah custom node, kontrol voice & settings, editor custom bot presence, kartu Reset Cache & Filter Audio, tombol Reset & Sync Slash Commands, serta Live Console Log.
+
+## Daftar Perintah
+
+### Slash Commands
+
+| Command | Deskripsi |
+| :--- | :--- |
+| `/voice` | Buka panel kontrol Always-On Voice & Music |
+| `/leave` | Keluarkan bot dari voice channel & hentikan musik (simpan state jeda) |
+| `/play <query>` | Putar musik dari judul, YouTube, YouTube Music, atau Spotify |
+| `/search <query>` | Cari lagu dan pilih dari 5 hasil terbaik via dropdown |
+| `/skip` | Lewati lagu yang sedang diputar |
+| `/stop` | Hentikan musik & kosongkan antrean (tetap di voice) |
+| `/queue` | Lihat lagu yang sedang diputar (dengan progress bar) & antrean |
+| `/seek <time>` | Lompat ke durasi tertentu (`1:30`, `90`, `2m15s`, `+15`, `-15`) |
+| `/lyrics [query]` | Tampilkan lirik lagu yang sedang diputar atau berdasarkan judul |
+| `/playlist [action] [name]` | Kelola playlist tersimpan (`list`, `save`, `load`, `delete`) |
+| `/timer [minutes] [action]` | Pasang atau batalkan Sleep Timer (`leave` / `stop` / `cancel`) |
+| `/node` | Cek status server Lavalink, pindah node, atau tambah custom node |
+| `/settings` | *[Admin/Owner]* Atur Public Controls, 24/7 vs Auto-Leave, & Volume Default |
+| `/admin` | *[Admin/Owner]* Buka Admin Panel (Reset Cache, Filter Audio, Volume 100%, & History) |
+| `/status <text> [type] [online]` | *[Admin/Owner]* Ubah custom presence/status bot |
+| `/info` | Statistik bot (ping Gateway & Lavalink, uptime, node, server) & tombol Invite |
+| `/help` | Buka Menu Hub 5 halaman berisi seluruh perintah & pintasan panel |
+
+### Pintasan `@Bot` Mention
+
+Cukup mention `@Bot` di channel teks:
+- `@Bot` / `@Bot help` / `@Bot menu` — buka Menu Hub
+- `@Bot play <judul/link>` atau `@Bot p <judul/link>` — putar/antre musik
+- `@Bot search <judul>` — cari & pilih lagu
+- `@Bot skip`, `@Bot stop`, `@Bot queue`, `@Bot seek <waktu>`, `@Bot lyrics [judul]`
+- `@Bot #nama-voice-channel` atau `@Bot join` — pindahkan/masukkan bot ke voice channel
+- `@Bot leave` / `@Bot dc` — keluarkan bot dari voice
+- `@Bot playlist`, `@Bot timer`, `@Bot node`, `@Bot settings`, `@Bot admin`, `@Bot resetcache`, `@Bot resetfilter`, `@Bot info`, `@Bot ping`, `@Bot resetcmd`
 
 ## Struktur Proyek
 
 ```text
 kei-archive-bot/
-├── Cargo.toml                  # Entrypoint Pterodactyl (compile <1 dtk, 0 dependensi)
+├── Cargo.toml                     # Entrypoint Pterodactyl (compile <1 dtk, 0 dependensi)
 ├── launcher/
-│   └── main.rs                 # Auto-updater & launcher binary prebuilt dari GitHub Releases
-├── kei-bot/                    # Source code bot utama
+│   └── main.rs                    # Auto-updater & launcher binary prebuilt dari GitHub Releases
+├── kei-bot/                       # Source code bot utama
 │   ├── Cargo.toml
 │   └── src/
-│       ├── main.rs             # Entrypoint bot (gateway, music player, dashboard)
-│       ├── config.rs           # Konfigurasi .env, PresenceConfig, simpan .bin/state.json
-│       ├── state.rs            # Shared state (status voice, antrean lagu, log)
-│       ├── discord/            # Semua fitur Discord
-│       │   ├── gateway.rs      # Discord Gateway v10, heartbeat/ping, presence, voice state
-│       │   ├── guild_cache.rs  # Cache daftar server & voice channel
-│       │   ├── rest.rs         # Helper Discord REST API & cek permission admin
-│       │   ├── slash_commands.rs # Definisi slash command & atomic sync/reset
-│       │   ├── interactions.rs # Handler slash command, tombol, & dropdown
-│       │   ├── mentions.rs     # Handler @Bot (ping, menu, play, #channel, dll.)
-│       │   └── ui_embeds.rs    # Embed Voice Panel, Music Panel, & Queue
-│       ├── voice/              # Koneksi Voice & Enkripsi
-│       │   ├── connection.rs   # Voice Gateway v8, UDP IP discovery, audio sender 20ms
-│       │   ├── encryption.rs   # RTP/AEAD (AES-256-GCM / XChaCha20-Poly1305)
-│       │   └── dave_e2ee.rs    # Protokol DAVE E2EE Discord
-│       ├── music/              # Mesin Pemutar Musik
-│       │   ├── player.rs       # Player loop (queue, history, back, skip, shuffle, loop, autoplay)
-│       │   ├── resolver.rs     # Deteksi & resolver YouTube / YT Music / Spotify
-│       │   ├── youtube.rs      # yt-dlp + qjs sementara (auto-hapus selesai cari)
-│       │   ├── spotify.rs      # Parser track / album / playlist / shortlink Spotify
-│       │   └── audio_stream.rs # Demuxer streaming Opus (WebM/Ogg via Symphonia)
-│       └── dashboard/          # Web Dashboard & Admin Panel
-│           ├── server.rs       # HTTP server ringan (auto-detect SERVER_PORT)
-│           ├── routes.rs       # Endpoint /api/status, /api/action, /invite
-│           └── index.html      # Tampilan web dashboard
+│       ├── main.rs                # Entrypoint bot (gateway, Lavalink, player, timers, dashboard)
+│       ├── admin_tools.rs         # Logika inti admin (snapshot cache, clear cache/history, reset filter & volume)
+│       ├── config.rs              # Konfigurasi .env, PresenceConfig, simpan .bin/state.json
+│       ├── state.rs               # Shared state (voice, queue, filter, nodes, timer, playlists)
+│       ├── discord/               # Semua fitur Discord
+│       │   ├── admin.rs           # Panel /admin Discord, handler tombol, & shortcut mention admin
+│       │   ├── gateway.rs         # Discord Gateway v10, heartbeat/ping, presence, voice state
+│       │   ├── guild_cache.rs     # Cache daftar server & voice channel
+│       │   ├── rest.rs            # Helper Discord REST API, auto-detect owner & permission
+│       │   ├── slash_commands.rs  # Definisi 17 slash command & atomic sync/reset
+│       │   ├── interactions.rs    # Handler slash command, tombol, dropdown, & modal
+│       │   ├── mentions.rs        # Handler @Bot mention shortcuts
+│       │   ├── ui_embeds.rs       # Embed Menu Hub, Voice Panel, Music Panel, Queue, & Node
+│       │   ├── panels_extra.rs    # Embed Search, Lyrics, Playlist, Timer, Settings, & Info
+│       │   └── timers.rs          # Background loop Sleep Timer & Auto-Leave saat voice sepi
+│       ├── music/                 # Mesin Pemutar Musik (Lavalink v4)
+│       │   ├── lavalink.rs        # Klien Lavalink v4 WS/REST, node pool, failover, & filters
+│       │   ├── player.rs          # Player loop (queue, history, seek, volume, loop, autoplay)
+│       │   ├── resolver.rs        # Deteksi & resolver YouTube / YT Music / Spotify
+│       │   ├── spotify.rs         # Parser track / album / playlist / shortlink Spotify
+│       │   ├── lyrics.rs          # Pencari & pagination lirik lagu
+│       │   └── playlists.rs       # Penyimpanan playlist permanen (.bin/playlists.json)
+│       ├── voice/                 # Modul voice / DAVE E2EE
+│       │   ├── connection.rs
+│       │   ├── encryption.rs
+│       │   └── dave_e2ee.rs
+│       └── dashboard/             # Web Dashboard & Admin Panel
+│           ├── server.rs          # HTTP server ringan (auto-detect SERVER_PORT)
+│           ├── routes.rs          # Endpoint /api/status, /api/action, /invite, /health
+│           ├── admin_actions.rs   # Endpoint maintenance admin (reset cache, filter, volume, history)
+│           └── index.html         # UI Web Dashboard lengkap (progress bar, filter, node, dll.)
 └── .github/workflows/
-    └── release-bot.yml         # Auto-build binary Linux statis (x86_64 & aarch64)
+    └── release-bot.yml            # Auto-build binary Linux statis (x86_64 & aarch64)
 ```
 
-## Fitur Utama
-- **Always-On Voice 24/7:** Auto-reconnect + DAVE E2EE, tidak wajib isi `GUILD_ID`/`VOICE_CHANNEL_ID` (bisa langsung pilih via `#voice-channel`, `/voice`, atau Web Dashboard).
-- **Music Player:** Mendukung pencarian judul, link **YouTube**, **YouTube Music**, dan **Spotify** (track/album/playlist/shortlink) dengan **MUSIC PANEL** interaktif (Back, Pause, Skip, Stop, Shuffle, Loop, AutoPlay, Playlist).
-- **Discord UI & Mention:** Slash commands (`/voice`, `/play`, `/skip`, `/stop`, `/queue`, `/status`) + tag `@Bot` (`ping`, `menu`, `play`, `#channel`, `resetcmd`).
-- **Web Dashboard & Admin Panel:** Kontrol voice & musik, tombol Invite Bot, custom bot presence (`Playing`/`Listening`/`Watching`/`Competing`), dan tombol Reset & Sync Slash Commands.
+## Konfigurasi & Cara Setup
 
-## Cara Setup
-1. Salin `.env.example` ke `.env` dan isi minimal `DISCORD_TOKEN` (opsional: `OWNER_ID`, `WEB_PASSWORD`, `YTDLP_COOKIES`, dll.).
-2. Jalankan di Pterodactyl dengan startup command:
+1. Salin `.env.example` menjadi `.env`, lalu isi minimal `DISCORD_TOKEN`.
+
+| Variabel | Wajib | Keterangan |
+| :--- | :---: | :--- |
+| `DISCORD_TOKEN` | Ya | Token bot dari Discord Developer Portal |
+| `GUILD_ID`, `VOICE_CHANNEL_ID` | Tidak | Target awal voice channel (bisa dipilih langsung dari Discord / Web UI) |
+| `OWNER_ID` | Tidak | Discord User ID pemilik bot (juga terdeteksi otomatis dari Application API) |
+| `SELF_MUTE`, `SELF_DEAF` | Tidak | Status mute/deafen awal bot (`true`/`false`) |
+| `PUBLIC_CONTROLS` | Tidak | `true` agar semua member bisa kontrol voice/musik (default `false`) |
+| `BOT_ONLINE_STATUS`, `BOT_STATUS_TYPE`, `BOT_STATUS_TEXT` | Tidak | Status presence awal (`online`/`idle`/`dnd`/`invisible`, `listening`/`playing`/dll.) |
+| `WEB_ENABLED`, `WEB_PORT`, `WEB_PASSWORD` | Tidak | Aktifkan Web Dashboard (otomatis baca `SERVER_PORT` di Pterodactyl, default `8080`) |
+| `LAVALINK_NODES` | Tidak | Daftar custom Lavalink v4 (`host:port:password:secure`, pisahkan koma). Kosongkan untuk otomatis memakai public pool |
+| `LAVALINK_HOST`, `LAVALINK_PORT`, `LAVALINK_PASSWORD`, `LAVALINK_SECURE` | Tidak | Alternatif untuk satu node Lavalink kustom |
+
+2. **Jalankan di Pterodactyl** dengan startup command:
    ```bash
    if [[ -d .git ]] && [[ 1 == "1" ]]; then git pull; fi; cargo run --release
+   ```
+   Launcher akan otomatis mengunduh binary prebuilt dari GitHub Releases (sangat ringan di RAM & CPU).
+
+3. **Build / Jalankan Lokal (Development):**
+   ```bash
+   cargo check --manifest-path kei-bot/Cargo.toml
+   cargo run --manifest-path kei-bot/Cargo.toml
    ```

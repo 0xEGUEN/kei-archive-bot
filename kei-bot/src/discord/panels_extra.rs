@@ -450,6 +450,12 @@ pub fn build_settings_panel(state: &AppState) -> Value {
                     {
                         "type": 2,
                         "style": 2,
+                        "label": "🛡️ Admin Panel",
+                        "custom_id": "admin:refresh"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
                         "label": "🔃 Refresh",
                         "custom_id": "set:refresh"
                     },

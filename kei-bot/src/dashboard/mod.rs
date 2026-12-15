@@ -1,3 +1,4 @@
+pub mod admin_actions;
 pub mod routes;
 pub mod server;
 
