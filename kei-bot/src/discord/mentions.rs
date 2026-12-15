@@ -58,21 +58,73 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
     let tag_nick = format!("<@!{bot_id}>");
     let mentioned_in_text = content.contains(&tag_plain) || content.contains(&tag_nick);
 
-    if !mentioned_in_list && !mentioned_in_text {
-        return;
-    }
-
-    if !mentioned_in_text
-        && msg
-            .get("referenced_message")
-            .is_some_and(|v| !v.is_null())
-    {
-        return;
-    }
-
     let Some(channel_id) = msg.get("channel_id").and_then(Value::as_str) else {
         return;
     };
+    let channel_id_u64 = channel_id.parse::<u64>().unwrap_or(0);
+    let is_dedicated_ai_channel = state.ai_channel_id() == Some(channel_id_u64);
+    let is_reply_to_bot = msg
+        .pointer("/referenced_message/author/id")
+        .and_then(Value::as_str)
+        == Some(bot_id_str.as_str());
+
+    let is_direct_mention = mentioned_in_text
+        || (mentioned_in_list
+            && !msg
+                .get("referenced_message")
+                .is_some_and(|v| !v.is_null()));
+
+    if !is_direct_mention {
+        // Dedicated AI channel or direct reply to bot -> chat seamlessly if AI is active
+        if (is_dedicated_ai_channel || is_reply_to_bot) && crate::ai::is_ready(&state) {
+            let trimmed = content.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                return;
+            }
+            let message_id = msg.get("id").and_then(Value::as_str);
+            let author_id = msg
+                .pointer("/author/id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok());
+            let author_name = msg
+                .pointer("/author/username")
+                .and_then(Value::as_str)
+                .unwrap_or("User")
+                .to_string();
+
+            crate::ai::send_typing(&http, &state, channel_id).await;
+            match crate::ai::chat(&http, &state, channel_id_u64, author_id, &author_name, trimmed)
+                .await
+            {
+                Ok(reply) => {
+                    let chunks = crate::ai::split_discord_chunks(&reply, 1950);
+                    for (idx, chunk) in chunks.iter().enumerate() {
+                        send_channel_reply(
+                            &http,
+                            &state,
+                            channel_id,
+                            if idx == 0 { message_id } else { None },
+                            json!({ "content": chunk }),
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    let safe_err: String = err.chars().take(1900).collect();
+                    send_channel_reply(
+                        &http,
+                        &state,
+                        channel_id,
+                        message_id,
+                        json!({ "content": safe_err }),
+                    )
+                    .await;
+                }
+            }
+        }
+        return;
+    }
+
     let Some(guild_id) = msg
         .get("guild_id")
         .and_then(Value::as_str)
@@ -97,6 +149,68 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         .trim()
         .to_string();
     let cleaned_lower = cleaned.to_ascii_lowercase();
+
+    // 0. `@Bot ask <prompt>` / `@Bot ai <prompt>` / `@Bot ai-reset`
+    if matches!(cleaned_lower.as_str(), "ai-reset" | "resetai" | "clearai") {
+        if matches!(crate::ai::ready_state(&state), crate::ai::AiReadyState::NoApiKey) {
+            send_channel_reply(
+                &http,
+                &state,
+                channel_id,
+                message_id,
+                json!({ "content": crate::ai::AI_DEV_NOTICE }),
+            )
+            .await;
+            return;
+        }
+        let cleared = state.clear_ai_memory_channel(channel_id_u64);
+        let msg_txt = if cleared > 0 {
+            format!("🧹 Memori percakapan AI di channel ini dibersihkan (**{cleared} pesan** dihapus).")
+        } else {
+            "⚪ Memori percakapan AI di channel ini sudah kosong.".to_string()
+        };
+        send_channel_reply(&http, &state, channel_id, message_id, json!({ "content": msg_txt })).await;
+        return;
+    }
+    if let Some(rest) = cleaned
+        .strip_prefix("ask ")
+        .or_else(|| cleaned.strip_prefix("Ask "))
+        .or_else(|| cleaned.strip_prefix("ASK "))
+        .or_else(|| cleaned.strip_prefix("ai "))
+        .or_else(|| cleaned.strip_prefix("AI "))
+    {
+        let prompt = rest.trim();
+        if crate::ai::is_ready(&state) {
+            crate::ai::send_typing(&http, &state, channel_id).await;
+        }
+        match crate::ai::chat(&http, &state, channel_id_u64, author_id, &author_name, prompt).await {
+            Ok(reply) => {
+                let chunks = crate::ai::split_discord_chunks(&reply, 1950);
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    send_channel_reply(
+                        &http,
+                        &state,
+                        channel_id,
+                        if idx == 0 { message_id } else { None },
+                        json!({ "content": chunk }),
+                    )
+                    .await;
+                }
+            }
+            Err(err) => {
+                let safe_err: String = err.chars().take(1900).collect();
+                send_channel_reply(
+                    &http,
+                    &state,
+                    channel_id,
+                    message_id,
+                    json!({ "content": safe_err }),
+                )
+                .await;
+            }
+        }
+        return;
+    }
 
     // 1. `@Bot play <query>` / `@Bot p <query>`
     if let Some(rest) = cleaned
@@ -638,6 +752,74 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         build_settings_panel(&state)
     } else if matches!(cleaned_lower.as_str(), "info" | "stats" | "about" | "invite") {
         build_info_panel(&state)
+    } else if !cleaned.is_empty() && cleaned_lower != "ping" {
+        // Free-form chat via `@Bot <pesan>`: reply via AI if configured, otherwise show friendly in-development notice + Menu buttons
+        match crate::ai::ready_state(&state) {
+            crate::ai::AiReadyState::Ready => {
+                crate::ai::send_typing(&http, &state, channel_id).await;
+                match crate::ai::chat(
+                    &http,
+                    &state,
+                    channel_id_u64,
+                    author_id,
+                    &author_name,
+                    &cleaned,
+                )
+                .await
+                {
+                    Ok(reply) => {
+                        let chunks = crate::ai::split_discord_chunks(&reply, 1950);
+                        for (idx, chunk) in chunks.iter().enumerate() {
+                            send_channel_reply(
+                                &http,
+                                &state,
+                                channel_id,
+                                if idx == 0 { message_id } else { None },
+                                json!({ "content": chunk }),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err) => {
+                        let safe_err: String = err.chars().take(1900).collect();
+                        send_channel_reply(
+                            &http,
+                            &state,
+                            channel_id,
+                            message_id,
+                            json!({ "content": safe_err }),
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+            crate::ai::AiReadyState::NoApiKey | crate::ai::AiReadyState::Disabled => {
+                let notice = if matches!(
+                    crate::ai::ready_state(&state),
+                    crate::ai::AiReadyState::NoApiKey
+                ) {
+                    crate::ai::AI_DEV_NOTICE
+                } else {
+                    crate::ai::AI_DISABLED_NOTICE
+                };
+                json!({
+                    "embeds": [{
+                        "title": "🤖 AI Chat",
+                        "color": 0xF1C40Fu32,
+                        "description": format!("{notice}\n\nKlik tombol di bawah jika kamu ingin membuka menu Voice / Music Bot.")
+                    }],
+                    "components": [{
+                        "type": 1,
+                        "components": [
+                            { "type": 2, "style": 1, "label": "📖 Semua Menu", "custom_id": "menu:page:0" },
+                            { "type": 2, "style": 2, "label": "🎛️ Voice", "custom_id": "voice:refresh" },
+                            { "type": 2, "style": 2, "label": "🎵 Music", "custom_id": "mp:refresh" }
+                        ]
+                    }]
+                })
+            }
+        }
     } else {
         let bot_name = state
             .bot_username

@@ -49,6 +49,12 @@ pub enum LavalinkEvent {
 }
 
 #[derive(Clone, Debug)]
+pub struct AiMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct Track {
     pub title: String,
     pub author: String,
@@ -166,6 +172,12 @@ pub struct AppState {
     pub lavalink_force_switch: AtomicBool,
     pub lavalink_preferred_node: RwLock<Option<String>>,
     pub custom_lavalink_nodes: RwLock<Vec<LavalinkNodeConfig>>,
+    pub ai_enabled: AtomicBool,
+    pub ai_model: RwLock<String>,
+    pub ai_system_prompt: RwLock<String>,
+    pub ai_channel_id: AtomicU64,
+    pub ai_memory: RwLock<HashMap<u64, (Instant, VecDeque<AiMessage>)>>,
+    pub ai_cooldowns: RwLock<HashMap<u64, Instant>>,
     pub presence: RwLock<PresenceConfig>,
     pub logs: RwLock<VecDeque<String>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCommand>,
@@ -189,6 +201,16 @@ impl AppState {
         let public_controls = saved.public_controls.unwrap_or(config.public_controls);
         let auto_leave_empty = saved.auto_leave_empty.unwrap_or(false);
         let default_volume = saved.default_volume.unwrap_or(100);
+        let ai_enabled = saved.ai_enabled.unwrap_or(config.ai.enabled);
+        let ai_model = saved
+            .ai_model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| config.ai.model.clone());
+        let ai_system_prompt = saved
+            .ai_system_prompt
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| config.ai.system_prompt.clone());
+        let ai_channel_id = saved.ai_channel_id.or(config.ai.channel_id).unwrap_or(0);
         let loaded_playlists = load_playlists();
         let presence = PresenceConfig {
             online_status: saved
@@ -255,6 +277,12 @@ impl AppState {
             lavalink_force_switch: AtomicBool::new(false),
             lavalink_preferred_node: RwLock::new(None),
             custom_lavalink_nodes: RwLock::new(saved.custom_lavalink_nodes),
+            ai_enabled: AtomicBool::new(ai_enabled),
+            ai_model: RwLock::new(ai_model),
+            ai_system_prompt: RwLock::new(ai_system_prompt),
+            ai_channel_id: AtomicU64::new(ai_channel_id),
+            ai_memory: RwLock::new(HashMap::new()),
+            ai_cooldowns: RwLock::new(HashMap::new()),
             presence: RwLock::new(presence),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             cmd_tx,
@@ -286,6 +314,8 @@ impl AppState {
     pub fn persist_state(&self) {
         let p = self.get_presence();
         let custom_nodes = self.custom_lavalink_nodes();
+        let ai_model = self.ai_model();
+        let ai_prompt = self.ai_system_prompt();
         write_saved_state(
             self.guild_id(),
             self.channel_id(),
@@ -297,7 +327,105 @@ impl AppState {
             self.volume_percent(),
             &p,
             &custom_nodes,
+            self.is_ai_enabled(),
+            &ai_model,
+            &ai_prompt,
+            self.ai_channel_id(),
         );
+    }
+
+    pub fn is_ai_enabled(&self) -> bool {
+        self.ai_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_ai_enabled(&self, enabled: bool) -> bool {
+        self.ai_enabled.store(enabled, Ordering::Relaxed);
+        self.persist_state();
+        enabled
+    }
+
+    pub fn ai_model(&self) -> String {
+        self.ai_model
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.config.ai.model.clone())
+    }
+
+    pub fn set_ai_model(&self, model: &str) -> String {
+        let trimmed = model.trim();
+        let next = if trimmed.is_empty() {
+            self.config.ai.model.clone()
+        } else {
+            trimmed.chars().take(120).collect()
+        };
+        if let Ok(mut g) = self.ai_model.write() {
+            *g = next.clone();
+        }
+        self.persist_state();
+        next
+    }
+
+    pub fn ai_system_prompt(&self) -> String {
+        self.ai_system_prompt
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.config.ai.system_prompt.clone())
+    }
+
+    pub fn set_ai_system_prompt(&self, prompt: &str) -> String {
+        let trimmed = prompt.trim();
+        let next = if trimmed.is_empty() {
+            self.config.ai.system_prompt.clone()
+        } else {
+            trimmed.chars().take(1500).collect()
+        };
+        if let Ok(mut g) = self.ai_system_prompt.write() {
+            *g = next.clone();
+        }
+        self.persist_state();
+        next
+    }
+
+    pub fn ai_channel_id(&self) -> Option<u64> {
+        let v = self.ai_channel_id.load(Ordering::Relaxed);
+        if v == 0 { None } else { Some(v) }
+    }
+
+    pub fn set_ai_channel_id(&self, ch_id: Option<u64>) {
+        self.ai_channel_id
+            .store(ch_id.unwrap_or(0), Ordering::Relaxed);
+        self.persist_state();
+    }
+
+    pub fn clear_ai_memory_channel(&self, channel_id: u64) -> usize {
+        self.ai_memory
+            .write()
+            .ok()
+            .and_then(|mut m| m.remove(&channel_id).map(|(_, q)| q.len()))
+            .unwrap_or(0)
+    }
+
+    pub fn clear_all_ai_memory(&self) -> usize {
+        self.ai_memory
+            .write()
+            .ok()
+            .map(|mut m| {
+                let count: usize = m.values().map(|(_, q)| q.len()).sum();
+                m.clear();
+                count
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn ai_memory_counts(&self) -> (usize, usize) {
+        self.ai_memory
+            .read()
+            .ok()
+            .map(|m| {
+                let msgs: usize = m.values().map(|(_, q)| q.len()).sum();
+                (m.len(), msgs)
+            })
+            .unwrap_or((0, 0))
     }
 
     pub fn log(&self, line: impl Into<String>) {

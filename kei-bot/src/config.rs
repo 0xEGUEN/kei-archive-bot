@@ -40,6 +40,19 @@ impl LavalinkNodeConfig {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct AiConfig {
+    pub api_key: Option<String>,
+    pub provider_name: String,
+    pub base_url: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub channel_id: Option<u64>,
+    pub enabled: bool,
+    pub cooldown_secs: u64,
+    pub max_tokens: u32,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub token: String,
@@ -54,6 +67,7 @@ pub struct Config {
     pub lavalink_nodes: Vec<LavalinkNodeConfig>,
     pub owner_id: Option<u64>,
     pub default_presence: PresenceConfig,
+    pub ai: AiConfig,
 }
 
 #[derive(Default)]
@@ -70,6 +84,10 @@ pub struct SavedState {
     pub activity_type: Option<u8>,
     pub activity_text: Option<String>,
     pub custom_lavalink_nodes: Vec<LavalinkNodeConfig>,
+    pub ai_enabled: Option<bool>,
+    pub ai_model: Option<String>,
+    pub ai_system_prompt: Option<String>,
+    pub ai_channel_id: Option<u64>,
 }
 
 pub fn load_saved_state() -> SavedState {
@@ -146,6 +164,18 @@ pub fn load_saved_state() -> SavedState {
             .and_then(Value::as_str)
             .map(String::from),
         custom_lavalink_nodes,
+        ai_enabled: val.get("ai_enabled").and_then(Value::as_bool),
+        ai_model: val
+            .get("ai_model")
+            .and_then(Value::as_str)
+            .map(String::from),
+        ai_system_prompt: val
+            .get("ai_system_prompt")
+            .and_then(Value::as_str)
+            .map(String::from),
+        ai_channel_id: val
+            .get("ai_channel_id")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
     }
 }
 
@@ -161,6 +191,10 @@ pub fn write_saved_state(
     default_volume: u16,
     presence: &PresenceConfig,
     custom_nodes: &[LavalinkNodeConfig],
+    ai_enabled: bool,
+    ai_model: &str,
+    ai_system_prompt: &str,
+    ai_channel_id: Option<u64>,
 ) {
     let nodes_json: Vec<Value> = custom_nodes
         .iter()
@@ -186,7 +220,11 @@ pub fn write_saved_state(
         "online_status": presence.online_status,
         "activity_type": presence.activity_type,
         "activity_text": presence.activity_text,
-        "custom_lavalink_nodes": nodes_json
+        "custom_lavalink_nodes": nodes_json,
+        "ai_enabled": ai_enabled,
+        "ai_model": ai_model,
+        "ai_system_prompt": ai_system_prompt,
+        "ai_channel_id": ai_channel_id.map(|v| v.to_string())
     });
     if let Some(parent) = Path::new(STATE_FILE).parent() {
         let _ = fs::create_dir_all(parent);
@@ -334,6 +372,105 @@ fn parse_lavalink_nodes_env() -> Vec<LavalinkNodeConfig> {
     nodes
 }
 
+fn load_ai_config() -> Result<AiConfig, String> {
+    let api_key = env::var("AI_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (default_provider, default_base, default_model) = match api_key.as_deref() {
+        Some(k) if k.starts_with("AIza") => (
+            "Google Gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "gemini-2.5-flash",
+        ),
+        Some(k) if k.starts_with("gsk_") => (
+            "Groq",
+            "https://api.groq.com/openai/v1/chat/completions",
+            "llama-3.3-70b-versatile",
+        ),
+        Some(k) if k.starts_with("sk-or-") => (
+            "OpenRouter",
+            "https://openrouter.ai/api/v1/chat/completions",
+            "meta-llama/llama-3.3-70b-instruct:free",
+        ),
+        _ => (
+            "OpenAI-Compatible",
+            "https://api.openai.com/v1/chat/completions",
+            "gpt-4o-mini",
+        ),
+    };
+
+    let custom_base = env::var("AI_BASE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let (provider_name, base_url) = if let Some(b) = custom_base {
+        let endpoint = if b.ends_with("/chat/completions") {
+            b
+        } else {
+            format!("{b}/chat/completions")
+        };
+        let label = if endpoint.contains("generativelanguage.googleapis.com") {
+            "Google Gemini"
+        } else if endpoint.contains("groq.com") {
+            "Groq"
+        } else if endpoint.contains("openrouter.ai") {
+            "OpenRouter"
+        } else if endpoint.contains("deepseek.com") {
+            "DeepSeek"
+        } else if endpoint.contains("openai.com") {
+            "OpenAI"
+        } else {
+            "Custom OpenAI-Compatible"
+        };
+        (label.to_string(), endpoint)
+    } else {
+        (default_provider.to_string(), default_base.to_string())
+    };
+
+    let model = env::var("AI_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_model.to_string());
+
+    let system_prompt = env::var("AI_SYSTEM_PROMPT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            "Kamu adalah Kei, asisten AI sekaligus bot musik Discord yang ramah, santai, cerdas, dan helpful. Jawab ringkas, natural dalam Bahasa Indonesia (kecuali user pakai bahasa lain), dan gunakan format Discord Markdown seperlunya."
+                .to_string()
+        });
+
+    let channel_id = parse_optional_u64_env("AI_CHANNEL_ID")?;
+    let enabled = parse_bool_env("AI_ENABLED", api_key.is_some());
+    let cooldown_secs = env::var("AI_COOLDOWN_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(4)
+        .clamp(1, 60);
+    let max_tokens = env::var("AI_MAX_TOKENS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(650)
+        .clamp(64, 4096);
+
+    Ok(AiConfig {
+        api_key,
+        provider_name,
+        base_url,
+        model,
+        system_prompt,
+        channel_id,
+        enabled,
+        cooldown_secs,
+        max_tokens,
+    })
+}
+
 pub fn load_config() -> Result<Config, String> {
     let token = env::var("DISCORD_TOKEN")
         .ok()
@@ -367,6 +504,8 @@ pub fn load_config() -> Result<Config, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/voice | /play".to_string());
 
+    let ai = load_ai_config()?;
+
     Ok(Config {
         token,
         guild_id,
@@ -384,5 +523,6 @@ pub fn load_config() -> Result<Config, String> {
             activity_type,
             activity_text,
         },
+        ai,
     })
 }

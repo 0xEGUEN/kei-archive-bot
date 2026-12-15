@@ -933,10 +933,32 @@
         </div>
 
         <div class="card">
+          <h2>
+            <span>🤖 AI Chat (OpenAI-Compatible)</span>
+            <span class="nav-badge" id="aiStatusBadge">Memuat...</span>
+          </h2>
+          <div style="font-size:0.84rem;color:var(--muted);margin-bottom:12px;" id="aiStatusDesc">
+            Atur persona, model, dan channel khusus AI Chat. Isi <code>AI_API_KEY</code> di <code>.env</code> untuk mengaktifkan (otomatis deteksi Gemini, Groq, OpenRouter, &amp; OpenAI).
+          </div>
+          <div class="channel-row" style="margin-top:0;">
+            <input type="text" id="aiModelInput" placeholder="Model AI (misal: gemini-2.5-flash / llama-3.3-70b-versatile)" />
+            <input type="text" id="aiChannelInput" placeholder="Dedicated AI Channel ID (opsional, kosong = mention/reply)" />
+          </div>
+          <div style="margin-top:10px;">
+            <textarea id="aiPromptInput" rows="3" style="width:100%;background:var(--surface-2);border:1px solid var(--border);color:var(--text);padding:10px 12px;border-radius:10px;font-size:0.86rem;font-family:inherit;resize:vertical;outline:none;" placeholder="System Prompt / Persona AI..."></textarea>
+          </div>
+          <div class="btn-row" style="margin-top:10px;">
+            <button class="sm" id="btnAiToggle" onclick="sendAction('ai_toggle')">⏸️ AI: Nonaktif</button>
+            <button class="primary sm" onclick="saveAiConfig()">💾 Simpan Pengaturan AI</button>
+            <button class="danger sm" onclick="sendAction('ai_clear_memory')">🧹 Clear Memori AI (<span id="aiMemCount">0</span>)</button>
+          </div>
+        </div>
+
+        <div class="card">
           <h2>🔄 Maintenance Slash Commands &amp; Invite</h2>
           <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
             <div style="font-size:0.85rem;color:var(--muted);max-width:600px;">
-              Bersihkan global slash command lama dan daftarkan ulang seluruh 17 slash command secara atomik ke semua server agar tidak bentrok setelah update.
+              Bersihkan global slash command lama dan daftarkan ulang seluruh 19 slash command secara atomik ke semua server agar tidak bentrok setelah update.
             </div>
             <button class="primary" onclick="sendAction('reset_commands')">🔄 Reset &amp; Sync Commands</button>
           </div>
@@ -1226,6 +1248,17 @@
         online_status: document.getElementById("presenceOnline").value,
         activity_type: parseInt(document.getElementById("presenceType").value, 10),
         activity_text: document.getElementById("presenceText").value.trim()
+      });
+    }
+
+    // --- AI Chat Config ---
+    let aiConfigInitialized = false;
+    let lastAiSignature = "";
+    function saveAiConfig() {
+      sendAction("ai_config", {
+        model: document.getElementById("aiModelInput").value.trim(),
+        channel_id: document.getElementById("aiChannelInput").value.trim(),
+        system_prompt: document.getElementById("aiPromptInput").value.trim()
       });
     }
 
@@ -1628,6 +1661,28 @@
         document.getElementById("adminHistoryCount").textContent = (maint.history_count ?? 0) + " lagu";
         document.getElementById("adminFilterVol").textContent =
           (maint.audio_filter_label || "Normal (Off)") + " • " + (maint.volume ?? vol) + "%";
+
+        const ai = s.ai || {};
+        const aiBadge = document.getElementById("aiStatusBadge");
+        aiBadge.textContent = ai.status_label || "Belum dikonfigurasi";
+        aiBadge.classList.toggle("live", ai.status_kind === "ready");
+        document.getElementById("aiMemCount").textContent = String(ai.memory_messages ?? 0);
+        const btnAiToggle = document.getElementById("btnAiToggle");
+        btnAiToggle.disabled = !ai.has_api_key;
+        btnAiToggle.textContent = !ai.has_api_key
+          ? "🚧 Belum ada AI_API_KEY"
+          : (ai.enabled ? "🟢 AI Chat: Aktif" : "⏸️ AI Chat: Dimatikan");
+        btnAiToggle.className = "sm " + (ai.has_api_key && ai.enabled ? "success" : "");
+        const aiSig = (ai.model || "") + "|" + (ai.channel_id || "") + "|" + (ai.system_prompt || "");
+        const focusId = document.activeElement ? document.activeElement.id : "";
+        const editingAi = focusId === "aiModelInput" || focusId === "aiChannelInput" || focusId === "aiPromptInput";
+        if ((!aiConfigInitialized || aiSig !== lastAiSignature) && !editingAi) {
+          aiConfigInitialized = true;
+          lastAiSignature = aiSig;
+          document.getElementById("aiModelInput").value = ai.model || "";
+          document.getElementById("aiChannelInput").value = ai.channel_id || "";
+          document.getElementById("aiPromptInput").value = ai.system_prompt || "";
+        }
 
         latestLogs = s.logs || [];
         document.getElementById("badgeLogs").textContent = latestLogs.length;

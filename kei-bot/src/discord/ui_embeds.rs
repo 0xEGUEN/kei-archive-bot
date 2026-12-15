@@ -174,8 +174,16 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                     "inline": false
                 },
                 {
+                    "name": "🤖 AI Chat (Music-Aware)",
+                    "value": format!(
+                        "> `/ask <pertanyaan>` • `/ai-reset` — Ngobrol dengan AI atau hapus memori channel\n> Tag `@{bot_name} <pesan bebas>` atau reply balasan bot untuk obrolan berlanjut *(Status: {})*",
+                        crate::ai::status_summary(state).1
+                    ),
+                    "inline": false
+                },
+                {
                     "name": "🌐 Web Dashboard Multi-Page",
-                    "value": "> Buka `IP:PORT` di browser untuk **Music Player + Seek Bar**, **Volume & 8 Audio Filters (Bassboost/Nightcore/8D/dll.)**, **Playlists & Sleep Timer**, **Node Switcher**, **Presence**, & **Live Console Log**.",
+                    "value": "> Buka `IP:PORT` di browser untuk **Music Player + Seek Bar**, **Volume & 8 Audio Filters**, **Playlists & Sleep Timer**, **Node Switcher**, **AI Chat Config**, **Presence**, & **Live Console Log**.",
                     "inline": false
                 }
             ]),

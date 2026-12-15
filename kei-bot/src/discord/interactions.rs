@@ -698,6 +698,119 @@ async fn handle_slash_command(
             let payload = json!({ "type": 4, "data": build_timer_panel(state) });
             let _ = send_interaction_callback(http, id, token, payload).await;
         }
+        "ask" => {
+            let prompt = interaction
+                .pointer("/data/options/0/value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            match crate::ai::ready_state(state) {
+                crate::ai::AiReadyState::NoApiKey => {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": { "content": crate::ai::AI_DEV_NOTICE, "flags": 64 }
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+                crate::ai::AiReadyState::Disabled => {
+                    let _ = send_interaction_callback(
+                        http,
+                        id,
+                        token,
+                        json!({
+                            "type": 4,
+                            "data": { "content": crate::ai::AI_DISABLED_NOTICE, "flags": 64 }
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+                crate::ai::AiReadyState::Ready => {}
+            }
+
+            let _ = send_interaction_callback(http, id, token, json!({ "type": 5 })).await;
+            let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
+            let channel_str = interaction
+                .get("channel_id")
+                .and_then(Value::as_str)
+                .unwrap_or("0");
+            let ch_u64 = channel_str.parse::<u64>().unwrap_or(0);
+
+            match crate::ai::chat(http, state, ch_u64, user_id, &username, &prompt).await {
+                Ok(reply) => {
+                    let chunks = crate::ai::split_discord_chunks(&reply, 1950);
+                    if let Some(first) = chunks.first() {
+                        let _ = edit_original_interaction(
+                            http,
+                            app_id,
+                            token,
+                            json!({ "content": first }),
+                        )
+                        .await;
+                    }
+                    for extra in chunks.iter().skip(1) {
+                        crate::discord::rest::send_channel_reply(
+                            http,
+                            state,
+                            channel_str,
+                            None,
+                            json!({ "content": extra }),
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    let safe_err: String = err.chars().take(1900).collect();
+                    let _ = edit_original_interaction(
+                        http,
+                        app_id,
+                        token,
+                        json!({ "content": safe_err }),
+                    )
+                    .await;
+                }
+            }
+        }
+        "ai-reset" => {
+            if matches!(crate::ai::ready_state(state), crate::ai::AiReadyState::NoApiKey) {
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({
+                        "type": 4,
+                        "data": { "content": crate::ai::AI_DEV_NOTICE, "flags": 64 }
+                    }),
+                )
+                .await;
+                return;
+            }
+            let ch_u64 = interaction
+                .get("channel_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let cleared = state.clear_ai_memory_channel(ch_u64);
+            let msg = if cleared > 0 {
+                format!("🧹 Memori percakapan AI di channel ini dibersihkan (**{cleared} pesan** dihapus).")
+            } else {
+                "⚪ Memori percakapan AI di channel ini memang sudah kosong.".to_string()
+            };
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 4, "data": { "content": msg } }),
+            )
+            .await;
+        }
         _ => {}
     }
 }

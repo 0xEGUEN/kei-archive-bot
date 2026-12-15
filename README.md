@@ -42,6 +42,8 @@ Bot Discord ultra-ringan berbasis **Rust murni** (Discord Gateway v10 + **Lavali
 | `/settings` | *[Admin/Owner]* Atur Public Controls, 24/7 vs Auto-Leave, & Volume Default |
 | `/admin` | *[Admin/Owner]* Buka Admin Panel (Reset Cache, Filter Audio, Volume 100%, & History) |
 | `/status <text> [type] [online]` | *[Admin/Owner]* Ubah custom presence/status bot |
+| `/ask <prompt>` | Ngobrol atau tanya apa saja ke AI Chat Kei (sadar konteks musik & memori channel) |
+| `/ai-reset` | Hapus memori percakapan AI di channel ini |
 | `/info` | Statistik bot (ping Gateway & Lavalink, uptime, node, server) & tombol Invite |
 | `/help` | Buka Menu Hub 5 halaman berisi seluruh perintah & pintasan panel |
 
@@ -55,6 +57,7 @@ Cukup mention `@Bot` di channel teks:
 - `@Bot #nama-voice-channel` atau `@Bot join` — pindahkan/masukkan bot ke voice channel
 - `@Bot leave` / `@Bot dc` — keluarkan bot dari voice
 - `@Bot playlist`, `@Bot timer`, `@Bot node`, `@Bot settings`, `@Bot admin`, `@Bot resetcache`, `@Bot resetfilter`, `@Bot info`, `@Bot ping`, `@Bot resetcmd`
+- `@Bot <pesan bebas>` / `@Bot ask <pertanyaan>` / `@Bot ai-reset` (atau reply langsung balasan bot / chat di `AI_CHANNEL_ID`) — AI Chat *(jika `AI_API_KEY` belum diisi, bot otomatis menampilkan info bahwa fitur masih dalam pengembangan)*
 
 ## Struktur Proyek
 
@@ -67,6 +70,7 @@ kei-archive-bot/
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs                # Entrypoint bot (gateway, Lavalink, player, timers, dashboard)
+│       ├── ai.rs                  # AI Chat OpenAI-compatible (auto-detect Gemini/Groq/OpenRouter, memori, typing)
 │       ├── admin_tools.rs         # Logika inti admin (snapshot cache, clear cache/history, reset filter & volume)
 │       ├── config.rs              # Konfigurasi .env, PresenceConfig, simpan .bin/state.json
 │       ├── state.rs               # Shared state (voice, queue, filter, nodes, timer, playlists)
@@ -75,7 +79,7 @@ kei-archive-bot/
 │       │   ├── gateway.rs         # Discord Gateway v10, heartbeat/ping, presence, voice state
 │       │   ├── guild_cache.rs     # Cache daftar server & voice channel
 │       │   ├── rest.rs            # Helper Discord REST API, auto-detect owner & permission
-│       │   ├── slash_commands.rs  # Definisi 17 slash command & atomic sync/reset
+│       │   ├── slash_commands.rs  # Definisi 19 slash command & atomic sync/reset
 │       │   ├── interactions.rs    # Handler slash command, tombol, dropdown, & modal
 │       │   ├── mentions.rs        # Handler @Bot mention shortcuts
 │       │   ├── ui_embeds.rs       # Embed Menu Hub, Voice Panel, Music Panel, Queue, & Node
@@ -116,6 +120,8 @@ kei-archive-bot/
 | `WEB_ENABLED`, `WEB_PORT`, `WEB_PASSWORD` | Tidak | Aktifkan Web Dashboard (otomatis baca `SERVER_PORT` di Pterodactyl, default `8080`) |
 | `LAVALINK_NODES` | Tidak | Daftar custom Lavalink v4 (`host:port:password:secure`, pisahkan koma). Kosongkan untuk otomatis memakai public pool |
 | `LAVALINK_HOST`, `LAVALINK_PORT`, `LAVALINK_PASSWORD`, `LAVALINK_SECURE` | Tidak | Alternatif untuk satu node Lavalink kustom |
+| `AI_API_KEY` | Tidak | API key untuk fitur AI Chat (auto-detect prefix `AIza` Gemini, `gsk_` Groq, `sk-or-` OpenRouter). Jika kosong, bot menampilkan status *dalam pengembangan* |
+| `AI_BASE_URL`, `AI_MODEL`, `AI_SYSTEM_PROMPT`, `AI_CHANNEL_ID`, `AI_ENABLED`, `AI_COOLDOWN_SECS`, `AI_MAX_TOKENS` | Tidak | Kustomisasi endpoint OpenAI-compatible, model, persona, channel khusus AI tanpa mention, cooldown, & batas token |
 
 2. **Jalankan di Pterodactyl** dengan startup command:
    ```bash

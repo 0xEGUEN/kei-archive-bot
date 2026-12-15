@@ -189,6 +189,24 @@ pub fn guild_commands_schema() -> Value {
             ]
         },
         {
+            "name": "ask",
+            "description": "Ngobrol atau tanya apa saja ke AI Chat Kei",
+            "type": 1,
+            "options": [
+                {
+                    "name": "prompt",
+                    "description": "Pertanyaan atau obrolan untuk AI",
+                    "type": 3,
+                    "required": true
+                }
+            ]
+        },
+        {
+            "name": "ai-reset",
+            "description": "Hapus memori percakapan AI di channel ini",
+            "type": 1
+        },
+        {
             "name": "node",
             "description": "Cek status server audio Lavalink & pindah/tambah node",
             "type": 1
