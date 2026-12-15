@@ -6,7 +6,10 @@ use serde_json::{json, Value};
 use crate::{
     discord::{
         admin::handle_admin_mention,
-        ai::{handle_ai_freeform_mention, handle_ai_mention, handle_ai_non_mention},
+        ai::{
+            display_name_from_msg, handle_ai_freeform_mention, handle_ai_mention,
+            handle_ai_non_mention, ingest_message_users,
+        },
         panels_extra::{
             build_info_panel, build_lyrics_panel, build_playlist_panel, build_search_panel,
             build_settings_panel, build_timer_panel,
@@ -63,6 +66,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         return;
     };
     let channel_id_u64 = channel_id.parse::<u64>().unwrap_or(0);
+    ingest_message_users(&state, channel_id_u64, &msg, bot_id);
 
     let is_direct_mention = mentioned_in_text
         || (mentioned_in_list
@@ -96,11 +100,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         .pointer("/author/id")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok());
-    let author_name = msg
-        .pointer("/author/username")
-        .and_then(Value::as_str)
-        .unwrap_or("User")
-        .to_string();
+    let author_name = display_name_from_msg(&msg);
 
     let cleaned = content
         .replace(&tag_nick, "")

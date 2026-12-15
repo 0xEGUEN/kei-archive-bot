@@ -199,6 +199,7 @@ pub struct AppState {
     pub ai_memory: RwLock<HashMap<u64, (Instant, VecDeque<AiMessage>)>>,
     pub ai_cooldowns: RwLock<HashMap<u64, Instant>>,
     pub ai_usage: RwLock<AiUsageStats>,
+    pub ai_known_users: RwLock<HashMap<u64, Vec<(u64, String)>>>,
     pub presence: RwLock<PresenceConfig>,
     pub logs: RwLock<VecDeque<String>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCommand>,
@@ -313,6 +314,7 @@ impl AppState {
             ai_memory: RwLock::new(HashMap::new()),
             ai_cooldowns: RwLock::new(HashMap::new()),
             ai_usage: RwLock::new(ai_usage),
+            ai_known_users: RwLock::new(HashMap::new()),
             presence: RwLock::new(presence),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             cmd_tx,
@@ -473,6 +475,40 @@ impl AppState {
             .ok()
             .and_then(|m| m.get(&channel_id).map(|(_, q)| q.len()))
             .unwrap_or(0)
+    }
+
+    pub fn remember_ai_user(&self, channel_id: u64, user_id: u64, name: &str) {
+        let trimmed = name.trim();
+        if channel_id == 0 || user_id == 0 || trimmed.is_empty() {
+            return;
+        }
+        let clean: String = trimmed.chars().take(48).collect();
+        if let Ok(mut map) = self.ai_known_users.write() {
+            if map.len() >= 40 && !map.contains_key(&channel_id) {
+                if let Some(&first_key) = map.keys().next() {
+                    map.remove(&first_key);
+                }
+            }
+            let list = map.entry(channel_id).or_default();
+            if let Some(pos) = list
+                .iter()
+                .position(|(uid, n)| *uid == user_id && n.eq_ignore_ascii_case(&clean))
+            {
+                list.remove(pos);
+            }
+            list.push((user_id, clean));
+            while list.len() > 24 {
+                list.remove(0);
+            }
+        }
+    }
+
+    pub fn known_ai_users(&self, channel_id: u64) -> Vec<(u64, String)> {
+        self.ai_known_users
+            .read()
+            .ok()
+            .and_then(|m| m.get(&channel_id).cloned())
+            .unwrap_or_default()
     }
 
     pub fn ai_usage_snapshot(&self) -> AiUsageStats {

@@ -346,10 +346,12 @@ pub async fn send_channel_reply(
                 "fail_if_not_exists": false
             }),
         );
-        obj.insert(
-            "allowed_mentions".to_string(),
-            json!({ "replied_user": false }),
-        );
+        if !obj.contains_key("allowed_mentions") {
+            obj.insert(
+                "allowed_mentions".to_string(),
+                json!({ "replied_user": false }),
+            );
+        }
     }
 
     let url = format!("{DISCORD_API}/channels/{channel_id}/messages");

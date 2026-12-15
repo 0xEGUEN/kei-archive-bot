@@ -245,6 +245,77 @@ pub fn build_ai_notice_card(state: &AppState) -> Value {
     })
 }
 
+fn ai_allowed_mentions() -> Value {
+    json!({
+        "parse": ["users"],
+        "replied_user": false
+    })
+}
+
+pub fn display_name_from_msg(msg: &Value) -> String {
+    msg.pointer("/member/nick")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            msg.pointer("/author/global_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            msg.pointer("/author/username")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("User")
+        .to_string()
+}
+
+pub fn ingest_message_users(state: &AppState, channel_id: u64, msg: &Value, bot_id: u64) {
+    if channel_id == 0 {
+        return;
+    }
+    if let Some(uid) = msg
+        .pointer("/author/id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        if uid != bot_id {
+            if let Some(u) = msg.pointer("/author/username").and_then(Value::as_str) {
+                state.remember_ai_user(channel_id, uid, u);
+            }
+            if let Some(g) = msg.pointer("/author/global_name").and_then(Value::as_str) {
+                state.remember_ai_user(channel_id, uid, g);
+            }
+            if let Some(n) = msg.pointer("/member/nick").and_then(Value::as_str) {
+                state.remember_ai_user(channel_id, uid, n);
+            }
+        }
+    }
+    if let Some(mentions) = msg.get("mentions").and_then(Value::as_array) {
+        for u in mentions {
+            let Some(uid) = u
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if uid == bot_id {
+                continue;
+            }
+            if let Some(uname) = u.get("username").and_then(Value::as_str) {
+                state.remember_ai_user(channel_id, uid, uname);
+            }
+            if let Some(gname) = u.get("global_name").and_then(Value::as_str) {
+                state.remember_ai_user(channel_id, uid, gname);
+            }
+            if let Some(nick) = u.pointer("/member/nick").and_then(Value::as_str) {
+                state.remember_ai_user(channel_id, uid, nick);
+            }
+        }
+    }
+}
+
 async fn run_deferred_ai_reply(
     http: &Client,
     state: &Arc<AppState>,
@@ -292,8 +363,24 @@ async fn run_deferred_ai_reply(
         .and_then(Value::as_str)
         .unwrap_or("0");
     let ch_u64 = channel_str.parse::<u64>().unwrap_or(0);
+    let display_name = interaction
+        .pointer("/member/nick")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            interaction
+                .pointer("/member/user/global_name")
+                .or_else(|| interaction.pointer("/user/global_name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(username);
+    if let Some(uid) = user_id {
+        state.remember_ai_user(ch_u64, uid, username);
+        state.remember_ai_user(ch_u64, uid, display_name);
+    }
 
-    match ai::chat(http, state, ch_u64, user_id, username, prompt).await {
+    match ai::chat(http, state, ch_u64, user_id, display_name, prompt).await {
         Ok(reply) => {
             let chunks = ai::split_discord_chunks(&reply, 1950);
             if let Some(first) = chunks.first() {
@@ -301,13 +388,25 @@ async fn run_deferred_ai_reply(
                     http,
                     app_id,
                     token,
-                    json!({ "content": first }),
+                    json!({
+                        "content": first,
+                        "allowed_mentions": ai_allowed_mentions()
+                    }),
                 )
                 .await;
             }
             for extra in chunks.iter().skip(1) {
-                send_channel_reply(http, state, channel_str, None, json!({ "content": extra }))
-                    .await;
+                send_channel_reply(
+                    http,
+                    state,
+                    channel_str,
+                    None,
+                    json!({
+                        "content": extra,
+                        "allowed_mentions": ai_allowed_mentions()
+                    }),
+                )
+                .await;
             }
         }
         Err(err) => {
@@ -609,7 +708,10 @@ async fn send_ai_channel_chat(
                     state,
                     channel_id,
                     if idx == 0 { message_id } else { None },
-                    json!({ "content": chunk }),
+                    json!({
+                        "content": chunk,
+                        "allowed_mentions": ai_allowed_mentions()
+                    }),
                 )
                 .await;
             }
@@ -657,10 +759,7 @@ pub async fn handle_ai_non_mention(
         .pointer("/author/id")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok());
-    let author_name = msg
-        .pointer("/author/username")
-        .and_then(Value::as_str)
-        .unwrap_or("User");
+    let author_name = display_name_from_msg(msg);
 
     send_ai_channel_chat(
         http,
@@ -669,7 +768,7 @@ pub async fn handle_ai_non_mention(
         channel_id_u64,
         message_id,
         author_id,
-        author_name,
+        &author_name,
         trimmed,
     )
     .await;

@@ -395,9 +395,122 @@ pub fn check_cooldown(state: &AppState, user_id: Option<u64>) -> Result<(), u64>
     Ok(())
 }
 
-fn build_system_prompt(state: &AppState) -> String {
+fn replace_ci_token(text: &str, needle: &str, replacement: &str, require_prefix_boundary: bool) -> String {
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let needle_chars: Vec<char> = needle.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+
+    while cursor < bytes.len() {
+        let ch = text[cursor..].chars().next().unwrap();
+        let prev_ok = if !require_prefix_boundary || cursor == 0 {
+            true
+        } else {
+            text[..cursor]
+                .chars()
+                .next_back()
+                .map(|p| !p.is_alphanumeric() && p != '_' && p != '<')
+                .unwrap_or(true)
+        };
+
+        if prev_ok && ch == '@' {
+            let after_at = cursor + ch.len_utf8();
+            let mut rest_iter = text[after_at..].char_indices();
+            let mut matched = true;
+            let mut match_end = after_at;
+            for &nc in &needle_chars {
+                match rest_iter.next() {
+                    Some((rel_idx, tc)) if tc.to_lowercase().eq(nc.to_lowercase()) => {
+                        match_end = after_at + rel_idx + tc.len_utf8();
+                    }
+                    _ => {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                let next_ok = text[match_end..]
+                    .chars()
+                    .next()
+                    .map(|n| !n.is_alphanumeric() && n != '_')
+                    .unwrap_or(true);
+                if next_ok {
+                    out.push_str(replacement);
+                    cursor = match_end;
+                    continue;
+                }
+            }
+        }
+
+        out.push(ch);
+        cursor += ch.len_utf8();
+    }
+    out
+}
+
+pub fn resolve_and_sanitize_mentions(reply: &str, known_users: &[(u64, String)]) -> String {
+    let mut out = replace_ci_token(reply, "everyone", "@\u{200B}everyone", false);
+    out = replace_ci_token(&out, "here", "@\u{200B}here", false);
+
+    // Sort longest name first so multi-word display names match before shorter prefixes
+    let mut sorted: Vec<(u64, &str)> = known_users
+        .iter()
+        .filter(|(uid, name)| *uid > 0 && name.chars().count() >= 2)
+        .map(|(uid, name)| (*uid, name.as_str()))
+        .collect();
+    sorted.sort_by(|a, b| b.1.chars().count().cmp(&a.1.chars().count()));
+
+    for (uid, name) in sorted {
+        let tag = format!("<@{uid}>");
+        out = replace_ci_token(&out, name, &tag, true);
+    }
+    out
+}
+
+fn build_system_prompt(
+    state: &AppState,
+    channel_id: u64,
+    user_id: Option<u64>,
+    username: &str,
+) -> String {
     let mut prompt = state.ai_system_prompt();
     let mut extras = Vec::new();
+    if let Some(uid) = user_id {
+        extras.push(format!(
+            "Pengirim pesan saat ini: {username} (tag Discord: <@{uid}>)."
+        ));
+    } else {
+        extras.push(format!("Pengirim pesan saat ini: {username}."));
+    }
+
+    let known = state.known_ai_users(channel_id);
+    let mut seen_ids = Vec::new();
+    let mut user_tags = Vec::new();
+    for (uid, name) in known.iter().rev() {
+        if user_id == Some(*uid) || seen_ids.contains(uid) {
+            continue;
+        }
+        seen_ids.push(*uid);
+        user_tags.push(format!("{name} (<@{uid}>)"));
+        if user_tags.len() >= 10 {
+            break;
+        }
+    }
+    if !user_tags.is_empty() {
+        extras.push(format!(
+            "User lain yang dikenal di channel ini: {}.",
+            user_tags.join(", ")
+        ));
+    }
+    extras.push(
+        "Kamu berjalan di Discord dan BISA men-tag / mention user langsung dengan menulis format persis <@USER_ID> (contoh: <@123456789>). Kalau user minta di-tag atau menyuruhmu men-tag seseorang dari daftar di atas, langsung pakai <@USER_ID>—jangan bilang kamu tidak bisa tag/ping. Dilarang memakai @everyone, @here, atau mention role."
+            .to_string(),
+    );
+
     if let Some(track) = state.current_track() {
         let q_len = state.queue_snapshot().len();
         let dur = format_track_duration(track.duration_secs);
@@ -410,7 +523,7 @@ fn build_system_prompt(state: &AppState) -> String {
         ));
     }
     if !extras.is_empty() {
-        prompt.push_str("\n\n[Konteks Live Bot]\n");
+        prompt.push_str("\n\n[Konteks Live Bot & Discord]\n");
         prompt.push_str(&extras.join("\n"));
     }
     prompt
@@ -446,7 +559,13 @@ pub async fn chat(
         return Err("Ketik pesan atau pertanyaan yang ingin ditanyakan ke AI.".to_string());
     }
     let bounded_prompt: String = cleaned_prompt.chars().take(1800).collect();
-    let formatted_user_msg = format!("{username}: {bounded_prompt}");
+    if let Some(uid) = user_id {
+        state.remember_ai_user(channel_id, uid, username);
+    }
+    let formatted_user_msg = match user_id {
+        Some(uid) => format!("{username} (<@{uid}>): {bounded_prompt}"),
+        None => format!("{username}: {bounded_prompt}"),
+    };
 
     // Read channel memory snapshot (prune expired)
     let history_snapshot: Vec<AiMessage> = state
@@ -465,7 +584,7 @@ pub async fn chat(
     let mut messages = Vec::with_capacity(history_snapshot.len() + 2);
     messages.push(json!({
         "role": "system",
-        "content": build_system_prompt(state)
+        "content": build_system_prompt(state, channel_id, user_id, username)
     }));
     for m in &history_snapshot {
         messages.push(json!({
@@ -546,7 +665,7 @@ pub async fn chat(
         .map_err(|_| "⏱️ Timeout saat membaca respons AI.".to_string())?
         .map_err(|e| format!("❌ Respons AI tidak valid: {e}"))?;
 
-    let reply = val
+    let raw_reply = val
         .pointer("/choices/0/message/content")
         .and_then(|v| {
             if let Some(s) = v.as_str() {
@@ -565,6 +684,9 @@ pub async fn chat(
         })
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "❌ AI tidak mengembalikan jawaban teks.".to_string())?;
+
+    let known_users = state.known_ai_users(channel_id);
+    let reply = resolve_and_sanitize_mentions(&raw_reply, &known_users);
 
     // Extract exact token usage from API response (fallback to ~chars/4 estimate if omitted)
     let raw_prompt_tok = val
@@ -638,4 +760,24 @@ pub async fn chat(
     ));
 
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_and_sanitize_mentions;
+
+    #[test]
+    fn resolves_names_and_defangs_broadcasts() {
+        let known = vec![
+            (111u64, "Air Minum Kemasan".to_string()),
+            (222u64, "adwa".to_string()),
+        ];
+        let input = "Halo @Air Minum Kemasan dan @adwa! Jangan @everyone atau @here, email foo@adwa.com, tag langsung <@111>.";
+        let out = resolve_and_sanitize_mentions(input, &known);
+        assert!(out.contains("Halo <@111> dan <@222>!"));
+        assert!(out.contains("@\u{200B}everyone"));
+        assert!(out.contains("@\u{200B}here"));
+        assert!(out.contains("foo@adwa.com"));
+        assert!(out.contains("tag langsung <@111>."));
+    }
 }
