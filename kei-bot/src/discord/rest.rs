@@ -331,6 +331,35 @@ pub async fn edit_original_interaction(
     Some((ch_id, msg_id))
 }
 
+/// Sends a POST webhook followup message. For a deferred interaction (type 5),
+/// POST resolves the "thinking..." state into a new message so user mentions
+/// fire real push/sound notifications (unlike PATCH edits which Discord suppresses).
+pub async fn send_interaction_followup(
+    http: &Client,
+    app_id: u64,
+    interaction_token: &str,
+    payload: Value,
+) -> Option<(u64, u64)> {
+    let url = format!("{DISCORD_API}/webhooks/{app_id}/{interaction_token}?wait=true");
+    let resp = match http.post(&url).json(&payload).send().await {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("[Discord UI] send_interaction_followup request error: {err}");
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        eprintln!("[Discord UI] send_interaction_followup failed ({status}): {body}");
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let ch_id = val.get("channel_id")?.as_str()?.parse::<u64>().ok()?;
+    let msg_id = val.get("id")?.as_str()?.parse::<u64>().ok()?;
+    Some((ch_id, msg_id))
+}
+
 pub async fn send_channel_reply(
     http: &Client,
     state: &AppState,

@@ -9,7 +9,8 @@ use crate::{
     ai_media::{self, AiMediaPayload},
     discord::rest::{
         edit_original_interaction, send_channel_reply, send_interaction_callback,
-        user_can_control_interaction, user_can_control_message, user_is_owner_or_admin,
+        send_interaction_followup, user_can_control_interaction, user_can_control_message,
+        user_is_owner_or_admin,
     },
     state::AppState,
 };
@@ -247,11 +248,17 @@ pub fn build_ai_notice_card(state: &AppState) -> Value {
     })
 }
 
-fn ai_allowed_mentions() -> Value {
-    json!({
-        "parse": ["users"],
-        "replied_user": false
-    })
+fn ai_allowed_mentions(include_replied_user: bool) -> Value {
+    if include_replied_user {
+        json!({
+            "parse": ["users"],
+            "replied_user": true
+        })
+    } else {
+        json!({
+            "parse": ["users"]
+        })
+    }
 }
 
 pub fn display_name_from_msg(msg: &Value) -> String {
@@ -398,16 +405,16 @@ async fn run_deferred_ai_reply(
         Ok(reply) => {
             let chunks = ai::split_discord_chunks(&reply, 1950);
             if let Some(first) = chunks.first() {
-                let _ = edit_original_interaction(
-                    http,
-                    app_id,
-                    token,
-                    json!({
-                        "content": first,
-                        "allowed_mentions": ai_allowed_mentions()
-                    }),
-                )
-                .await;
+                let payload = json!({
+                    "content": first,
+                    "allowed_mentions": ai_allowed_mentions(false)
+                });
+                if send_interaction_followup(http, app_id, token, payload.clone())
+                    .await
+                    .is_none()
+                {
+                    let _ = edit_original_interaction(http, app_id, token, payload).await;
+                }
             }
             for extra in chunks.iter().skip(1) {
                 send_channel_reply(
@@ -417,7 +424,7 @@ async fn run_deferred_ai_reply(
                     None,
                     json!({
                         "content": extra,
-                        "allowed_mentions": ai_allowed_mentions()
+                        "allowed_mentions": ai_allowed_mentions(false)
                     }),
                 )
                 .await;
@@ -739,6 +746,7 @@ async fn send_ai_channel_chat(
         Ok(reply) => {
             let chunks = ai::split_discord_chunks(&reply, 1950);
             for (idx, chunk) in chunks.iter().enumerate() {
+                let is_reply = idx == 0 && message_id.is_some();
                 send_channel_reply(
                     http,
                     state,
@@ -746,7 +754,7 @@ async fn send_ai_channel_chat(
                     if idx == 0 { message_id } else { None },
                     json!({
                         "content": chunk,
-                        "allowed_mentions": ai_allowed_mentions()
+                        "allowed_mentions": ai_allowed_mentions(is_reply)
                     }),
                 )
                 .await;
