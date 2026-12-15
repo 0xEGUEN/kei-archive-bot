@@ -68,12 +68,11 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
     let channel_id_u64 = channel_id.parse::<u64>().unwrap_or(0);
     ingest_message_users(&state, channel_id_u64, &msg, bot_id);
 
-    // Direct Message (DM) handling when guild_id is absent
+    // Direct Message (DM) handling when guild_id is absent — reply directly without quote reference
     if msg.get("guild_id").is_none() {
         if !state.is_dm_enabled() {
             return;
         }
-        let message_id = msg.get("id").and_then(Value::as_str);
         let author_id = msg
             .pointer("/author/id")
             .and_then(Value::as_str)
@@ -95,7 +94,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
             &msg,
             channel_id,
             channel_id_u64,
-            message_id,
+            None,
             author_id,
             &author_name,
             &cleaned,
@@ -130,7 +129,7 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         };
 
         if let Some(payload) = dm_panel {
-            send_channel_reply(&http, &state, channel_id, message_id, payload).await;
+            send_channel_reply(&http, &state, channel_id, None, payload).await;
             return;
         }
 
@@ -144,7 +143,6 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
             &msg,
             channel_id,
             channel_id_u64,
-            message_id,
             author_id,
             &author_name,
             &cleaned,

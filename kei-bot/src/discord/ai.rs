@@ -849,20 +849,12 @@ pub async fn handle_ai_dm_message(
     msg: &Value,
     channel_id: &str,
     channel_id_u64: u64,
-    message_id: Option<&str>,
     author_id: Option<u64>,
     author_name: &str,
     cleaned: &str,
 ) {
     if !ai::is_ready(state) {
-        send_channel_reply(
-            http,
-            state,
-            channel_id,
-            message_id,
-            build_ai_notice_card(state),
-        )
-        .await;
+        send_channel_reply(http, state, channel_id, None, build_ai_notice_card(state)).await;
         return;
     }
     if let Err(wait_secs) = ai::peek_cooldown(state, author_id) {
@@ -870,7 +862,7 @@ pub async fn handle_ai_dm_message(
             http,
             state,
             channel_id,
-            message_id,
+            None,
             json!({ "content": format!("⏳ Tunggu **{wait_secs} detik** lagi sebelum kirim pesan AI berikutnya.") }),
         )
         .await;
@@ -889,7 +881,7 @@ pub async fn handle_ai_dm_message(
         msg,
         channel_id,
         channel_id_u64,
-        message_id,
+        None,
         author_id,
         author_name,
         cleaned,
