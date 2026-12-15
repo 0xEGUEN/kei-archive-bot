@@ -180,6 +180,7 @@ pub struct AppState {
     pub autoplay: AtomicBool,
     pub public_controls: AtomicBool,
     pub auto_leave_empty: AtomicBool,
+    pub dm_enabled: AtomicBool,
     pub lavalink_ping_ms: AtomicU64,
     pub track_position_ms: AtomicU64,
     pub track_position_at: RwLock<Option<Instant>>,
@@ -226,6 +227,7 @@ impl AppState {
         let paused = saved.paused.unwrap_or(false);
         let public_controls = saved.public_controls.unwrap_or(config.public_controls);
         let auto_leave_empty = saved.auto_leave_empty.unwrap_or(false);
+        let dm_enabled = saved.dm_enabled.unwrap_or(config.dm_enabled);
         let default_volume = saved.default_volume.unwrap_or(100);
         let ai_enabled = saved.ai_enabled.unwrap_or(config.ai.enabled);
         let ai_model = saved
@@ -297,6 +299,7 @@ impl AppState {
             autoplay: AtomicBool::new(false),
             public_controls: AtomicBool::new(public_controls),
             auto_leave_empty: AtomicBool::new(auto_leave_empty),
+            dm_enabled: AtomicBool::new(dm_enabled),
             lavalink_ping_ms: AtomicU64::new(0),
             track_position_ms: AtomicU64::new(0),
             track_position_at: RwLock::new(None),
@@ -370,6 +373,7 @@ impl AppState {
             self.is_paused(),
             self.is_public_controls(),
             self.auto_leave_empty(),
+            self.is_dm_enabled(),
             self.volume_percent(),
             &p,
             &custom_nodes,
@@ -932,6 +936,17 @@ impl AppState {
     pub fn toggle_auto_leave_empty(&self) -> bool {
         let next = !self.auto_leave_empty.load(Ordering::Relaxed);
         self.auto_leave_empty.store(next, Ordering::Relaxed);
+        self.persist_state();
+        next
+    }
+
+    pub fn is_dm_enabled(&self) -> bool {
+        self.dm_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle_dm_enabled(&self) -> bool {
+        let next = !self.dm_enabled.load(Ordering::Relaxed);
+        self.dm_enabled.store(next, Ordering::Relaxed);
         self.persist_state();
         next
     }

@@ -33,8 +33,8 @@ use crate::{
 };
 
 const DISCORD_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
-// GUILDS (1 << 0) | GUILD_VOICE_STATES (1 << 7) | GUILD_MESSAGES (1 << 9)
-const GATEWAY_INTENTS: u64 = (1 << 0) | (1 << 7) | (1 << 9);
+// GUILDS (1 << 0) | GUILD_VOICE_STATES (1 << 7) | GUILD_MESSAGES (1 << 9) | DIRECT_MESSAGES (1 << 12)
+const GATEWAY_INTENTS: u64 = (1 << 0) | (1 << 7) | (1 << 9) | (1 << 12);
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -577,14 +577,12 @@ pub async fn run_gateway_session(
                                         });
                                     }
                                     "MESSAGE_CREATE" => {
-                                        if d.get("guild_id").is_some() {
-                                            let http_c = http.clone();
-                                            let st_c = Arc::clone(&state);
-                                            let msg_val = d.clone();
-                                            tokio::spawn(async move {
-                                                handle_mention_message(http_c, st_c, msg_val).await;
-                                            });
-                                        }
+                                        let http_c = http.clone();
+                                        let st_c = Arc::clone(&state);
+                                        let msg_val = d.clone();
+                                        tokio::spawn(async move {
+                                            handle_mention_message(http_c, st_c, msg_val).await;
+                                        });
                                     }
                                     "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "CHANNEL_DELETE" => {
                                         if let Some(gid) = d

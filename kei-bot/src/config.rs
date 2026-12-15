@@ -74,6 +74,7 @@ pub struct Config {
     pub web_port: u16,
     pub web_password: Option<String>,
     pub public_controls: bool,
+    pub dm_enabled: bool,
     pub lavalink_nodes: Vec<LavalinkNodeConfig>,
     pub owner_id: Option<u64>,
     pub default_presence: PresenceConfig,
@@ -89,6 +90,7 @@ pub struct SavedState {
     pub paused: Option<bool>,
     pub public_controls: Option<bool>,
     pub auto_leave_empty: Option<bool>,
+    pub dm_enabled: Option<bool>,
     pub default_volume: Option<u16>,
     pub online_status: Option<String>,
     pub activity_type: Option<u8>,
@@ -162,6 +164,7 @@ pub fn load_saved_state() -> SavedState {
         paused: val.get("paused").and_then(Value::as_bool),
         public_controls: val.get("public_controls").and_then(Value::as_bool),
         auto_leave_empty: val.get("auto_leave_empty").and_then(Value::as_bool),
+        dm_enabled: val.get("dm_enabled").and_then(Value::as_bool),
         default_volume: val
             .get("default_volume")
             .and_then(Value::as_u64)
@@ -223,6 +226,7 @@ pub fn write_saved_state(
     paused: bool,
     public_controls: bool,
     auto_leave_empty: bool,
+    dm_enabled: bool,
     default_volume: u16,
     presence: &PresenceConfig,
     custom_nodes: &[LavalinkNodeConfig],
@@ -252,6 +256,7 @@ pub fn write_saved_state(
         "paused": paused,
         "public_controls": public_controls,
         "auto_leave_empty": auto_leave_empty,
+        "dm_enabled": dm_enabled,
         "default_volume": default_volume,
         "online_status": presence.online_status,
         "activity_type": presence.activity_type,
@@ -565,6 +570,7 @@ pub fn load_config() -> Result<Config, String> {
         web_port: parse_port_env(),
         web_password,
         public_controls: parse_bool_env("PUBLIC_CONTROLS", false),
+        dm_enabled: parse_bool_env("DM_ENABLED", true),
         lavalink_nodes,
         owner_id,
         default_presence: PresenceConfig {

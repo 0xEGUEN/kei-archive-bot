@@ -193,7 +193,8 @@ pub fn build_status_json(state: &AppState) -> Value {
         "playlists": playlists,
         "settings": {
             "public_controls": state.is_public_controls(),
-            "auto_leave_empty": state.auto_leave_empty()
+            "auto_leave_empty": state.auto_leave_empty(),
+            "dm_enabled": state.is_dm_enabled()
         },
         "maintenance": admin_actions::build_maintenance_json(state),
         "ai": ai_actions::build_ai_json(state),

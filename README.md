@@ -65,8 +65,8 @@ Cukup mention `@Bot` di channel teks:
 - `@Bot #nama-voice-channel` atau `@Bot join` — pindahkan/masukkan bot ke voice channel
 - `@Bot leave` / `@Bot dc` — keluarkan bot dari voice
 - `@Bot playlist`, `@Bot timer`, `@Bot node`, `@Bot settings`, `@Bot admin`, `@Bot resetcache`, `@Bot resetfilter`, `@Bot info`, `@Bot ping`, `@Bot resetcmd`
-- `@Bot ai` / `@Bot aimenu` — buka Menu AI Chat interaktif
-- `@Bot <pesan bebas>` / `@Bot ask <pertanyaan>` / `@Bot ai-reset` (atau reply langsung balasan bot / chat di `AI_CHANNEL_ID`) — AI Chat *(jika `AI_API_KEY` belum diisi, bot otomatis menampilkan info bahwa fitur masih dalam pengembangan)*
+- `@Bot ai` / `@Bot aimenu` — buka Menu AI Chat interaktif (ada tombol **💬 DM: ON/OFF**)
+- `@Bot <pesan bebas>` / `@Bot ask <pertanyaan>` / `@Bot ai-reset` (atau reply langsung balasan bot / chat di `AI_CHANNEL_ID` / **DM langsung ke bot**) — AI Chat *(jika `AI_API_KEY` belum diisi, bot otomatis menampilkan info bahwa fitur masih dalam pengembangan)*
 
 ## Struktur Proyek
 
@@ -138,6 +138,7 @@ kei-archive-bot/
 | `OWNER_ID` | Tidak | Discord User ID pemilik bot (juga terdeteksi otomatis dari Application API) |
 | `SELF_MUTE`, `SELF_DEAF` | Tidak | Status mute/deafen awal bot (`true`/`false`) |
 | `PUBLIC_CONTROLS` | Tidak | `true` agar semua member bisa kontrol voice/musik (default `false`) |
+| `DM_ENABLED` | Tidak | `true` agar bot membalas chat & menu lewat Direct Message / DM (default `true`, bisa di-toggle ON/OFF di `/ai`, `/settings`, & Web UI) |
 | `BOT_ONLINE_STATUS`, `BOT_STATUS_TYPE`, `BOT_STATUS_TEXT` | Tidak | Status presence awal (`online`/`idle`/`dnd`/`invisible`, `listening`/`playing`/dll.) |
 | `WEB_ENABLED`, `WEB_PORT`, `WEB_PASSWORD` | Tidak | Aktifkan Web Dashboard (otomatis baca `SERVER_PORT` di Pterodactyl, default `8080`) |
 | `LAVALINK_NODES` | Tidak | Daftar custom Lavalink v4 (`host:port:password:secure`, pisahkan koma). Kosongkan untuk otomatis memakai public pool |

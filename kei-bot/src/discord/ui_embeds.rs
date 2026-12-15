@@ -174,9 +174,9 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                     "inline": false
                 },
                 {
-                    "name": "🤖 AI Chat (Music-Aware)",
+                    "name": "🤖 AI Chat & Direct Message (DM)",
                     "value": format!(
-                        "> `/ai` atau `@{bot_name} ai` — Buka **Menu AI Chat** *(status, model, memori, tombol Tanya AI & toggle)*\n> `/ask <pertanyaan>` • `/ai-reset` — Ngobrol dengan AI atau hapus memori channel\n> Tag `@{bot_name} <pesan bebas>` atau reply balasan bot untuk obrolan berlanjut *(Status: {})*",
+                        "> `/ai` atau `@{bot_name} ai` — Buka **Menu AI Chat** *(status, token usage, toggle AI & DM)*\n> `/ask <pertanyaan>` • `/ai-reset` — Ngobrol AI, baca gambar/stiker/GIF, atau hapus memori\n> Chat langsung lewat **DM** *(jika Mode DM ON)*, reply balasan bot, atau tag `@{bot_name} <pesan>` *(Status: {})*",
                         crate::ai::status_summary(state).1
                     ),
                     "inline": false

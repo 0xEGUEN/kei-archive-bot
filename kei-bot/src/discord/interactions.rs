@@ -1083,6 +1083,10 @@ async fn handle_component(
                 let on = state.toggle_auto_leave_empty();
                 state.log(format!("[Settings] Auto-Leave Empty -> {on}"));
             }
+            "set:dm" => {
+                let on = state.toggle_dm_enabled();
+                state.log(format!("[Settings] DM Mode -> {on}"));
+            }
             "set:vol" => {
                 let vol = state.cycle_default_volume();
                 state.send_music(MusicCommand::SetVolume(vol));

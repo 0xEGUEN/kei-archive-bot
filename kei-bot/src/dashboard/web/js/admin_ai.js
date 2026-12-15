@@ -41,6 +41,12 @@ function renderAiStatus(ai) {
       ? "🚧 Belum ada AI_API_KEY"
       : (ai.enabled ? "🟢 AI Chat: Aktif" : "⏸️ AI Chat: Dimatikan");
     btnAiToggle.className = "sm " + (ai.has_api_key && ai.enabled ? "success" : "");
+    const btnDmToggle = document.getElementById("btnDmToggle");
+    if (btnDmToggle) {
+      const dmOn = ai.dm_enabled !== false;
+      btnDmToggle.textContent = dmOn ? "💬 DM Bot: Aktif" : "💬 DM Bot: Dimatikan";
+      btnDmToggle.className = "sm " + (dmOn ? "success" : "");
+    }
     const aiUsage = ai.usage || {};
     const usedTotal = Number(aiUsage.total_tokens || 0);
     const usedIn = Number(aiUsage.prompt_tokens || 0);

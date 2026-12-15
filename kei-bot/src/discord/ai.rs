@@ -21,10 +21,16 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
     let ch_msgs = state.ai_channel_memory_count(channel_id);
     let has_key = state.config.ai.api_key.is_some();
     let ai_enabled = state.is_ai_enabled();
+    let dm_enabled = state.is_dm_enabled();
     let dedicated_ch = state
         .ai_channel_id()
         .map(|id| format!("<#{id}>"))
         .unwrap_or_else(|| "*Belum diatur (pakai `/ask` / `@Bot`)*".to_string());
+    let dm_label = if dm_enabled {
+        "🟢 **ON** *(Balas DM otomatis)*"
+    } else {
+        "⏸️ **OFF** *(DM diabaikan)*"
+    };
     let bot_name = state
         .bot_username
         .read()
@@ -133,8 +139,8 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
                     "inline": true
                 },
                 {
-                    "name": "💬 Channel AI Khusus",
-                    "value": dedicated_ch,
+                    "name": "💬 Channel AI & Mode DM",
+                    "value": format!("{dedicated_ch}\nDM Bot: {dm_label}"),
                     "inline": true
                 }
             ],
@@ -195,6 +201,12 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
                         "label": "♻️ Reset Counter Token",
                         "custom_id": "ai:reset_usage",
                         "disabled": !has_key
+                    },
+                    {
+                        "type": 2,
+                        "style": if dm_enabled { 3 } else { 2 },
+                        "label": if dm_enabled { "💬 DM: ON" } else { "💬 DM: OFF" },
+                        "custom_id": "ai:dm_toggle"
                     }
                 ]
             }
@@ -391,16 +403,29 @@ async fn run_deferred_ai_reply(
     }
 
     let media = ai_media::extract_from_interaction(http, interaction).await;
-    let guild_id = interaction
-        .get("guild_id")
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| state.guild_id());
+    let is_dm = interaction.get("guild_id").is_none();
+    let is_owner = state.is_bot_owner(user_id);
+    let guild_id = if is_dm {
+        if is_owner { state.guild_id() } else { None }
+    } else {
+        interaction
+            .get("guild_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| state.guild_id())
+    };
+    let allow_actions = !is_dm || is_owner;
+    let can_control_voice = if is_dm {
+        is_owner
+    } else {
+        user_can_control_interaction(state, interaction)
+    };
     let action_ctx = AiActionContext {
         guild_id,
         user_id,
         username: display_name.to_string(),
-        can_control_voice: user_can_control_interaction(state, interaction),
+        can_control_voice,
+        allow_actions,
     };
     match ai::chat(http, state, ch_u64, &action_ctx, prompt, &media).await {
         Ok(reply) => {
@@ -676,6 +701,40 @@ pub async fn handle_ai_component(
             )
             .await;
         }
+        "ai:dm_toggle" => {
+            if !user_is_owner_or_admin(state, interaction) {
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({
+                        "type": 4,
+                        "data": {
+                            "content": "🔒 Hanya Owner Bot / Server Administrator yang boleh menyalakan atau mematikan Mode DM.",
+                            "flags": 64
+                        }
+                    }),
+                )
+                .await;
+                return;
+            }
+            let next = state.toggle_dm_enabled();
+            state.log(format!(
+                "[Discord:{username}] DM Mode: {}",
+                if next { "ON" } else { "OFF" }
+            ));
+            let notice = format!(
+                "Mode Direct Message (DM) sekarang: {}.",
+                if next { "ON (Aktif)" } else { "OFF (Dimatikan)" }
+            );
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 7, "data": build_ai_panel(state, ch_u64, Some(&notice)) }),
+            )
+            .await;
+        }
         "ai:refresh" => {
             let _ = send_interaction_callback(
                 http,
@@ -726,19 +785,30 @@ async fn send_ai_channel_chat(
     prompt: &str,
     media: &AiMediaPayload,
 ) {
-    let guild_id = msg
-        .get("guild_id")
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| state.guild_id());
-    let can_control_voice = guild_id
-        .map(|g| user_can_control_message(state, g, msg))
-        .unwrap_or(false);
+    let is_dm = msg.get("guild_id").is_none();
+    let is_owner = state.is_bot_owner(author_id);
+    let guild_id = if is_dm {
+        if is_owner { state.guild_id() } else { None }
+    } else {
+        msg.get("guild_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| state.guild_id())
+    };
+    let allow_actions = !is_dm || is_owner;
+    let can_control_voice = if is_dm {
+        is_owner
+    } else {
+        guild_id
+            .map(|g| user_can_control_message(state, g, msg))
+            .unwrap_or(false)
+    };
     let action_ctx = AiActionContext {
         guild_id,
         user_id: author_id,
         username: author_name.to_string(),
         can_control_voice,
+        allow_actions,
     };
     match ai::chat(http, state, channel_id_u64, &action_ctx, prompt, media).await {
         Ok(reply) => {
@@ -770,6 +840,62 @@ async fn send_ai_channel_chat(
             .await;
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_ai_dm_message(
+    http: &Client,
+    state: &Arc<AppState>,
+    msg: &Value,
+    channel_id: &str,
+    channel_id_u64: u64,
+    message_id: Option<&str>,
+    author_id: Option<u64>,
+    author_name: &str,
+    cleaned: &str,
+) {
+    if !ai::is_ready(state) {
+        send_channel_reply(
+            http,
+            state,
+            channel_id,
+            message_id,
+            build_ai_notice_card(state),
+        )
+        .await;
+        return;
+    }
+    if let Err(wait_secs) = ai::peek_cooldown(state, author_id) {
+        send_channel_reply(
+            http,
+            state,
+            channel_id,
+            message_id,
+            json!({ "content": format!("⏳ Tunggu **{wait_secs} detik** lagi sebelum kirim pesan AI berikutnya.") }),
+        )
+        .await;
+        return;
+    }
+    ai::send_typing(http, state, channel_id).await;
+    let mut media = if ai_media::has_discord_media(msg) {
+        ai_media::extract_from_message(http, state, msg).await
+    } else {
+        AiMediaPayload::default()
+    };
+    append_reply_text_note(msg, &mut media);
+    send_ai_channel_chat(
+        http,
+        state,
+        msg,
+        channel_id,
+        channel_id_u64,
+        message_id,
+        author_id,
+        author_name,
+        cleaned,
+        &media,
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]

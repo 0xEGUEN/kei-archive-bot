@@ -20,6 +20,7 @@ pub struct AiActionContext {
     pub user_id: Option<u64>,
     pub username: String,
     pub can_control_voice: bool,
+    pub allow_actions: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

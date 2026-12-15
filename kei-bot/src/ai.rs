@@ -530,7 +530,14 @@ fn build_system_prompt(state: &AppState, channel_id: u64, ctx: &AiActionContext)
         "Kamu juga terhubung langsung ke Discord dan BISA melihat gambar, lampiran foto, dan stiker Discord yang dikirim user (atau dari pesan yang di-reply user). Jika ada gambar atau stiker terlampir, langsung baca dan komentari isinya secara natural—jangan bilang kamu tidak punya akses ke Discord."
             .to_string(),
     );
-    extras.push(ai_actions::build_actions_prompt_block(state, ctx.guild_id));
+    if ctx.allow_actions {
+        extras.push(ai_actions::build_actions_prompt_block(state, ctx.guild_id));
+    } else {
+        extras.push(
+            "User ini sedang chat lewat Direct Message (DM). Jawab obrolan seperti biasa, dan jelaskan kalau kontrol musik/voice server hanya tersedia di channel server atau khusus Owner Bot."
+                .to_string(),
+        );
+    }
 
     if !extras.is_empty() {
         prompt.push_str("\n\n[Konteks Live Bot & Discord]\n");
@@ -793,7 +800,7 @@ pub async fn chat(
     let known_users = state.known_ai_users(channel_id);
     let (clean_text, parsed_actions) = ai_actions::extract_actions(&raw_reply);
     let sanitized_text = resolve_and_sanitize_mentions(&clean_text, &known_users);
-    let action_lines = if parsed_actions.is_empty() {
+    let action_lines = if parsed_actions.is_empty() || !ctx.allow_actions {
         Vec::new()
     } else {
         ai_actions::execute_actions(http, state, ctx, parsed_actions).await

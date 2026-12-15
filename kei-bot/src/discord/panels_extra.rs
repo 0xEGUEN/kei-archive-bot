@@ -390,6 +390,7 @@ pub fn build_timer_panel(state: &AppState) -> Value {
 pub fn build_settings_panel(state: &AppState) -> Value {
     let public = state.is_public_controls();
     let auto_leave = state.auto_leave_empty();
+    let dm_enabled = state.is_dm_enabled();
     let vol = state.volume_percent();
 
     json!({
@@ -417,6 +418,15 @@ pub fn build_settings_panel(state: &AppState) -> Value {
                     "inline": false
                 },
                 {
+                    "name": "💬 Mode Direct Message (DM)",
+                    "value": if dm_enabled {
+                        "🟢 **ON** — Bot membalas chat, gambar, stiker, & menu di DM"
+                    } else {
+                        "⏸️ **OFF** — Bot mengabaikan pesan DM yang masuk"
+                    },
+                    "inline": false
+                },
+                {
                     "name": "🔊 Volume Default",
                     "value": format!("**`{vol}%`** *(100% paling ringan/passthrough di Lavalink)*"),
                     "inline": false
@@ -439,6 +449,12 @@ pub fn build_settings_panel(state: &AppState) -> Value {
                         "style": if auto_leave { 1 } else { 3 },
                         "label": if auto_leave { "🚪 Auto-Leave: ON" } else { "♾️ Mode: 24/7" },
                         "custom_id": "set:autoleave"
+                    },
+                    {
+                        "type": 2,
+                        "style": if dm_enabled { 3 } else { 2 },
+                        "label": if dm_enabled { "💬 DM: ON" } else { "💬 DM: OFF" },
+                        "custom_id": "set:dm"
                     },
                     {
                         "type": 2,
