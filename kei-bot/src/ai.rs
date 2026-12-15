@@ -375,6 +375,24 @@ pub fn split_discord_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
+pub fn peek_cooldown(state: &AppState, user_id: Option<u64>) -> Result<(), u64> {
+    let Some(uid) = user_id else {
+        return Ok(());
+    };
+    let cd = Duration::from_secs(state.config.ai.cooldown_secs);
+    let now = Instant::now();
+    if let Ok(map) = state.ai_cooldowns.read() {
+        if let Some(last) = map.get(&uid) {
+            let elapsed = now.saturating_duration_since(*last);
+            if elapsed < cd {
+                let rem = (cd - elapsed).as_secs().max(1);
+                return Err(rem);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn check_cooldown(state: &AppState, user_id: Option<u64>) -> Result<(), u64> {
     let Some(uid) = user_id else {
         return Ok(());
@@ -464,7 +482,7 @@ pub fn resolve_and_sanitize_mentions(reply: &str, known_users: &[(u64, String)])
         .filter(|(uid, name)| *uid > 0 && name.chars().count() >= 2)
         .map(|(uid, name)| (*uid, name.as_str()))
         .collect();
-    sorted.sort_by(|a, b| b.1.chars().count().cmp(&a.1.chars().count()));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.1.chars().count()));
 
     for (uid, name) in sorted {
         let tag = format!("<@{uid}>");
@@ -529,6 +547,7 @@ async fn send_chat_completion_req(
 ) -> Result<reqwest::Response, String> {
     let mut req = http
         .post(&state.config.ai.base_url)
+        .timeout(Duration::from_secs(45))
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Content-Type", "application/json");
 
@@ -538,9 +557,9 @@ async fn send_chat_completion_req(
             .header("X-Title", "Kei Archive Bot");
     }
 
-    timeout(Duration::from_secs(40), req.json(body).send())
+    timeout(Duration::from_secs(46), req.json(body).send())
         .await
-        .map_err(|_| "⏱️ AI tidak merespons tepat waktu (timeout 40 detik). Coba lagi nanti.".to_string())?
+        .map_err(|_| "⏱️ AI tidak merespons tepat waktu (timeout 45 detik). Coba lagi nanti.".to_string())?
         .map_err(|e| format!("❌ Gagal menghubungi server AI: {e}"))
 }
 
@@ -564,15 +583,15 @@ pub async fn chat(
             .ok_or_else(|| AI_DEV_NOTICE.to_string())?,
     };
 
+    let cleaned_prompt = user_prompt.trim();
+    if cleaned_prompt.is_empty() && media.is_empty() {
+        return Err("Ketik pesan atau lampirkan gambar/stiker untuk ditanyakan ke AI.".to_string());
+    }
+
     if let Err(wait_secs) = check_cooldown(state, ctx.user_id) {
         return Err(format!(
             "⏳ Tunggu **{wait_secs} detik** lagi sebelum kirim pesan AI berikutnya."
         ));
-    }
-
-    let cleaned_prompt = user_prompt.trim();
-    if cleaned_prompt.is_empty() && media.is_empty() {
-        return Err("Ketik pesan atau lampirkan gambar/stiker untuk ditanyakan ke AI.".to_string());
     }
     let effective_prompt = if cleaned_prompt.is_empty() {
         "Lihat gambar/stiker yang baru aku kirim ini dan tanggapi dengan santai."
@@ -657,32 +676,54 @@ pub async fn chat(
 
     let mut resp = send_chat_completion_req(http, state, &api_key, &body).await?;
 
-    // If model is text-only and rejected multimodal image_url (400/404/415/422), retry gracefully as text-only
-    if has_images && matches!(resp.status().as_u16(), 400 | 404 | 415 | 422) {
+    // If model is text-only and rejected multimodal image_url (400/404/415/422 or 500 vision error), retry gracefully as text-only
+    let status_code = resp.status().as_u16();
+    if has_images && matches!(status_code, 400 | 404 | 415 | 422 | 500) {
         let err_status = resp.status();
         let err_body = timeout(Duration::from_secs(6), resp.text())
             .await
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        state.log(format!(
-            "[AI] Model '{model}' rejected multimodal image payload ({err_status}), retrying as text-only: {}",
-            err_body.chars().take(160).collect::<String>()
-        ));
-        let mut fallback_messages = base_messages;
-        fallback_messages.push(json!({
-            "role": "user",
-            "content": format!(
-                "{formatted_user_msg}\n[Catatan sistem: model aktif `{model}` tidak mendukung baca gambar/vision. Jika ada nama stiker di atas, kamu tetap bisa komentari nama stikernya, lalu info singkat ke user bahwa untuk membaca gambar/stiker secara visual perlu ganti model vision di Web Dashboard seperti `nova/sensenova-6.8-flash`, `atmoro/alicn/qwen3.8-omni-flash`, atau `atmoro/az/gpt-5.4-mini`.]"
-            )
-        }));
-        let fallback_body = json!({
-            "model": model,
-            "messages": fallback_messages,
-            "max_tokens": state.config.ai.max_tokens,
-            "temperature": 0.75
-        });
-        resp = send_chat_completion_req(http, state, &api_key, &fallback_body).await?;
+        let err_low = err_body.to_ascii_lowercase();
+        let is_vision_rejection = status_code != 500
+            || err_low.contains("vision")
+            || err_low.contains("image")
+            || err_low.contains("multimodal")
+            || err_low.contains("string");
+        if is_vision_rejection {
+            state.log(format!(
+                "[AI] Model '{model}' rejected multimodal image payload ({err_status}), retrying as text-only: {}",
+                err_body.chars().take(160).collect::<String>()
+            ));
+            let mut fallback_messages = base_messages;
+            fallback_messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "{formatted_user_msg}\n[Catatan sistem: model aktif `{model}` tidak mendukung baca gambar/vision. Jika ada nama stiker di atas, kamu tetap bisa komentari nama stikernya, lalu info singkat ke user bahwa untuk membaca gambar/stiker secara visual perlu ganti model vision di Web Dashboard seperti `nova/sensenova-6.8-flash`, `atmoro/alicn/qwen3.8-omni-flash`, atau `atmoro/az/gpt-5.4-mini`.]"
+                )
+            }));
+            let fallback_body = json!({
+                "model": model,
+                "messages": fallback_messages,
+                "max_tokens": state.config.ai.max_tokens,
+                "temperature": 0.75
+            });
+            resp = send_chat_completion_req(http, state, &api_key, &fallback_body).await?;
+        } else {
+            let short_err: String = serde_json::from_str::<Value>(&err_body)
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/error/message")
+                        .or_else(|| v.get("error"))
+                        .or_else(|| v.get("message"))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| err_body.chars().take(180).collect());
+            state.log_err(format!("[AI] HTTP {err_status}: {short_err}"));
+            return Err(format!("❌ API AI mengembalikan error ({err_status}): {short_err}"));
+        }
     }
 
     if !resp.status().is_success() {

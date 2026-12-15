@@ -8,6 +8,52 @@ use crate::{discord::rest::DISCORD_API, state::AppState};
 
 const MAX_AI_IMAGES: usize = 3;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024; // 4 MB per image
+const MAX_OG_HTML_BYTES: usize = 512 * 1024; // 512 KB cap for OpenGraph HTML
+
+/// Blocks SSRF attempts against loopback, link-local, or private network hosts.
+pub fn is_safe_public_media_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if authority.starts_with('[') {
+        // Block raw IPv6 literals (loopback/ULA/link-local)
+        return false;
+    } else {
+        authority
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+    if host.is_empty()
+        || !host.contains('.')
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        if ip.is_private()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
+        {
+            return false;
+        }
+    }
+    true
+}
 
 #[derive(Clone, Debug)]
 pub struct AiImageInput {
@@ -397,6 +443,10 @@ fn msg_obj_has_media(msg: &Value) -> bool {
     msg_has_media_url(msg)
 }
 
+pub fn has_direct_discord_media(msg: &Value) -> bool {
+    msg_obj_has_media(msg)
+}
+
 pub fn has_discord_media(msg: &Value) -> bool {
     if msg_obj_has_media(msg) {
         return true;
@@ -407,12 +457,10 @@ pub fn has_discord_media(msg: &Value) -> bool {
         }
     }
     // If Discord sent a reply pointer without embedding referenced_message, check via REST later
-    if msg.pointer("/message_reference/message_id").and_then(Value::as_str).is_some()
+    msg.pointer("/message_reference/message_id")
+        .and_then(Value::as_str)
+        .is_some()
         && msg.get("referenced_message").is_none_or(Value::is_null)
-    {
-        return true;
-    }
-    false
 }
 
 async fn fetch_discord_message(
@@ -474,6 +522,9 @@ fn extract_og_image_from_html(html: &str) -> Option<String> {
 }
 
 async fn resolve_og_image(http: &Client, page_url: &str) -> Option<String> {
+    if !is_safe_public_media_url(page_url) {
+        return None;
+    }
     let resp = timeout(
         Duration::from_secs(5),
         http.get(page_url)
@@ -486,13 +537,23 @@ async fn resolve_og_image(http: &Client, page_url: &str) -> Option<String> {
     if !resp.status().is_success() {
         return None;
     }
-    let html = timeout(Duration::from_secs(5), resp.text()).await.ok()?.ok()?;
+    if resp.content_length().is_some_and(|l| l > MAX_OG_HTML_BYTES as u64) {
+        return None;
+    }
+    let bytes = timeout(Duration::from_secs(5), resp.bytes()).await.ok()?.ok()?;
+    if bytes.len() > MAX_OG_HTML_BYTES {
+        return None;
+    }
+    let html = String::from_utf8_lossy(&bytes);
     extract_og_image_from_html(&html)
 }
 
 async fn download_candidates(http: &Client, candidates: Vec<ImageCandidate>) -> Vec<AiImageInput> {
     let mut out = Vec::new();
     for cand in candidates.into_iter().take(MAX_AI_IMAGES) {
+        if !is_safe_public_media_url(&cand.url) {
+            continue;
+        }
         let Ok(Ok(resp)) = timeout(Duration::from_secs(8), http.get(&cand.url).send()).await else {
             continue;
         };
@@ -627,6 +688,25 @@ pub async fn extract_from_message(http: &Client, state: &AppState, msg: &Value) 
             &mut candidates,
             &mut notes,
         );
+        // If Gateway omitted referenced_message, preserve its text snippet too
+        if msg.get("referenced_message").is_none_or(Value::is_null) {
+            let ref_author = ref_full
+                .pointer("/author/global_name")
+                .or_else(|| ref_full.pointer("/author/username"))
+                .and_then(Value::as_str)
+                .unwrap_or("User");
+            let ref_text = ref_full
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !ref_text.is_empty() {
+                let short: String = ref_text.chars().take(240).collect();
+                notes.push(format!(
+                    "Teks pesan yang di-reply ({ref_author}): \"{short}\""
+                ));
+            }
+        }
         if candidates.is_empty() && msg_has_media_url(ref_full) {
             let rc = ref_full.get("content").and_then(Value::as_str).unwrap_or("");
             for u in extract_urls(rc) {
@@ -702,7 +782,21 @@ pub async fn extract_from_interaction(http: &Client, interaction: &Value) -> AiM
 mod tests {
     use serde_json::json;
 
-    use super::{encode_base64, extract_og_image_from_html, has_discord_media};
+    use super::{
+        encode_base64, extract_og_image_from_html, has_discord_media, is_safe_public_media_url,
+    };
+
+    #[test]
+    fn blocks_ssrf_and_non_https_urls() {
+        assert!(is_safe_public_media_url("https://cdn.discordapp.com/attachments/1/2/a.png"));
+        assert!(is_safe_public_media_url("https://images-ext-1.discordapp.net/external/x/y.png"));
+        assert!(!is_safe_public_media_url("http://cdn.discordapp.com/a.png"));
+        assert!(!is_safe_public_media_url("https://127.0.0.1:8080/api/status?.png"));
+        assert!(!is_safe_public_media_url("https://localhost/a.png"));
+        assert!(!is_safe_public_media_url("https://169.254.169.254/latest/meta-data/.png"));
+        assert!(!is_safe_public_media_url("https://192.168.1.1/a.png"));
+        assert!(!is_safe_public_media_url("https://[::1]/a.png"));
+    }
 
     #[test]
     fn base64_matches_rfc4648() {

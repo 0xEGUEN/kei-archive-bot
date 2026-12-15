@@ -290,12 +290,19 @@ fn resolve_voice_channel_target(
             .trim_start_matches('#')
             .trim();
         if let Ok(cid) = stripped.parse::<u64>() {
-            let gid = state.find_voice_channel_guild(cid).or(guild_id)?;
+            let found_gid = state.find_voice_channel_guild(cid);
+            let gid = match (guild_id, found_gid) {
+                // Prevent cross-guild channel hijacking when guild_id is known
+                (Some(req_gid), Some(fg)) if fg != req_gid => return None,
+                (Some(req_gid), _) => req_gid,
+                (None, Some(fg)) => fg,
+                (None, None) => return None,
+            };
             return Some((gid, cid));
         }
         let needle = stripped.to_ascii_lowercase();
         let all = state.all_voice_channels();
-        // Exact match in current guild first
+        // When invoked from a guild, strictly restrict lookup to that guild
         if let Some(gid) = guild_id {
             if let Some((_, vc)) = all
                 .iter()
@@ -308,8 +315,8 @@ fn resolve_voice_channel_target(
             }) {
                 return Some((vc.guild_id, vc.id));
             }
+            return None;
         }
-        // Fallback across cached guilds
         if let Some((_, vc)) = all
             .iter()
             .find(|(_, vc)| vc.name.to_ascii_lowercase().contains(&needle))
@@ -334,11 +341,13 @@ pub async fn execute_actions(
     actions: Vec<AiAction>,
 ) -> Vec<String> {
     let mut results = Vec::new();
+    let mut joined_in_batch = false;
 
-    for action in actions {
+    for (idx, action) in actions.iter().cloned().enumerate() {
+        let has_more = idx + 1 < actions.len();
         match action {
             AiAction::Play(query) => {
-                if !ensure_voice_for_play(state, ctx.guild_id, ctx.user_id) {
+                if !joined_in_batch && !ensure_voice_for_play(state, ctx.guild_id, ctx.user_id) {
                     results.push(
                         "⚠️ Masuk voice channel dulu (atau sebut nama voice channelnya) biar aku bisa putar lagunya."
                             .to_string(),
@@ -465,9 +474,11 @@ pub async fn execute_actions(
                 match target {
                     Some(m) => {
                         state.set_loop_mode(m);
+                        state.send_music(MusicCommand::SetLoop(m));
                     }
                     None => {
-                        state.cycle_loop_mode();
+                        let next = state.cycle_loop_mode();
+                        state.send_music(MusicCommand::SetLoop(next));
                     }
                 }
                 let label = state.loop_mode_label();
@@ -480,6 +491,7 @@ pub async fn execute_actions(
                     "off" | "false" | "0" | "mati" => state.set_autoplay(false),
                     _ => state.toggle_autoplay(),
                 };
+                state.send_music(MusicCommand::SetAutoplay(on));
                 state.log(format!(
                     "[AI Action] AutoPlay -> {} by {}",
                     if on { "ON" } else { "OFF" },
@@ -543,6 +555,10 @@ pub async fn execute_actions(
                             guild_id: gid,
                             channel_id: ch,
                         });
+                        joined_in_batch = true;
+                        if has_more {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
                         state.log(format!(
                             "[AI Action] Join voice ch={ch} by {}",
                             ctx.username
@@ -642,7 +658,7 @@ pub async fn execute_actions(
                     results.push(format!("❌ Playlist `{name}` tidak ditemukan."));
                     continue;
                 };
-                if !ensure_voice_for_play(state, ctx.guild_id, ctx.user_id) {
+                if !joined_in_batch && !ensure_voice_for_play(state, ctx.guild_id, ctx.user_id) {
                     results.push(
                         "⚠️ Masuk voice channel dulu sebelum memuat playlist.".to_string(),
                     );
@@ -659,6 +675,13 @@ pub async fn execute_actions(
                 ));
             }
             AiAction::PlaylistSave(name) => {
+                if state.get_playlist_by_name(&name).is_some() && !ctx.can_control_voice {
+                    results.push(
+                        "🔒 Playlist dengan nama tersebut sudah ada. Hanya Owner / Admin / Manage Channels yang boleh menimpanya."
+                            .to_string(),
+                    );
+                    continue;
+                }
                 match state.save_current_playlist(&name, ctx.username.clone()) {
                     Ok((saved, count)) => {
                         results.push(format!(

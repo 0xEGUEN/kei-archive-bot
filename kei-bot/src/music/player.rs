@@ -159,8 +159,18 @@ pub fn spawn_music_player(
                                 let _ = mode;
                                 sync_music_panel(&http, &state).await;
                             }
+                            Some(MusicCommand::SetLoop(mode)) => {
+                                state.set_loop_mode(mode);
+                                state.log(format!("[Music] Loop mode: {}", state.loop_mode_label()));
+                                sync_music_panel(&http, &state).await;
+                            }
                             Some(MusicCommand::ToggleAutoplay) => {
                                 let on = state.toggle_autoplay();
+                                state.log(format!("[Music] AutoPlay: {}", if on { "ON" } else { "OFF" }));
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::SetAutoplay(enabled)) => {
+                                let on = state.set_autoplay(enabled);
                                 state.log(format!("[Music] AutoPlay: {}", if on { "ON" } else { "OFF" }));
                                 sync_music_panel(&http, &state).await;
                             }
@@ -545,8 +555,18 @@ pub fn spawn_music_player(
                                 state.log(format!("[Music] Loop mode: {}", state.loop_mode_label()));
                                 sync_music_panel(&http, &state).await;
                             }
+                            Some(MusicCommand::SetLoop(mode)) => {
+                                state.set_loop_mode(mode);
+                                state.log(format!("[Music] Loop mode: {}", state.loop_mode_label()));
+                                sync_music_panel(&http, &state).await;
+                            }
                             Some(MusicCommand::ToggleAutoplay) => {
                                 let on = state.toggle_autoplay();
+                                state.log(format!("[Music] AutoPlay: {}", if on { "ON" } else { "OFF" }));
+                                sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::SetAutoplay(enabled)) => {
+                                let on = state.set_autoplay(enabled);
                                 state.log(format!("[Music] AutoPlay: {}", if on { "ON" } else { "OFF" }));
                                 sync_music_panel(&http, &state).await;
                             }

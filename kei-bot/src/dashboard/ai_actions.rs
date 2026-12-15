@@ -85,27 +85,27 @@ pub fn handle_action(
             )))
         }
         "ai_config" => {
-            if let Some(model) = req_json.get("model").and_then(Value::as_str) {
-                state.set_ai_model(model);
-            }
-            if let Some(prompt) = req_json.get("system_prompt").and_then(Value::as_str) {
-                state.set_ai_system_prompt(prompt);
-            }
-            if let Some(ch_raw) = req_json.get("channel_id").and_then(Value::as_str) {
-                let trimmed = ch_raw.trim();
-                if trimmed.is_empty() {
-                    state.set_ai_channel_id(None);
-                } else if let Ok(cid) = trimmed.parse::<u64>() {
-                    state.set_ai_channel_id(Some(cid));
+            // Validate all fields before mutating state so invalid input never causes partial saves
+            let parsed_channel: Option<Option<u64>> =
+                if let Some(ch_raw) = req_json.get("channel_id").and_then(Value::as_str) {
+                    let trimmed = ch_raw.trim();
+                    if trimmed.is_empty() {
+                        Some(None)
+                    } else if let Ok(cid) = trimmed.parse::<u64>() {
+                        Some(Some(cid))
+                    } else {
+                        return Some(Err(
+                            "AI Channel ID harus berupa angka valid atau kosong.".to_string(),
+                        ));
+                    }
                 } else {
-                    return Some(Err(
-                        "AI Channel ID harus berupa angka valid atau kosong.".to_string(),
-                    ));
-                }
-            }
-            if let Some(lim_val) = req_json.get("token_limit") {
+                    None
+                };
+
+            let parsed_limit: Option<Option<u64>> = if let Some(lim_val) = req_json.get("token_limit")
+            {
                 if lim_val.is_null() {
-                    state.set_ai_token_limit(None);
+                    Some(None)
                 } else if let Some(raw) = lim_val.as_str() {
                     let cleaned: String = raw
                         .trim()
@@ -113,9 +113,9 @@ pub fn handle_action(
                         .filter(|c| !matches!(c, '.' | ',' | '_' | ' '))
                         .collect();
                     if cleaned.is_empty() || cleaned == "0" {
-                        state.set_ai_token_limit(None);
+                        Some(None)
                     } else if let Ok(n) = cleaned.parse::<u64>() {
-                        state.set_ai_token_limit(Some(n));
+                        Some(Some(n))
                     } else {
                         return Some(Err(
                             "Token Limit harus berupa angka valid (contoh: 1000000) atau kosong."
@@ -123,8 +123,25 @@ pub fn handle_action(
                         ));
                     }
                 } else if let Some(n) = lim_val.as_u64() {
-                    state.set_ai_token_limit(if n == 0 { None } else { Some(n) });
+                    Some(if n == 0 { None } else { Some(n) })
+                } else {
+                    return Some(Err("Token Limit harus berupa angka valid.".to_string()));
                 }
+            } else {
+                None
+            };
+
+            if let Some(model) = req_json.get("model").and_then(Value::as_str) {
+                state.set_ai_model(model);
+            }
+            if let Some(prompt) = req_json.get("system_prompt").and_then(Value::as_str) {
+                state.set_ai_system_prompt(prompt);
+            }
+            if let Some(ch_opt) = parsed_channel {
+                state.set_ai_channel_id(ch_opt);
+            }
+            if let Some(lim_opt) = parsed_limit {
+                state.set_ai_token_limit(lim_opt);
             }
             state.log(format!(
                 "[Web UI] Updated AI config (model={}, channel={:?}, token_limit={:?}).",

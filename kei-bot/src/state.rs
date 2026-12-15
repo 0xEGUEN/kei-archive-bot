@@ -116,7 +116,9 @@ pub enum MusicCommand {
     SeekRelative(i64),
     Shuffle,
     CycleLoop,
+    SetLoop(u8),
     ToggleAutoplay,
+    SetAutoplay(bool),
 }
 
 #[derive(Debug)]

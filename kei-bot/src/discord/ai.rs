@@ -325,6 +325,7 @@ pub fn ingest_message_users(state: &AppState, channel_id: u64, msg: &Value, bot_
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_deferred_ai_reply(
     http: &Client,
     state: &Arc<AppState>,
@@ -725,9 +726,6 @@ async fn send_ai_channel_chat(
     prompt: &str,
     media: &AiMediaPayload,
 ) {
-    if ai::is_ready(state) {
-        ai::send_typing(http, state, channel_id).await;
-    }
     let guild_id = msg
         .get("guild_id")
         .and_then(Value::as_str)
@@ -805,6 +803,17 @@ pub async fn handle_ai_non_mention(
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok());
     let author_name = display_name_from_msg(msg);
+    if let Err(wait_secs) = ai::peek_cooldown(state, author_id) {
+        send_channel_reply(
+            http,
+            state,
+            channel_id,
+            message_id,
+            json!({ "content": format!("⏳ Tunggu **{wait_secs} detik** lagi sebelum kirim pesan AI berikutnya.") }),
+        )
+        .await;
+        return;
+    }
     if ai::is_ready(state) {
         ai::send_typing(http, state, channel_id).await;
     }
@@ -917,9 +926,20 @@ pub async fn handle_ai_mention(
     {
         let prompt = rest.trim();
         if ai::is_ready(state) {
+            if let Err(wait_secs) = ai::peek_cooldown(state, author_id) {
+                send_channel_reply(
+                    http,
+                    state,
+                    channel_id,
+                    message_id,
+                    json!({ "content": format!("⏳ Tunggu **{wait_secs} detik** lagi sebelum kirim pesan AI berikutnya.") }),
+                )
+                .await;
+                return true;
+            }
             ai::send_typing(http, state, channel_id).await;
         }
-        let mut media = if ai_media::has_discord_media(msg) {
+        let mut media = if ai::is_ready(state) && ai_media::has_discord_media(msg) {
             ai_media::extract_from_message(http, state, msg).await
         } else {
             AiMediaPayload::default()
@@ -958,6 +978,17 @@ pub async fn handle_ai_freeform_mention(
 ) {
     match ai::ready_state(state) {
         AiReadyState::Ready => {
+            if let Err(wait_secs) = ai::peek_cooldown(state, author_id) {
+                send_channel_reply(
+                    http,
+                    state,
+                    channel_id,
+                    message_id,
+                    json!({ "content": format!("⏳ Tunggu **{wait_secs} detik** lagi sebelum kirim pesan AI berikutnya.") }),
+                )
+                .await;
+                return;
+            }
             ai::send_typing(http, state, channel_id).await;
             let mut media = if ai_media::has_discord_media(msg) {
                 ai_media::extract_from_message(http, state, msg).await
