@@ -24,21 +24,32 @@ pub fn ingest_guild_create(state: &AppState, d: &Value) -> Option<u64> {
     }
 
     if let Some(roles) = d.get("roles").and_then(Value::as_array) {
-        let mut map = HashMap::new();
+        let mut perm_map = HashMap::new();
+        let mut pos_map = HashMap::new();
         for role in roles {
-            if let (Some(rid), Some(perms)) = (
-                role.get("id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<u64>().ok()),
-                role.get("permissions")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<u64>().ok()),
-            ) {
-                map.insert(rid, perms);
+            let Some(rid) = role
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if let Some(perms) = role
+                .get("permissions")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                perm_map.insert(rid, perms);
+            }
+            if let Some(pos) = role.get("position").and_then(Value::as_i64) {
+                pos_map.insert(rid, pos);
             }
         }
         if let Ok(mut all_roles) = state.guild_roles.write() {
-            all_roles.insert(guild_id, map);
+            all_roles.insert(guild_id, perm_map);
+        }
+        if let Ok(mut all_pos) = state.guild_role_positions.write() {
+            all_pos.insert(guild_id, pos_map);
         }
     }
 
@@ -120,6 +131,9 @@ pub fn ingest_guild_delete(state: &AppState, d: &Value) {
     if let Ok(mut roles) = state.guild_roles.write() {
         roles.remove(&guild_id);
     }
+    if let Ok(mut pos) = state.guild_role_positions.write() {
+        pos.remove(&guild_id);
+    }
     if let Ok(mut channels) = state.voice_channels.write() {
         channels.remove(&guild_id);
     }
@@ -152,6 +166,11 @@ pub fn ingest_guild_role_upsert(state: &AppState, d: &Value) {
     if let Ok(mut all_roles) = state.guild_roles.write() {
         all_roles.entry(guild_id).or_default().insert(rid, perms);
     }
+    if let Some(pos) = role.get("position").and_then(Value::as_i64) {
+        if let Ok(mut all_pos) = state.guild_role_positions.write() {
+            all_pos.entry(guild_id).or_default().insert(rid, pos);
+        }
+    }
 }
 
 pub fn ingest_guild_role_delete(state: &AppState, d: &Value) {
@@ -167,6 +186,11 @@ pub fn ingest_guild_role_delete(state: &AppState, d: &Value) {
     };
     if let Ok(mut all_roles) = state.guild_roles.write() {
         if let Some(map) = all_roles.get_mut(&guild_id) {
+            map.remove(&role_id);
+        }
+    }
+    if let Ok(mut all_pos) = state.guild_role_positions.write() {
+        if let Some(map) = all_pos.get_mut(&guild_id) {
             map.remove(&role_id);
         }
     }

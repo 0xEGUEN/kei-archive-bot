@@ -218,6 +218,154 @@ pub fn guild_commands_schema() -> Value {
             "type": 1
         },
         {
+            "name": "kick",
+            "description": "[Mod] Keluarkan member dari server",
+            "type": 1,
+            "default_member_permissions": "2",
+            "options": [
+                {
+                    "name": "user",
+                    "description": "Member yang akan di-kick",
+                    "type": 6,
+                    "required": true
+                },
+                {
+                    "name": "reason",
+                    "description": "Alasan kick (opsional)",
+                    "type": 3,
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "ban",
+            "description": "[Mod] Ban permanen member dari server",
+            "type": 1,
+            "default_member_permissions": "4",
+            "options": [
+                {
+                    "name": "user",
+                    "description": "Member yang akan di-ban",
+                    "type": 6,
+                    "required": true
+                },
+                {
+                    "name": "reason",
+                    "description": "Alasan ban (opsional)",
+                    "type": 3,
+                    "required": false
+                },
+                {
+                    "name": "delete_days",
+                    "description": "Hapus riwayat chat user (0–7 hari terakhir)",
+                    "type": 4,
+                    "required": false,
+                    "min_value": 0,
+                    "max_value": 7
+                }
+            ]
+        },
+        {
+            "name": "unban",
+            "description": "[Mod] Cabut ban user berdasarkan User ID",
+            "type": 1,
+            "default_member_permissions": "4",
+            "options": [
+                {
+                    "name": "user_id",
+                    "description": "Discord User ID yang akan di-unban (angka)",
+                    "type": 3,
+                    "required": true
+                },
+                {
+                    "name": "reason",
+                    "description": "Alasan unban (opsional)",
+                    "type": 3,
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "timeout",
+            "description": "[Mod] Mute/timeout member sementara (contoh: 10m, 1h, 1d)",
+            "type": 1,
+            "default_member_permissions": "1099511627776",
+            "options": [
+                {
+                    "name": "user",
+                    "description": "Member yang akan di-timeout",
+                    "type": 6,
+                    "required": true
+                },
+                {
+                    "name": "duration",
+                    "description": "Durasi (contoh: 30s, 10m, 2h, 1d, 1w — maks 28d)",
+                    "type": 3,
+                    "required": true
+                },
+                {
+                    "name": "reason",
+                    "description": "Alasan timeout (opsional)",
+                    "type": 3,
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "untimeout",
+            "description": "[Mod] Lepaskan timeout/mute dari member",
+            "type": 1,
+            "default_member_permissions": "1099511627776",
+            "options": [
+                {
+                    "name": "user",
+                    "description": "Member yang akan dilepas timeout-nya",
+                    "type": 6,
+                    "required": true
+                },
+                {
+                    "name": "reason",
+                    "description": "Alasan melepas timeout (opsional)",
+                    "type": 3,
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "warn",
+            "description": "[Mod] Beri peringatan (warn) tertulis ke member",
+            "type": 1,
+            "default_member_permissions": "1099511627776",
+            "options": [
+                {
+                    "name": "user",
+                    "description": "Member yang akan di-warn",
+                    "type": 6,
+                    "required": true
+                },
+                {
+                    "name": "reason",
+                    "description": "Alasan peringatan",
+                    "type": 3,
+                    "required": true
+                }
+            ]
+        },
+        {
+            "name": "warnings",
+            "description": "[Mod] Lihat & kelola daftar peringatan (warn) seorang member",
+            "type": 1,
+            "default_member_permissions": "1099511627776",
+            "options": [
+                {
+                    "name": "user",
+                    "description": "Member yang ingin dicek catatan warn-nya",
+                    "type": 6,
+                    "required": true
+                }
+            ]
+        },
+        {
             "name": "node",
             "description": "Cek status server audio Lavalink & pindah/tambah node",
             "type": 1

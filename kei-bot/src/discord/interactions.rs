@@ -11,6 +11,7 @@ use crate::{
             handle_ai_ask_slash, handle_ai_component, handle_ai_menu_slash, handle_ai_modal,
             handle_ai_reset_slash,
         },
+        moderation::{handle_mod_component, handle_mod_slash, is_mod_slash_command},
         panels_extra::{
             build_info_panel, build_lyrics_panel, build_playlist_panel, build_save_playlist_modal,
             build_search_panel, build_settings_panel, build_timer_panel,
@@ -711,6 +712,20 @@ async fn handle_slash_command(
         "ai-reset" => {
             handle_ai_reset_slash(http, state, interaction, id, token).await;
         }
+        other if is_mod_slash_command(other) => {
+            handle_mod_slash(
+                http,
+                state,
+                interaction,
+                id,
+                token,
+                guild_id,
+                user_id,
+                &username,
+                other,
+            )
+            .await;
+        }
         _ => {}
     }
 }
@@ -742,6 +757,7 @@ async fn handle_component(
         || custom_id.starts_with("set:")
         || custom_id.starts_with("admin:")
         || custom_id.starts_with("ai:")
+        || custom_id.starts_with("mod:")
         || custom_id.starts_with("info:");
     if !is_public_btn
         && custom_id != "voice:refresh"
@@ -1029,6 +1045,21 @@ async fn handle_component(
 
     if custom_id.starts_with("ai:") {
         handle_ai_component(http, state, interaction, id, token, &username, custom_id).await;
+        return;
+    }
+
+    if custom_id.starts_with("mod:") {
+        handle_mod_component(
+            http,
+            state,
+            interaction,
+            id,
+            token,
+            guild_id,
+            &username,
+            custom_id,
+        )
+        .await;
         return;
     }
 

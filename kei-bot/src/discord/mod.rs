@@ -4,6 +4,7 @@ pub mod gateway;
 pub mod guild_cache;
 pub mod interactions;
 pub mod mentions;
+pub mod moderation;
 pub mod panels_extra;
 pub mod rest;
 pub mod slash_commands;

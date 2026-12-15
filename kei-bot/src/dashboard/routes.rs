@@ -14,8 +14,9 @@ use crate::{
     },
 };
 
-// VIEW_CHANNEL (1<<10) | SEND_MESSAGES (1<<11) | EMBED_LINKS (1<<14) | CONNECT (1<<20) | SPEAK (1<<21)
-const INVITE_PERMISSIONS: u64 = (1 << 10) | (1 << 11) | (1 << 14) | (1 << 20) | (1 << 21);
+// KICK_MEMBERS (1<<1) | BAN_MEMBERS (1<<2) | VIEW_CHANNEL (1<<10) | SEND_MESSAGES (1<<11) | EMBED_LINKS (1<<14) | CONNECT (1<<20) | SPEAK (1<<21) | MODERATE_MEMBERS (1<<40)
+const INVITE_PERMISSIONS: u64 =
+    (1 << 1) | (1 << 2) | (1 << 10) | (1 << 11) | (1 << 14) | (1 << 20) | (1 << 21) | (1 << 40);
 
 pub fn build_invite_url(state: &AppState) -> Option<String> {
     let app_id = state.application_id.read().ok().and_then(|g| *g)?;

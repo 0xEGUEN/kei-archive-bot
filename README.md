@@ -45,6 +45,13 @@ Bot Discord ultra-ringan berbasis **Rust murni** (Discord Gateway v10 + **Lavali
 | `/ai` | Buka Menu AI Chat (status, model, memori channel, tombol Tanya AI, & toggle) |
 | `/ask <prompt>` | Ngobrol atau tanya apa saja ke AI Chat Kei (sadar konteks musik & memori channel) |
 | `/ai-reset` | Hapus memori percakapan AI di channel ini |
+| `/kick @user [reason]` | *[Mod]* Keluarkan member dari server |
+| `/ban @user [reason] [delete_days]` | *[Mod]* Ban permanen member (+ opsional hapus pesan 0–7 hari) |
+| `/unban <user_id> [reason]` | *[Mod]* Cabut ban user berdasarkan User ID |
+| `/timeout @user <duration> [reason]` | *[Mod]* Mute/timeout member sementara (`30s`, `10m`, `2h`, `1d`, maks `28d`) |
+| `/untimeout @user [reason]` | *[Mod]* Lepaskan timeout/mute dari member |
+| `/warn @user <reason>` | *[Mod]* Beri peringatan (warn) tertulis & simpan ke `.bin/warns.json` |
+| `/warnings @user` | *[Mod]* Lihat & hapus catatan warn member |
 | `/info` | Statistik bot (ping Gateway & Lavalink, uptime, node, server) & tombol Invite |
 | `/help` | Buka Menu Hub 5 halaman berisi seluruh perintah & pintasan panel |
 
@@ -76,15 +83,17 @@ kei-archive-bot/
 │       ├── ai_actions.rs          # Eksekutor aksi musik & voice langsung dari obrolan AI (play/loop/join/dll.)
 │       ├── ai_media.rs            # Ekstraktor gambar, stiker Discord, & reply media ke base64 multimodal
 │       ├── admin_tools.rs         # Logika inti admin (snapshot cache, clear cache/history, reset filter & volume)
+│       ├── moderation_tools.rs    # Logika moderasi member (kick, ban, unban, timeout, parse durasi, .bin/warns.json)
 │       ├── config.rs              # Konfigurasi .env, PresenceConfig, simpan .bin/state.json
 │       ├── state.rs               # Shared state (voice, queue, filter, nodes, timer, playlists)
 │       ├── discord/               # Semua fitur Discord
 │       │   ├── admin.rs           # Panel /admin Discord, handler tombol, & shortcut mention admin
 │       │   ├── ai.rs              # Menu /ai Discord, /ask, /ai-reset, modal, tombol, & mention AI
+│       │   ├── moderation.rs      # Handler slash & panel moderasi (/kick, /ban, /timeout, /warn, /warnings)
 │       │   ├── gateway.rs         # Discord Gateway v10, heartbeat/ping, presence, voice state
 │       │   ├── guild_cache.rs     # Cache daftar server & voice channel
 │       │   ├── rest.rs            # Helper Discord REST API, auto-detect owner & permission
-│       │   ├── slash_commands.rs  # Definisi 20 slash command & atomic sync/reset
+│       │   ├── slash_commands.rs  # Definisi 27 slash command & atomic sync/reset
 │       │   ├── interactions.rs    # Handler slash command, tombol, dropdown, & modal
 │       │   ├── mentions.rs        # Handler @Bot mention shortcuts
 │       │   ├── ui_embeds.rs       # Embed Menu Hub, Voice Panel, Music Panel, Queue, & Node
