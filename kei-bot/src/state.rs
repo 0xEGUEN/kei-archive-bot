@@ -10,7 +10,7 @@ use std::{
 use tokio::sync::mpsc;
 
 use crate::{
-    config::{load_saved_state, write_saved_state, Config, LavalinkNodeConfig, PresenceConfig},
+    config::{load_saved_state, write_saved_state, AiUsagePersist, Config, LavalinkNodeConfig, PresenceConfig},
     music::{
         lyrics::LyricsResult,
         playlists::{load_playlists, sanitize_playlist_name, write_playlists, SavedPlaylist, SavedTrack},
@@ -52,6 +52,26 @@ pub enum LavalinkEvent {
 pub struct AiMessage {
     pub role: String,
     pub content: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AiUsageStats {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub request_count: u64,
+    pub last_prompt_tokens: u64,
+    pub last_completion_tokens: u64,
+    pub last_total_tokens: u64,
+    pub last_estimated: bool,
+    pub last_model: Option<String>,
+    pub token_limit: Option<u64>,
+    pub provider_limit_tokens: Option<u64>,
+    pub provider_remaining_tokens: Option<u64>,
+    pub provider_reset_tokens: Option<String>,
+    pub provider_limit_requests: Option<u64>,
+    pub provider_remaining_requests: Option<u64>,
+    pub provider_credits_label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -178,6 +198,7 @@ pub struct AppState {
     pub ai_channel_id: AtomicU64,
     pub ai_memory: RwLock<HashMap<u64, (Instant, VecDeque<AiMessage>)>>,
     pub ai_cooldowns: RwLock<HashMap<u64, Instant>>,
+    pub ai_usage: RwLock<AiUsageStats>,
     pub presence: RwLock<PresenceConfig>,
     pub logs: RwLock<VecDeque<String>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCommand>,
@@ -211,6 +232,14 @@ impl AppState {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| config.ai.system_prompt.clone());
         let ai_channel_id = saved.ai_channel_id.or(config.ai.channel_id).unwrap_or(0);
+        let ai_usage = AiUsageStats {
+            prompt_tokens: saved.ai_prompt_tokens,
+            completion_tokens: saved.ai_completion_tokens,
+            total_tokens: saved.ai_total_tokens,
+            request_count: saved.ai_request_count,
+            token_limit: saved.ai_token_limit.or(config.ai.token_limit),
+            ..AiUsageStats::default()
+        };
         let loaded_playlists = load_playlists();
         let presence = PresenceConfig {
             online_status: saved
@@ -283,6 +312,7 @@ impl AppState {
             ai_channel_id: AtomicU64::new(ai_channel_id),
             ai_memory: RwLock::new(HashMap::new()),
             ai_cooldowns: RwLock::new(HashMap::new()),
+            ai_usage: RwLock::new(ai_usage),
             presence: RwLock::new(presence),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             cmd_tx,
@@ -316,6 +346,14 @@ impl AppState {
         let custom_nodes = self.custom_lavalink_nodes();
         let ai_model = self.ai_model();
         let ai_prompt = self.ai_system_prompt();
+        let usage = self.ai_usage_snapshot();
+        let ai_usage_persist = AiUsagePersist {
+            token_limit: usage.token_limit,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            total_tokens: usage.total_tokens,
+            request_count: usage.request_count,
+        };
         write_saved_state(
             self.guild_id(),
             self.channel_id(),
@@ -331,6 +369,7 @@ impl AppState {
             &ai_model,
             &ai_prompt,
             self.ai_channel_id(),
+            &ai_usage_persist,
         );
     }
 
@@ -434,6 +473,105 @@ impl AppState {
             .ok()
             .and_then(|m| m.get(&channel_id).map(|(_, q)| q.len()))
             .unwrap_or(0)
+    }
+
+    pub fn ai_usage_snapshot(&self) -> AiUsageStats {
+        self.ai_usage
+            .read()
+            .map(|u| u.clone())
+            .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_ai_usage(
+        &self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+        estimated: bool,
+        model: &str,
+        provider_limit_tokens: Option<u64>,
+        provider_remaining_tokens: Option<u64>,
+        provider_reset_tokens: Option<String>,
+        provider_limit_requests: Option<u64>,
+        provider_remaining_requests: Option<u64>,
+    ) {
+        if let Ok(mut u) = self.ai_usage.write() {
+            u.prompt_tokens = u.prompt_tokens.saturating_add(prompt_tokens);
+            u.completion_tokens = u.completion_tokens.saturating_add(completion_tokens);
+            u.total_tokens = u.total_tokens.saturating_add(total_tokens);
+            u.request_count = u.request_count.saturating_add(1);
+            u.last_prompt_tokens = prompt_tokens;
+            u.last_completion_tokens = completion_tokens;
+            u.last_total_tokens = total_tokens;
+            u.last_estimated = estimated;
+            u.last_model = Some(model.to_string());
+            if provider_limit_tokens.is_some() {
+                u.provider_limit_tokens = provider_limit_tokens;
+            }
+            if provider_remaining_tokens.is_some() {
+                u.provider_remaining_tokens = provider_remaining_tokens;
+            }
+            if provider_reset_tokens.is_some() {
+                u.provider_reset_tokens = provider_reset_tokens;
+            }
+            if provider_limit_requests.is_some() {
+                u.provider_limit_requests = provider_limit_requests;
+            }
+            if provider_remaining_requests.is_some() {
+                u.provider_remaining_requests = provider_remaining_requests;
+            }
+        }
+        self.persist_state();
+    }
+
+    pub fn update_ai_provider_quota(
+        &self,
+        limit_tokens: Option<u64>,
+        remaining_tokens: Option<u64>,
+        reset_tokens: Option<String>,
+        credits_label: Option<String>,
+    ) {
+        if let Ok(mut u) = self.ai_usage.write() {
+            if limit_tokens.is_some() {
+                u.provider_limit_tokens = limit_tokens;
+            }
+            if remaining_tokens.is_some() {
+                u.provider_remaining_tokens = remaining_tokens;
+            }
+            if reset_tokens.is_some() {
+                u.provider_reset_tokens = reset_tokens;
+            }
+            if credits_label.is_some() {
+                u.provider_credits_label = credits_label;
+            }
+        }
+    }
+
+    pub fn set_ai_token_limit(&self, limit: Option<u64>) {
+        if let Ok(mut u) = self.ai_usage.write() {
+            u.token_limit = limit.filter(|&v| v > 0);
+        }
+        self.persist_state();
+    }
+
+    pub fn reset_ai_usage_counters(&self) -> u64 {
+        let prev = if let Ok(mut u) = self.ai_usage.write() {
+            let p = u.total_tokens;
+            u.prompt_tokens = 0;
+            u.completion_tokens = 0;
+            u.total_tokens = 0;
+            u.request_count = 0;
+            u.last_prompt_tokens = 0;
+            u.last_completion_tokens = 0;
+            u.last_total_tokens = 0;
+            u.last_estimated = false;
+            p
+        } else {
+            0
+        };
+        self.persist_state();
+        prev
     }
 
     pub fn log(&self, line: impl Into<String>) {

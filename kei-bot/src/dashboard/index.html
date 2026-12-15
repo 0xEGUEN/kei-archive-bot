@@ -938,11 +938,38 @@
             <span class="nav-badge" id="aiStatusBadge">Memuat...</span>
           </h2>
           <div style="font-size:0.84rem;color:var(--muted);margin-bottom:12px;" id="aiStatusDesc">
-            Atur persona, model, dan channel khusus AI Chat. Isi <code>AI_API_KEY</code> di <code>.env</code> untuk mengaktifkan (otomatis deteksi Gemini, Groq, OpenRouter, &amp; OpenAI).
+            Atur persona, model, kuota token, dan channel khusus AI Chat. Isi <code>AI_API_KEY</code> di <code>.env</code> untuk mengaktifkan (mendukung KamiHub, Gemini, Groq, OpenRouter, &amp; OpenAI).
+          </div>
+          <div style="background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:12px;">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+              <div style="font-size:0.86rem;font-weight:600;">📊 Token Usage &amp; Sisa Kuota</div>
+              <div style="font-size:0.8rem;color:var(--muted);" id="aiUsageLast">Belum ada request AI</div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:8px;">
+              <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px;">
+                <div style="font-size:0.72rem;color:var(--muted);">Total Terpakai</div>
+                <div style="font-size:0.96rem;font-weight:700;" id="aiUsedTokens">0</div>
+                <div style="font-size:0.72rem;color:var(--muted);" id="aiUsedSplit">In 0 • Out 0</div>
+              </div>
+              <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px;">
+                <div style="font-size:0.72rem;color:var(--muted);">Sisa Token</div>
+                <div style="font-size:0.96rem;font-weight:700;color:#2ecc71;" id="aiRemainingTokens">Belum diset</div>
+                <div style="font-size:0.72rem;color:var(--muted);" id="aiQuotaSource">Set AI Token Limit di bawah</div>
+              </div>
+              <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px;">
+                <div style="font-size:0.72rem;color:var(--muted);">Total Request</div>
+                <div style="font-size:0.96rem;font-weight:700;" id="aiReqCount">0</div>
+                <div style="font-size:0.72rem;color:var(--muted);" id="aiLiveCredits">-</div>
+              </div>
+            </div>
+            <div style="width:100%;height:8px;background:rgba(255,255,255,0.08);border-radius:999px;overflow:hidden;">
+              <div id="aiUsageBarFill" style="height:100%;width:0%;background:#2ecc71;transition:width 0.3s ease,background 0.3s ease;"></div>
+            </div>
           </div>
           <div class="channel-row" style="margin-top:0;">
-            <input type="text" id="aiModelInput" placeholder="Model AI (misal: gemini-2.5-flash / llama-3.3-70b-versatile)" />
+            <input type="text" id="aiModelInput" placeholder="Model AI (misal: deep/deepseek-v4.1-flash)" />
             <input type="text" id="aiChannelInput" placeholder="Dedicated AI Channel ID (opsional, kosong = mention/reply)" />
+            <input type="text" id="aiTokenLimitInput" placeholder="Batas Kuota Token (misal: 1000000, opsional)" />
           </div>
           <div style="margin-top:10px;">
             <textarea id="aiPromptInput" rows="3" style="width:100%;background:var(--surface-2);border:1px solid var(--border);color:var(--text);padding:10px 12px;border-radius:10px;font-size:0.86rem;font-family:inherit;resize:vertical;outline:none;" placeholder="System Prompt / Persona AI..."></textarea>
@@ -950,6 +977,8 @@
           <div class="btn-row" style="margin-top:10px;">
             <button class="sm" id="btnAiToggle" onclick="sendAction('ai_toggle')">⏸️ AI: Nonaktif</button>
             <button class="primary sm" onclick="saveAiConfig()">💾 Simpan Pengaturan AI</button>
+            <button class="sm" id="btnAiCheckQuota" onclick="sendAction('ai_check_quota')">📊 Cek Kuota API</button>
+            <button class="sm" onclick="sendAction('ai_reset_usage')">♻️ Reset Counter Token</button>
             <button class="danger sm" onclick="sendAction('ai_clear_memory')">🧹 Clear Memori AI (<span id="aiMemCount">0</span>)</button>
           </div>
         </div>
@@ -1254,10 +1283,14 @@
     // --- AI Chat Config ---
     let aiConfigInitialized = false;
     let lastAiSignature = "";
+    function fmtNum(n) {
+      return Number(n || 0).toLocaleString("id-ID");
+    }
     function saveAiConfig() {
       sendAction("ai_config", {
         model: document.getElementById("aiModelInput").value.trim(),
         channel_id: document.getElementById("aiChannelInput").value.trim(),
+        token_limit: document.getElementById("aiTokenLimitInput").value.trim(),
         system_prompt: document.getElementById("aiPromptInput").value.trim()
       });
     }
@@ -1673,14 +1706,71 @@
           ? "🚧 Belum ada AI_API_KEY"
           : (ai.enabled ? "🟢 AI Chat: Aktif" : "⏸️ AI Chat: Dimatikan");
         btnAiToggle.className = "sm " + (ai.has_api_key && ai.enabled ? "success" : "");
-        const aiSig = (ai.model || "") + "|" + (ai.channel_id || "") + "|" + (ai.system_prompt || "");
+        const aiUsage = ai.usage || {};
+        const usedTotal = Number(aiUsage.total_tokens || 0);
+        const usedIn = Number(aiUsage.prompt_tokens || 0);
+        const usedOut = Number(aiUsage.completion_tokens || 0);
+        const reqCount = Number(aiUsage.request_count || 0);
+        document.getElementById("aiUsedTokens").textContent = fmtNum(usedTotal);
+        document.getElementById("aiUsedSplit").textContent = "In " + fmtNum(usedIn) + " • Out " + fmtNum(usedOut);
+        document.getElementById("aiReqCount").textContent = fmtNum(reqCount);
+        document.getElementById("aiUsageLast").textContent = aiUsage.last_total_tokens
+          ? "Terakhir: " + fmtNum(aiUsage.last_total_tokens) + " tok" + (aiUsage.last_estimated ? " (~est)" : "") +
+            " (In " + fmtNum(aiUsage.last_prompt_tokens) + " / Out " + fmtNum(aiUsage.last_completion_tokens) + ")"
+          : "Belum ada request AI";
+
+        const remEl = document.getElementById("aiRemainingTokens");
+        const srcEl = document.getElementById("aiQuotaSource");
+        const barEl = document.getElementById("aiUsageBarFill");
+        const credEl = document.getElementById("aiLiveCredits");
+        credEl.textContent = aiUsage.provider_credits_label
+          ? aiUsage.provider_credits_label
+          : (aiUsage.provider_reset_tokens ? "Reset: " + aiUsage.provider_reset_tokens : (ai.provider || "-"));
+
+        if (aiUsage.token_limit) {
+          const lim = Number(aiUsage.token_limit);
+          const rem = Math.max(0, lim - usedTotal);
+          const usedPct = Math.min(100, Math.max(0, (usedTotal / lim) * 100));
+          const remPct = Math.max(0, 100 - usedPct);
+          remEl.textContent = fmtNum(rem) + " (" + remPct.toFixed(1) + "%)";
+          remEl.style.color = usedPct >= 90 ? "#e74c3c" : (usedPct >= 70 ? "#f1c40f" : "#2ecc71");
+          srcEl.textContent = "Dari kuota " + fmtNum(lim) + " token";
+          barEl.style.width = usedPct.toFixed(1) + "%";
+          barEl.style.background = usedPct >= 90 ? "#e74c3c" : (usedPct >= 70 ? "#f1c40f" : "#2ecc71");
+        } else if (aiUsage.provider_remaining_tokens != null) {
+          const rem = Number(aiUsage.provider_remaining_tokens);
+          const lim = aiUsage.provider_limit_tokens ? Number(aiUsage.provider_limit_tokens) : 0;
+          if (lim > 0) {
+            const usedPct = Math.min(100, Math.max(0, ((lim - rem) / lim) * 100));
+            remEl.textContent = fmtNum(rem) + " / " + fmtNum(lim);
+            remEl.style.color = usedPct >= 90 ? "#e74c3c" : (usedPct >= 70 ? "#f1c40f" : "#2ecc71");
+            srcEl.textContent = "Kuota live dari header/API";
+            barEl.style.width = usedPct.toFixed(1) + "%";
+            barEl.style.background = usedPct >= 90 ? "#e74c3c" : (usedPct >= 70 ? "#f1c40f" : "#2ecc71");
+          } else {
+            remEl.textContent = fmtNum(rem);
+            remEl.style.color = "#2ecc71";
+            srcEl.textContent = "Sisa live dari API";
+            barEl.style.width = "0%";
+          }
+        } else {
+          remEl.textContent = "Belum diset";
+          remEl.style.color = "var(--muted)";
+          srcEl.textContent = "Isi Batas Kuota Token atau klik Cek Kuota";
+          barEl.style.width = "0%";
+        }
+
+        const btnAiQuota = document.getElementById("btnAiCheckQuota");
+        if (btnAiQuota) btnAiQuota.disabled = !ai.has_api_key;
+        const aiSig = (ai.model || "") + "|" + (ai.channel_id || "") + "|" + (aiUsage.token_limit || "") + "|" + (ai.system_prompt || "");
         const focusId = document.activeElement ? document.activeElement.id : "";
-        const editingAi = focusId === "aiModelInput" || focusId === "aiChannelInput" || focusId === "aiPromptInput";
+        const editingAi = focusId === "aiModelInput" || focusId === "aiChannelInput" || focusId === "aiTokenLimitInput" || focusId === "aiPromptInput";
         if ((!aiConfigInitialized || aiSig !== lastAiSignature) && !editingAi) {
           aiConfigInitialized = true;
           lastAiSignature = aiSig;
           document.getElementById("aiModelInput").value = ai.model || "";
           document.getElementById("aiChannelInput").value = ai.channel_id || "";
+          document.getElementById("aiTokenLimitInput").value = aiUsage.token_limit ? String(aiUsage.token_limit) : "";
           document.getElementById("aiPromptInput").value = ai.system_prompt || "";
         }
 

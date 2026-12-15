@@ -125,7 +125,7 @@ kei-archive-bot/
 | `LAVALINK_NODES` | Tidak | Daftar custom Lavalink v4 (`host:port:password:secure`, pisahkan koma). Kosongkan untuk otomatis memakai public pool |
 | `LAVALINK_HOST`, `LAVALINK_PORT`, `LAVALINK_PASSWORD`, `LAVALINK_SECURE` | Tidak | Alternatif untuk satu node Lavalink kustom |
 | `AI_API_KEY` | Tidak | API key untuk fitur AI Chat (auto-detect prefix `AIza` Gemini, `gsk_` Groq, `sk-or-` OpenRouter). Jika kosong, bot menampilkan status *dalam pengembangan* |
-| `AI_BASE_URL`, `AI_MODEL`, `AI_SYSTEM_PROMPT`, `AI_CHANNEL_ID`, `AI_ENABLED`, `AI_COOLDOWN_SECS`, `AI_MAX_TOKENS` | Tidak | Kustomisasi endpoint OpenAI-compatible, model, persona, channel khusus AI tanpa mention, cooldown, & batas token |
+| `AI_BASE_URL`, `AI_MODEL`, `AI_SYSTEM_PROMPT`, `AI_CHANNEL_ID`, `AI_ENABLED`, `AI_COOLDOWN_SECS`, `AI_MAX_TOKENS`, `AI_TOKEN_LIMIT` | Tidak | Kustomisasi endpoint OpenAI-compatible, model, persona, channel khusus AI, cooldown, batas output, & kuota total token (untuk hitung sisa token) |
 
 2. **Jalankan di Pterodactyl** dengan startup command:
    ```bash

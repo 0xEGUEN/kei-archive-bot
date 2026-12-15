@@ -51,6 +51,16 @@ pub struct AiConfig {
     pub enabled: bool,
     pub cooldown_secs: u64,
     pub max_tokens: u32,
+    pub token_limit: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AiUsagePersist {
+    pub token_limit: Option<u64>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub request_count: u64,
 }
 
 #[derive(Clone)]
@@ -88,6 +98,11 @@ pub struct SavedState {
     pub ai_model: Option<String>,
     pub ai_system_prompt: Option<String>,
     pub ai_channel_id: Option<u64>,
+    pub ai_token_limit: Option<u64>,
+    pub ai_prompt_tokens: u64,
+    pub ai_completion_tokens: u64,
+    pub ai_total_tokens: u64,
+    pub ai_request_count: u64,
 }
 
 pub fn load_saved_state() -> SavedState {
@@ -176,6 +191,26 @@ pub fn load_saved_state() -> SavedState {
         ai_channel_id: val
             .get("ai_channel_id")
             .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
+        ai_token_limit: val
+            .get("ai_token_limit")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .filter(|&v| v > 0),
+        ai_prompt_tokens: val
+            .get("ai_prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        ai_completion_tokens: val
+            .get("ai_completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        ai_total_tokens: val
+            .get("ai_total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        ai_request_count: val
+            .get("ai_request_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     }
 }
 
@@ -195,6 +230,7 @@ pub fn write_saved_state(
     ai_model: &str,
     ai_system_prompt: &str,
     ai_channel_id: Option<u64>,
+    ai_usage: &AiUsagePersist,
 ) {
     let nodes_json: Vec<Value> = custom_nodes
         .iter()
@@ -224,7 +260,12 @@ pub fn write_saved_state(
         "ai_enabled": ai_enabled,
         "ai_model": ai_model,
         "ai_system_prompt": ai_system_prompt,
-        "ai_channel_id": ai_channel_id.map(|v| v.to_string())
+        "ai_channel_id": ai_channel_id.map(|v| v.to_string()),
+        "ai_token_limit": ai_usage.token_limit,
+        "ai_prompt_tokens": ai_usage.prompt_tokens,
+        "ai_completion_tokens": ai_usage.completion_tokens,
+        "ai_total_tokens": ai_usage.total_tokens,
+        "ai_request_count": ai_usage.request_count
     });
     if let Some(parent) = Path::new(STATE_FILE).parent() {
         let _ = fs::create_dir_all(parent);
@@ -463,6 +504,7 @@ fn load_ai_config() -> Result<AiConfig, String> {
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(650)
         .clamp(64, 4096);
+    let token_limit = parse_optional_u64_env("AI_TOKEN_LIMIT")?.filter(|&v| v > 0);
 
     Ok(AiConfig {
         api_key,
@@ -474,6 +516,7 @@ fn load_ai_config() -> Result<AiConfig, String> {
         enabled,
         cooldown_secs,
         max_tokens,
+        token_limit,
     })
 }
 

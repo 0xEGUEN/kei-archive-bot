@@ -218,7 +218,7 @@ pub fn handle_action(
     if let Some(res) = admin_actions::handle_action(state, action) {
         return res;
     }
-    if let Some(res) = ai_actions::handle_action(state, action, req_json) {
+    if let Some(res) = ai_actions::handle_action(state, http, action, req_json) {
         return res;
     }
     match action {

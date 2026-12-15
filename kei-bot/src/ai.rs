@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::Arc, time::{Duration, Instant}};
 
-use reqwest::Client;
+use reqwest::{header::HeaderMap, Client};
 use serde_json::{json, Value};
 use tokio::time::timeout;
 
@@ -58,6 +58,275 @@ pub fn status_summary(state: &AppState) -> (&'static str, String) {
                 state.ai_model()
             ),
         ),
+    }
+}
+
+pub fn format_token_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+pub fn build_usage_bar(used: u64, limit: u64) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let pct_used = ((used as f64 / limit as f64) * 100.0).clamp(0.0, 100.0);
+    let pct_rem = (100.0 - pct_used).clamp(0.0, 100.0);
+    let filled = ((pct_used / 10.0).round() as usize).min(10);
+    let empty = 10usize.saturating_sub(filled);
+    let fill_char = if pct_used >= 90.0 {
+        '🟥'
+    } else if pct_used >= 70.0 {
+        '🟨'
+    } else {
+        '🟩'
+    };
+    let bar: String = std::iter::repeat_n(fill_char, filled)
+        .chain(std::iter::repeat_n('⬜', empty))
+        .collect();
+    format!("{bar} `{pct_used:.1}%` terpakai • sisa `{pct_rem:.1}%`")
+}
+
+fn header_u64(headers: &HeaderMap, names: &[&str]) -> Option<u64> {
+    for &name in names {
+        if let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let digits: String = raw.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn header_str(headers: &HeaderMap, names: &[&str]) -> Option<String> {
+    for &name in names {
+        if let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(64).collect());
+            }
+        }
+    }
+    None
+}
+
+fn json_u64_any(v: &Value, pointers: &[&str]) -> Option<u64> {
+    for &p in pointers {
+        if let Some(val) = v.pointer(p) {
+            if let Some(u) = val.as_u64() {
+                return Some(u);
+            }
+            if let Some(f) = val.as_f64() {
+                if f.is_finite() && f >= 0.0 {
+                    return Some(f.round() as u64);
+                }
+            }
+            if let Some(s) = val.as_str() {
+                if let Ok(u) = s.trim().parse::<u64>() {
+                    return Some(u);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn json_f64_any(v: &Value, pointers: &[&str]) -> Option<f64> {
+    for &p in pointers {
+        if let Some(val) = v.pointer(p) {
+            if let Some(f) = val.as_f64() {
+                if f.is_finite() {
+                    return Some(f);
+                }
+            }
+            if let Some(s) = val.as_str() {
+                if let Ok(f) = s.trim().parse::<f64>() {
+                    if f.is_finite() {
+                        return Some(f);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub async fn fetch_provider_quota(http: &Client, state: &Arc<AppState>) -> Result<String, String> {
+    let Some(api_key) = state.config.ai.api_key.as_deref() else {
+        return Err("AI_API_KEY belum diisi di .env.".to_string());
+    };
+
+    let base = state.config.ai.base_url.trim_end_matches('/');
+    let api_root = base
+        .strip_suffix("/chat/completions")
+        .unwrap_or(base)
+        .trim_end_matches('/');
+
+    let mut candidates: Vec<String> = Vec::new();
+    if base.contains("openrouter.ai") {
+        candidates.push("https://openrouter.ai/api/v1/auth/key".to_string());
+    } else {
+        candidates.push(format!("{api_root}/usage"));
+        candidates.push(format!("{api_root}/quota"));
+        candidates.push(format!("{api_root}/key"));
+        candidates.push(format!("{api_root}/me"));
+        candidates.push(format!("{api_root}/credits"));
+    }
+
+    for url in candidates {
+        let Ok(Ok(resp)) = timeout(
+            Duration::from_secs(5),
+            http.get(&url)
+                .header("Authorization", format!("Bearer {api_key}"))
+                .send(),
+        )
+        .await
+        else {
+            continue;
+        };
+
+        let headers = resp.headers().clone();
+        let hdr_limit = header_u64(
+            &headers,
+            &["x-ratelimit-limit-tokens", "x-token-limit", "x-quota-limit"],
+        );
+        let hdr_rem = header_u64(
+            &headers,
+            &[
+                "x-ratelimit-remaining-tokens",
+                "x-tokens-remaining",
+                "x-token-remaining",
+                "x-quota-remaining",
+            ],
+        );
+        let hdr_reset = header_str(&headers, &["x-ratelimit-reset-tokens"]);
+
+        if !resp.status().is_success() {
+            if hdr_limit.is_some() || hdr_rem.is_some() {
+                state.update_ai_provider_quota(hdr_limit, hdr_rem, hdr_reset, None);
+                return Ok("Kuota rate-limit dari header provider berhasil diperbarui.".to_string());
+            }
+            continue;
+        }
+
+        let Ok(Ok(val)) = timeout(Duration::from_secs(5), resp.json::<Value>()).await else {
+            continue;
+        };
+
+        // OpenRouter format: { data: { limit, usage, limit_remaining } }
+        if base.contains("openrouter.ai") {
+            let rem = json_f64_any(&val, &["/data/limit_remaining"]);
+            let lim = json_f64_any(&val, &["/data/limit"]);
+            let used = json_f64_any(&val, &["/data/usage"]).unwrap_or(0.0);
+            let label = match (rem, lim) {
+                (Some(r), Some(l)) => format!("Sisa ${r:.4} / ${l:.4} (terpakai ${used:.4})"),
+                (None, None) => format!("Terpakai ${used:.4} (tanpa batas kredit)"),
+                (Some(r), None) => format!("Sisa ${r:.4} (terpakai ${used:.4})"),
+                (None, Some(l)) => format!("Terpakai ${used:.4} / ${l:.4}"),
+            };
+            state.update_ai_provider_quota(hdr_limit, hdr_rem, hdr_reset, Some(label.clone()));
+            return Ok(format!("Kuota OpenRouter diperbarui: {label}"));
+        }
+
+        let tok_limit = json_u64_any(
+            &val,
+            &[
+                "/token_limit",
+                "/tokens_limit",
+                "/quota_limit",
+                "/limit_tokens",
+                "/max_tokens",
+                "/data/token_limit",
+                "/data/quota_limit",
+                "/quota/limit",
+                "/quota/total",
+                "/limit",
+            ],
+        )
+        .or(hdr_limit);
+
+        let tok_rem = json_u64_any(
+            &val,
+            &[
+                "/remaining_tokens",
+                "/tokens_remaining",
+                "/token_remaining",
+                "/quota_remaining",
+                "/remaining",
+                "/data/remaining_tokens",
+                "/data/remaining",
+                "/quota/remaining",
+            ],
+        )
+        .or(hdr_rem);
+
+        let tok_used = json_u64_any(
+            &val,
+            &[
+                "/used_tokens",
+                "/tokens_used",
+                "/total_tokens",
+                "/usage/total_tokens",
+                "/data/used_tokens",
+                "/quota/used",
+            ],
+        );
+
+        let computed_rem = tok_rem.or_else(|| match (tok_limit, tok_used) {
+            (Some(l), Some(u)) => Some(l.saturating_sub(u)),
+            _ => None,
+        });
+
+        let credits_bal = json_f64_any(
+            &val,
+            &[
+                "/credits",
+                "/balance",
+                "/remaining_credits",
+                "/data/credits",
+                "/data/balance",
+            ],
+        );
+
+        if tok_limit.is_some() || computed_rem.is_some() || credits_bal.is_some() {
+            let label = match (computed_rem, tok_limit, credits_bal) {
+                (Some(r), Some(l), _) => format!(
+                    "Sisa {} / {} token",
+                    format_token_count(r),
+                    format_token_count(l)
+                ),
+                (Some(r), None, _) => format!("Sisa {} token", format_token_count(r)),
+                (_, _, Some(c)) => format!("Saldo/Credits: {c:.4}"),
+                _ => "Kuota terdeteksi dari provider".to_string(),
+            };
+            state.update_ai_provider_quota(tok_limit, computed_rem, hdr_reset, Some(label.clone()));
+            return Ok(format!("Kuota {} diperbarui: {label}", state.config.ai.provider_name));
+        }
+    }
+
+    let snap = state.ai_usage_snapshot();
+    if let Some(lim) = snap.token_limit {
+        let rem = lim.saturating_sub(snap.total_tokens);
+        Ok(format!(
+            "Endpoint kuota live tidak disediakan {}; memakai tracker lokal: sisa {} / {} token.",
+            state.config.ai.provider_name,
+            format_token_count(rem),
+            format_token_count(lim)
+        ))
+    } else {
+        Ok(format!(
+            "Provider {} tidak menyediakan endpoint kuota live. Atur AI_TOKEN_LIMIT di .env atau Web Dashboard untuk hitung sisa token otomatis (terpakai saat ini: {} token).",
+            state.config.ai.provider_name,
+            format_token_count(snap.total_tokens)
+        ))
     }
 }
 
@@ -254,6 +523,24 @@ pub async fn chat(
         return Err(format!("❌ API AI mengembalikan error ({status}): {short_err}"));
     }
 
+    let resp_headers = resp.headers().clone();
+    let hdr_limit_tokens = header_u64(
+        &resp_headers,
+        &["x-ratelimit-limit-tokens", "x-token-limit", "x-quota-limit"],
+    );
+    let hdr_rem_tokens = header_u64(
+        &resp_headers,
+        &[
+            "x-ratelimit-remaining-tokens",
+            "x-tokens-remaining",
+            "x-token-remaining",
+            "x-quota-remaining",
+        ],
+    );
+    let hdr_reset_tokens = header_str(&resp_headers, &["x-ratelimit-reset-tokens"]);
+    let hdr_limit_reqs = header_u64(&resp_headers, &["x-ratelimit-limit-requests"]);
+    let hdr_rem_reqs = header_u64(&resp_headers, &["x-ratelimit-remaining-requests"]);
+
     let val = timeout(Duration::from_secs(12), resp.json::<Value>())
         .await
         .map_err(|_| "⏱️ Timeout saat membaca respons AI.".to_string())?
@@ -278,6 +565,42 @@ pub async fn chat(
         })
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "❌ AI tidak mengembalikan jawaban teks.".to_string())?;
+
+    // Extract exact token usage from API response (fallback to ~chars/4 estimate if omitted)
+    let raw_prompt_tok = val
+        .pointer("/usage/prompt_tokens")
+        .or_else(|| val.pointer("/usage/input_tokens"))
+        .and_then(Value::as_u64);
+    let raw_comp_tok = val
+        .pointer("/usage/completion_tokens")
+        .or_else(|| val.pointer("/usage/output_tokens"))
+        .and_then(Value::as_u64);
+    let raw_total_tok = val.pointer("/usage/total_tokens").and_then(Value::as_u64);
+
+    let (prompt_tok, comp_tok, total_tok, estimated) =
+        if raw_prompt_tok.is_some() || raw_comp_tok.is_some() || raw_total_tok.is_some() {
+            let p = raw_prompt_tok.unwrap_or(0);
+            let c = raw_comp_tok.unwrap_or(0);
+            let t = raw_total_tok.unwrap_or_else(|| p.saturating_add(c));
+            (p, c, t, false)
+        } else {
+            let est_in = (formatted_user_msg.chars().count() as u64 / 4).max(1);
+            let est_out = (reply.chars().count() as u64 / 4).max(1);
+            (est_in, est_out, est_in.saturating_add(est_out), true)
+        };
+
+    state.record_ai_usage(
+        prompt_tok,
+        comp_tok,
+        total_tok,
+        estimated,
+        &model,
+        hdr_limit_tokens,
+        hdr_rem_tokens,
+        hdr_reset_tokens,
+        hdr_limit_reqs,
+        hdr_rem_reqs,
+    );
 
     // Save turn to channel short-term memory
     if let Ok(mut map) = state.ai_memory.write() {
@@ -308,8 +631,9 @@ pub async fn chat(
         }
     }
 
+    let est_tag = if estimated { " ~est" } else { "" };
     state.log(format!(
-        "[AI] Replied to {username} in ch={channel_id} ({} chars, model={model}).",
+        "[AI] Replied to {username} in ch={channel_id} ({} chars, model={model}, tokens={total_tok}{est_tag} [in:{prompt_tok}/out:{comp_tok}]).",
         reply.chars().count()
     ));
 

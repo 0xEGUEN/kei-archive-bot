@@ -54,6 +54,54 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
         "▶️ Aktifkan AI"
     };
 
+    let usage = state.ai_usage_snapshot();
+    let mut usage_lines = vec![format!(
+        "Terpakai: **`{}`** token *(In: `{}` • Out: `{}` • `{}` req)*",
+        ai::format_token_count(usage.total_tokens),
+        ai::format_token_count(usage.prompt_tokens),
+        ai::format_token_count(usage.completion_tokens),
+        ai::format_token_count(usage.request_count),
+    )];
+    if usage.last_total_tokens > 0 {
+        let est = if usage.last_estimated { " ~est" } else { "" };
+        usage_lines.push(format!(
+            "Terakhir: `{}` token{est} *(In `{}` / Out `{}`)*",
+            ai::format_token_count(usage.last_total_tokens),
+            ai::format_token_count(usage.last_prompt_tokens),
+            ai::format_token_count(usage.last_completion_tokens),
+        ));
+    }
+    if let Some(ref credits) = usage.provider_credits_label {
+        usage_lines.push(format!("Kuota Live API: **{credits}**"));
+    } else if let Some(rem) = usage.provider_remaining_tokens {
+        let mut live = match usage.provider_limit_tokens {
+            Some(lim) => format!(
+                "Sisa Live API: **`{}` / `{}`** token",
+                ai::format_token_count(rem),
+                ai::format_token_count(lim)
+            ),
+            None => format!("Sisa Live API: **`{}`** token", ai::format_token_count(rem)),
+        };
+        if let Some(ref rst) = usage.provider_reset_tokens {
+            live.push_str(&format!(" *(reset `{rst}`)*"));
+        }
+        usage_lines.push(live);
+    }
+    if let Some(limit) = usage.token_limit {
+        let remaining = limit.saturating_sub(usage.total_tokens);
+        usage_lines.push(format!(
+            "Sisa Kuota Paket: **`{}` / `{}`** token",
+            ai::format_token_count(remaining),
+            ai::format_token_count(limit)
+        ));
+        usage_lines.push(ai::build_usage_bar(usage.total_tokens, limit));
+    } else if usage.provider_remaining_tokens.is_none() && usage.provider_credits_label.is_none() {
+        usage_lines.push(
+            "*Tips: set `AI_TOKEN_LIMIT` di `.env` atau Web Dashboard untuk hitung sisa token paket.*"
+                .to_string(),
+        );
+    }
+
     json!({
         "embeds": [{
             "title": "🤖 Menu AI Chat (Music-Aware)",
@@ -70,6 +118,11 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
                     "inline": false
                 },
                 {
+                    "name": "📊 Token Usage & Sisa Kuota",
+                    "value": usage_lines.join("\n"),
+                    "inline": false
+                },
+                {
                     "name": "🧠 Memori Percakapan",
                     "value": format!(
                         "Channel ini: `{ch_msgs}` pesan\nTotal aktif: `{total_msgs}` pesan (`{total_channels}` channel)"
@@ -82,7 +135,7 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
                     "inline": true
                 }
             ],
-            "footer": { "text": "Gunakan /ai, /ask, /ai-reset • Konfigurasi lengkap di Web Dashboard" }
+            "footer": { "text": "Gunakan /ai, /ask, /ai-reset, @Bot token • Konfigurasi lengkap di Web Dashboard" }
         }],
         "components": [
             {
@@ -98,7 +151,7 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
                     {
                         "type": 2,
                         "style": 2,
-                        "label": "🧹 Reset Memori Channel",
+                        "label": "🧹 Reset Memori",
                         "custom_id": "ai:clear_channel",
                         "disabled": !has_key
                     },
@@ -120,6 +173,25 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
                         "style": 2,
                         "label": "📖 Menu",
                         "custom_id": "menu:page:0"
+                    }
+                ]
+            },
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "📊 Cek Kuota API",
+                        "custom_id": "ai:check_quota",
+                        "disabled": !has_key
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "♻️ Reset Counter Token",
+                        "custom_id": "ai:reset_usage",
+                        "disabled": !has_key
                     }
                 ]
             }
@@ -431,6 +503,53 @@ pub async fn handle_ai_component(
             )
             .await;
         }
+        "ai:check_quota" => {
+            let _ = send_interaction_callback(http, id, token, json!({ "type": 6 })).await;
+            let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
+            let notice = match ai::fetch_provider_quota(http, state).await {
+                Ok(msg) | Err(msg) => msg,
+            };
+            let _ = edit_original_interaction(
+                http,
+                app_id,
+                token,
+                build_ai_panel(state, ch_u64, Some(&notice)),
+            )
+            .await;
+        }
+        "ai:reset_usage" => {
+            if !user_is_owner_or_admin(state, interaction) {
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({
+                        "type": 4,
+                        "data": {
+                            "content": "🔒 Hanya Owner Bot / Server Administrator yang boleh mereset counter token usage.",
+                            "flags": 64
+                        }
+                    }),
+                )
+                .await;
+                return;
+            }
+            let prev = state.reset_ai_usage_counters();
+            state.log(format!(
+                "[Discord:{username}] Reset AI token usage counter (was {prev} tokens)."
+            ));
+            let notice = format!(
+                "Counter token usage direset ke 0 (sebelumnya {} token).",
+                ai::format_token_count(prev)
+            );
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 7, "data": build_ai_panel(state, ch_u64, Some(&notice)) }),
+            )
+            .await;
+        }
         "ai:refresh" => {
             let _ = send_interaction_callback(
                 http,
@@ -568,7 +687,10 @@ pub async fn handle_ai_mention(
     cleaned: &str,
     cleaned_lower: &str,
 ) -> bool {
-    if matches!(cleaned_lower, "ai" | "aimenu" | "ai-menu" | "chat") {
+    if matches!(
+        cleaned_lower,
+        "ai" | "aimenu" | "ai-menu" | "chat" | "token" | "tokens" | "usage" | "ai-usage" | "quota"
+    ) {
         send_channel_reply(
             http,
             state,
