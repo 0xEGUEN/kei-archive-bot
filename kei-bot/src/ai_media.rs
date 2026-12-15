@@ -4,6 +4,8 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::time::timeout;
 
+use crate::{discord::rest::DISCORD_API, state::AppState};
+
 const MAX_AI_IMAGES: usize = 3;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024; // 4 MB per image
 
@@ -61,6 +63,87 @@ fn is_image_attachment(att: &Value) -> bool {
         }
     }
     false
+}
+
+fn embed_preview_url(emb: &Value) -> Option<&str> {
+    let emb_type = emb.get("type").and_then(Value::as_str).unwrap_or("");
+    // For gifv embeds (Klipy/Tenor/Giphy), thumbnail.proxy_url is a static frame hosted on Discord CDN
+    // which bypasses Cloudflare and works cleanly with all vision models.
+    let candidates = if emb_type == "gifv" {
+        [
+            emb.pointer("/thumbnail/proxy_url"),
+            emb.pointer("/image/proxy_url"),
+            emb.pointer("/thumbnail/url"),
+            emb.pointer("/image/url"),
+        ]
+    } else {
+        [
+            emb.pointer("/image/proxy_url"),
+            emb.pointer("/thumbnail/proxy_url"),
+            emb.pointer("/image/url"),
+            emb.pointer("/thumbnail/url"),
+        ]
+    };
+    for c in candidates {
+        if let Some(u) = c.and_then(Value::as_str) {
+            if u.starts_with("http://") || u.starts_with("https://") {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+fn extract_urls(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .filter_map(|tok| {
+            let clean = tok.trim_matches(|c| {
+                matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';')
+            });
+            if clean.starts_with("https://") || clean.starts_with("http://") {
+                Some(clean.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn is_gif_provider_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("klipy.com/")
+        || lower.contains("tenor.com/")
+        || lower.contains("giphy.com/")
+        || lower.contains("gfycat.com/")
+        || lower.contains("imgur.com/")
+}
+
+fn is_direct_image_url(url: &str) -> bool {
+    let path_part = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    path_part.ends_with(".png")
+        || path_part.ends_with(".jpg")
+        || path_part.ends_with(".jpeg")
+        || path_part.ends_with(".webp")
+        || path_part.ends_with(".gif")
+        || path_part.contains("media.tenor.com/")
+        || path_part.contains("media.giphy.com/")
+        || path_part.contains("i.giphy.com/")
+        || path_part.contains("i.imgur.com/")
+        || path_part.contains("media.discordapp.net/attachments/")
+        || path_part.contains("cdn.discordapp.com/attachments/")
+        || path_part.contains("media.discordapp.net/stickers/")
+        || path_part.contains("images-ext-")
+}
+
+fn msg_has_media_url(msg: &Value) -> bool {
+    let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+    extract_urls(content)
+        .iter()
+        .any(|u| is_gif_provider_url(u) || is_direct_image_url(u))
 }
 
 fn infer_mime(url: &str, hint: Option<&str>, bytes: &[u8]) -> &'static str {
@@ -129,6 +212,16 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+fn push_unique_candidate(candidates: &mut Vec<ImageCandidate>, cand: ImageCandidate) {
+    if candidates.len() >= MAX_AI_IMAGES {
+        return;
+    }
+    if candidates.iter().any(|c| c.url == cand.url) {
+        return;
+    }
+    candidates.push(cand);
+}
+
 fn collect_from_msg_obj(
     msg: &Value,
     suffix: &str,
@@ -158,13 +251,14 @@ fn collect_from_msg_obj(
                 continue;
             }
             if let Some(u) = url {
-                if candidates.len() < MAX_AI_IMAGES {
-                    candidates.push(ImageCandidate {
+                push_unique_candidate(
+                    candidates,
+                    ImageCandidate {
                         url: u.to_string(),
                         mime_hint: mime,
                         label: format!("{filename}{suffix}"),
-                    });
-                }
+                    },
+                );
             }
         }
     }
@@ -178,34 +272,47 @@ fn collect_from_msg_obj(
             match fmt {
                 1 => {
                     notes.push(format!("Stiker Discord \"{name}\"{suffix}"));
-                    if !id.is_empty() && candidates.len() < MAX_AI_IMAGES {
-                        candidates.push(ImageCandidate {
-                            url: format!("https://media.discordapp.net/stickers/{id}.png?size=256"),
-                            mime_hint: Some("image/png".to_string()),
-                            label: format!("stiker:{name}{suffix}"),
-                        });
+                    if !id.is_empty() {
+                        push_unique_candidate(
+                            candidates,
+                            ImageCandidate {
+                                url: format!(
+                                    "https://media.discordapp.net/stickers/{id}.png?size=256"
+                                ),
+                                mime_hint: Some("image/png".to_string()),
+                                label: format!("stiker:{name}{suffix}"),
+                            },
+                        );
                     }
                 }
                 2 => {
                     notes.push(format!("Stiker animasi APNG \"{name}\"{suffix}"));
-                    if !id.is_empty() && candidates.len() < MAX_AI_IMAGES {
-                        candidates.push(ImageCandidate {
-                            url: format!(
-                                "https://media.discordapp.net/stickers/{id}.png?size=256&passthrough=false"
-                            ),
-                            mime_hint: Some("image/png".to_string()),
-                            label: format!("stiker:{name}{suffix}"),
-                        });
+                    if !id.is_empty() {
+                        push_unique_candidate(
+                            candidates,
+                            ImageCandidate {
+                                url: format!(
+                                    "https://media.discordapp.net/stickers/{id}.png?size=256&passthrough=false"
+                                ),
+                                mime_hint: Some("image/png".to_string()),
+                                label: format!("stiker:{name}{suffix}"),
+                            },
+                        );
                     }
                 }
                 4 => {
                     notes.push(format!("Stiker GIF \"{name}\"{suffix}"));
-                    if !id.is_empty() && candidates.len() < MAX_AI_IMAGES {
-                        candidates.push(ImageCandidate {
-                            url: format!("https://media.discordapp.net/stickers/{id}.gif?size=256"),
-                            mime_hint: Some("image/gif".to_string()),
-                            label: format!("stiker:{name}{suffix}"),
-                        });
+                    if !id.is_empty() {
+                        push_unique_candidate(
+                            candidates,
+                            ImageCandidate {
+                                url: format!(
+                                    "https://media.discordapp.net/stickers/{id}.gif?size=256"
+                                ),
+                                mime_hint: Some("image/gif".to_string()),
+                                label: format!("stiker:{name}{suffix}"),
+                            },
+                        );
                     }
                 }
                 _ => {
@@ -218,64 +325,169 @@ fn collect_from_msg_obj(
         }
     }
 
-    if candidates.len() < MAX_AI_IMAGES {
-        if let Some(embeds) = msg.get("embeds").and_then(Value::as_array) {
-            for emb in embeds {
-                if candidates.len() >= MAX_AI_IMAGES {
-                    break;
-                }
-                let url = emb
-                    .pointer("/image/proxy_url")
-                    .or_else(|| emb.pointer("/image/url"))
-                    .or_else(|| emb.pointer("/thumbnail/proxy_url"))
-                    .and_then(Value::as_str);
-                if let Some(u) = url {
-                    if u.starts_with("http://") || u.starts_with("https://") {
-                        notes.push(format!("Embed gambar/GIF{suffix}"));
-                        candidates.push(ImageCandidate {
-                            url: u.to_string(),
-                            mime_hint: None,
-                            label: format!("embed-image{suffix}"),
-                        });
-                    }
-                }
+    let before_embed_count = candidates.len();
+    if let Some(embeds) = msg.get("embeds").and_then(Value::as_array) {
+        for emb in embeds {
+            if candidates.len() >= MAX_AI_IMAGES {
+                break;
+            }
+            if let Some(u) = embed_preview_url(emb) {
+                let kind = if emb.get("type").and_then(Value::as_str) == Some("gifv") {
+                    "GIF"
+                } else {
+                    "Embed gambar"
+                };
+                notes.push(format!("{kind}{suffix}"));
+                push_unique_candidate(
+                    candidates,
+                    ImageCandidate {
+                        url: u.to_string(),
+                        mime_hint: None,
+                        label: format!("embed-gif{suffix}"),
+                    },
+                );
+            }
+        }
+    }
+
+    // If no embed preview was captured yet, check direct image URLs inside message content
+    if candidates.len() == before_embed_count {
+        let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+        for u in extract_urls(content) {
+            if is_direct_image_url(&u) {
+                notes.push(format!("Link gambar/GIF{suffix}"));
+                push_unique_candidate(
+                    candidates,
+                    ImageCandidate {
+                        url: u,
+                        mime_hint: None,
+                        label: format!("link-image{suffix}"),
+                    },
+                );
             }
         }
     }
 }
 
-pub fn has_discord_media(msg: &Value) -> bool {
-    let has_direct_att = msg
+fn msg_obj_has_media(msg: &Value) -> bool {
+    let has_att = msg
         .get("attachments")
         .and_then(Value::as_array)
         .map(|a| a.iter().any(is_image_attachment))
         .unwrap_or(false);
-    let has_direct_sticker = msg
+    if has_att {
+        return true;
+    }
+    let has_sticker = msg
         .get("sticker_items")
         .and_then(Value::as_array)
         .map(|a| !a.is_empty())
         .unwrap_or(false);
-    if has_direct_att || has_direct_sticker {
+    if has_sticker {
         return true;
     }
+    let has_embed_img = msg
+        .get("embeds")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().any(|e| embed_preview_url(e).is_some()))
+        .unwrap_or(false);
+    if has_embed_img {
+        return true;
+    }
+    msg_has_media_url(msg)
+}
 
+pub fn has_discord_media(msg: &Value) -> bool {
+    if msg_obj_has_media(msg) {
+        return true;
+    }
     if let Some(ref_msg) = msg.get("referenced_message").filter(|v| v.is_object()) {
-        let ref_att = ref_msg
-            .get("attachments")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().any(is_image_attachment))
-            .unwrap_or(false);
-        let ref_st = ref_msg
-            .get("sticker_items")
-            .and_then(Value::as_array)
-            .map(|a| !a.is_empty())
-            .unwrap_or(false);
-        if ref_att || ref_st {
+        if msg_obj_has_media(ref_msg) {
             return true;
         }
     }
-
+    // If Discord sent a reply pointer without embedding referenced_message, check via REST later
+    if msg.pointer("/message_reference/message_id").and_then(Value::as_str).is_some()
+        && msg.get("referenced_message").is_none_or(Value::is_null)
+    {
+        return true;
+    }
     false
+}
+
+async fn fetch_discord_message(
+    http: &Client,
+    token: &str,
+    channel_id: &str,
+    message_id: &str,
+) -> Option<Value> {
+    let url = format!("{DISCORD_API}/channels/{channel_id}/messages/{message_id}");
+    let resp = timeout(
+        Duration::from_secs(5),
+        http.get(&url)
+            .header("Authorization", format!("Bot {token}"))
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    timeout(Duration::from_secs(5), resp.json::<Value>())
+        .await
+        .ok()?
+        .ok()
+}
+
+fn extract_og_image_from_html(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    for marker in [
+        "property=\"og:image\"",
+        "property='og:image'",
+        "name=\"twitter:image\"",
+        "name='twitter:image'",
+    ] {
+        let Some(pos) = lower.find(marker) else {
+            continue;
+        };
+        let tag_start = lower[..pos].rfind('<').unwrap_or(pos);
+        let tag_end = lower[pos..].find('>').map(|e| pos + e + 1)?;
+        let tag = &html[tag_start..tag_end];
+        let tag_lower = &lower[tag_start..tag_end];
+        let Some(cpos) = tag_lower.find("content=") else {
+            continue;
+        };
+        let after = &tag[cpos + 8..];
+        let quote = after.chars().next()?;
+        if quote == '"' || quote == '\'' {
+            let inner = &after[1..];
+            if let Some(end_q) = inner.find(quote) {
+                let u = inner[..end_q].replace("&amp;", "&");
+                if u.starts_with("http://") || u.starts_with("https://") {
+                    return Some(u);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn resolve_og_image(http: &Client, page_url: &str) -> Option<String> {
+    let resp = timeout(
+        Duration::from_secs(5),
+        http.get(page_url)
+            .header("Accept", "text/html,application/xhtml+xml")
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = timeout(Duration::from_secs(5), resp.text()).await.ok()?.ok()?;
+    extract_og_image_from_html(&html)
 }
 
 async fn download_candidates(http: &Client, candidates: Vec<ImageCandidate>) -> Vec<AiImageInput> {
@@ -297,6 +509,12 @@ async fn download_candidates(http: &Client, candidates: Vec<ImageCandidate>) -> 
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .map(String::from);
+        if let Some(ref ct) = resp_ct {
+            let ct_low = ct.to_ascii_lowercase();
+            if ct_low.starts_with("text/") || ct_low.contains("html") || ct_low.contains("json") {
+                continue;
+            }
+        }
         let Ok(Ok(bytes)) = timeout(Duration::from_secs(8), resp.bytes()).await else {
             continue;
         };
@@ -317,14 +535,117 @@ async fn download_candidates(http: &Client, candidates: Vec<ImageCandidate>) -> 
     out
 }
 
-pub async fn extract_from_message(http: &Client, msg: &Value) -> AiMediaPayload {
+pub async fn extract_from_message(http: &Client, state: &AppState, msg: &Value) -> AiMediaPayload {
     let mut candidates = Vec::new();
     let mut notes = Vec::new();
 
     collect_from_msg_obj(msg, "", &mut candidates, &mut notes);
 
-    if let Some(ref_msg) = msg.get("referenced_message").filter(|v| v.is_object()) {
-        collect_from_msg_obj(ref_msg, " (dari pesan yang di-reply)", &mut candidates, &mut notes);
+    // Discord sends MESSAGE_CREATE before Klipy/Tenor/Giphy embeds finish unfurling.
+    // Wait briefly and re-fetch the message via REST so we get Discord's proxied GIF frame!
+    if candidates.is_empty() && msg_has_media_url(msg) {
+        if let (Some(ch_id), Some(mid)) = (
+            msg.get("channel_id").and_then(Value::as_str),
+            msg.get("id").and_then(Value::as_str),
+        ) {
+            for wait_ms in [650u64, 750u64] {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                if let Some(refreshed) =
+                    fetch_discord_message(http, &state.config.token, ch_id, mid).await
+                {
+                    collect_from_msg_obj(&refreshed, "", &mut candidates, &mut notes);
+                    if !candidates.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        // Fallback: try OpenGraph og:image (works for Tenor/Giphy/Imgur if Discord embed wasn't ready)
+        if candidates.is_empty() {
+            let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+            for u in extract_urls(content) {
+                if is_gif_provider_url(&u) {
+                    if let Some(og) = resolve_og_image(http, &u).await {
+                        notes.push("GIF (og:image)".to_string());
+                        push_unique_candidate(
+                            &mut candidates,
+                            ImageCandidate {
+                                url: og,
+                                mime_hint: None,
+                                label: "gif-og".to_string(),
+                            },
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Replied message media (attachments, stickers, GIF embeds, or missing referenced_message)
+    let fetched_ref: Option<Value> = if let Some(ref_msg) =
+        msg.get("referenced_message").filter(|v| v.is_object())
+    {
+        let before = candidates.len();
+        collect_from_msg_obj(
+            ref_msg,
+            " (dari pesan yang di-reply)",
+            &mut candidates,
+            &mut notes,
+        );
+        if candidates.len() == before && msg_has_media_url(ref_msg) {
+            if let (Some(rch), Some(rmid)) = (
+                ref_msg
+                    .get("channel_id")
+                    .or_else(|| msg.get("channel_id"))
+                    .and_then(Value::as_str),
+                ref_msg.get("id").and_then(Value::as_str),
+            ) {
+                fetch_discord_message(http, &state.config.token, rch, rmid).await
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if let (Some(rch), Some(rmid)) = (
+        msg.pointer("/message_reference/channel_id")
+            .or_else(|| msg.get("channel_id"))
+            .and_then(Value::as_str),
+        msg.pointer("/message_reference/message_id")
+            .and_then(Value::as_str),
+    ) {
+        fetch_discord_message(http, &state.config.token, rch, rmid).await
+    } else {
+        None
+    };
+
+    if let Some(ref ref_full) = fetched_ref {
+        collect_from_msg_obj(
+            ref_full,
+            " (dari pesan yang di-reply)",
+            &mut candidates,
+            &mut notes,
+        );
+        if candidates.is_empty() && msg_has_media_url(ref_full) {
+            let rc = ref_full.get("content").and_then(Value::as_str).unwrap_or("");
+            for u in extract_urls(rc) {
+                if is_gif_provider_url(&u) {
+                    if let Some(og) = resolve_og_image(http, &u).await {
+                        notes.push("GIF (dari pesan yang di-reply)".to_string());
+                        push_unique_candidate(
+                            &mut candidates,
+                            ImageCandidate {
+                                url: og,
+                                mime_hint: None,
+                                label: "reply-gif".to_string(),
+                            },
+                        );
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     let images = download_candidates(http, candidates).await;
@@ -361,13 +682,14 @@ pub async fn extract_from_interaction(http: &Client, interaction: &Value) -> AiM
                 continue;
             }
             if let Some(u) = url {
-                if candidates.len() < MAX_AI_IMAGES {
-                    candidates.push(ImageCandidate {
+                push_unique_candidate(
+                    &mut candidates,
+                    ImageCandidate {
                         url: u.to_string(),
                         mime_hint: mime,
                         label: filename.to_string(),
-                    });
-                }
+                    },
+                );
             }
         }
     }
@@ -380,7 +702,7 @@ pub async fn extract_from_interaction(http: &Client, interaction: &Value) -> AiM
 mod tests {
     use serde_json::json;
 
-    use super::{encode_base64, has_discord_media};
+    use super::{encode_base64, extract_og_image_from_html, has_discord_media};
 
     #[test]
     fn base64_matches_rfc4648() {
@@ -394,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_discord_images_and_stickers() {
+    fn detects_discord_images_stickers_and_gif_links() {
         assert!(!has_discord_media(&json!({ "content": "halo" })));
         assert!(has_discord_media(&json!({
             "sticker_items": [{ "id": "123", "name": "Bocchi", "format_type": 1 }]
@@ -403,10 +725,25 @@ mod tests {
             "attachments": [{ "filename": "foto.png", "content_type": "image/png" }]
         })));
         assert!(has_discord_media(&json!({
-            "content": "ini apaan?",
+            "content": "https://klipy.com/gifs/mao-zedong-smoking"
+        })));
+        assert!(has_discord_media(&json!({
+            "content": "yg ku reply beb",
             "referenced_message": {
-                "attachments": [{ "filename": "meme.webp" }]
+                "embeds": [{
+                    "type": "gifv",
+                    "thumbnail": { "proxy_url": "https://images-ext-1.discordapp.net/external/abc/https/media.klipy.com/x.png" }
+                }]
             }
         })));
+    }
+
+    #[test]
+    fn parses_og_image_meta_tag() {
+        let html = r#"<html><head><meta property="og:image" content="https://media.tenor.com/test.gif?a=1&amp;b=2"></head></html>"#;
+        assert_eq!(
+            extract_og_image_from_html(html).as_deref(),
+            Some("https://media.tenor.com/test.gif?a=1&b=2")
+        );
     }
 }

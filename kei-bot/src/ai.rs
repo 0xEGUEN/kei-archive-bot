@@ -831,9 +831,10 @@ pub async fn chat(
 
     let est_tag = if estimated { " ~est" } else { "" };
     state.log(format!(
-        "[AI] Replied to {} in ch={channel_id} ({} chars, model={model}, tokens={total_tok}{est_tag} [in:{prompt_tok}/out:{comp_tok}]).",
+        "[AI] Replied to {} in ch={channel_id} ({} chars, model={model}, imgs={}, tokens={total_tok}{est_tag} [in:{prompt_tok}/out:{comp_tok}]).",
         ctx.username,
-        reply.chars().count()
+        reply.chars().count(),
+        media.images.len()
     ));
 
     Ok(reply)

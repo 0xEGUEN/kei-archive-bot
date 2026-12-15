@@ -805,11 +805,15 @@ pub async fn handle_ai_non_mention(
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok());
     let author_name = display_name_from_msg(msg);
-    let media = if has_media {
-        ai_media::extract_from_message(http, msg).await
+    if ai::is_ready(state) {
+        ai::send_typing(http, state, channel_id).await;
+    }
+    let mut media = if has_media {
+        ai_media::extract_from_message(http, state, msg).await
     } else {
         AiMediaPayload::default()
     };
+    append_reply_text_note(msg, &mut media);
 
     send_ai_channel_chat(
         http,
@@ -824,6 +828,27 @@ pub async fn handle_ai_non_mention(
         &media,
     )
     .await;
+}
+
+fn append_reply_text_note(msg: &Value, media: &mut AiMediaPayload) {
+    if let Some(ref_msg) = msg.get("referenced_message").filter(|v| v.is_object()) {
+        let ref_author = ref_msg
+            .pointer("/author/global_name")
+            .or_else(|| ref_msg.pointer("/author/username"))
+            .and_then(Value::as_str)
+            .unwrap_or("User");
+        let ref_text = ref_msg
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !ref_text.is_empty() {
+            let short: String = ref_text.chars().take(240).collect();
+            media
+                .notes
+                .push(format!("Teks pesan yang di-reply ({ref_author}): \"{short}\""));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -891,11 +916,15 @@ pub async fn handle_ai_mention(
         .or_else(|| cleaned.strip_prefix("AI "))
     {
         let prompt = rest.trim();
-        let media = if ai_media::has_discord_media(msg) {
-            ai_media::extract_from_message(http, msg).await
+        if ai::is_ready(state) {
+            ai::send_typing(http, state, channel_id).await;
+        }
+        let mut media = if ai_media::has_discord_media(msg) {
+            ai_media::extract_from_message(http, state, msg).await
         } else {
             AiMediaPayload::default()
         };
+        append_reply_text_note(msg, &mut media);
         send_ai_channel_chat(
             http,
             state,
@@ -929,11 +958,13 @@ pub async fn handle_ai_freeform_mention(
 ) {
     match ai::ready_state(state) {
         AiReadyState::Ready => {
-            let media = if ai_media::has_discord_media(msg) {
-                ai_media::extract_from_message(http, msg).await
+            ai::send_typing(http, state, channel_id).await;
+            let mut media = if ai_media::has_discord_media(msg) {
+                ai_media::extract_from_message(http, state, msg).await
             } else {
                 AiMediaPayload::default()
             };
+            append_reply_text_note(msg, &mut media);
             send_ai_channel_chat(
                 http,
                 state,
