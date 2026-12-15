@@ -42,6 +42,7 @@ Bot Discord ultra-ringan berbasis **Rust murni** (Discord Gateway v10 + **Lavali
 | `/settings` | *[Admin/Owner]* Atur Public Controls, 24/7 vs Auto-Leave, & Volume Default |
 | `/admin` | *[Admin/Owner]* Buka Admin Panel (Reset Cache, Filter Audio, Volume 100%, & History) |
 | `/status <text> [type] [online]` | *[Admin/Owner]* Ubah custom presence/status bot |
+| `/ai` | Buka Menu AI Chat (status, model, memori channel, tombol Tanya AI, & toggle) |
 | `/ask <prompt>` | Ngobrol atau tanya apa saja ke AI Chat Kei (sadar konteks musik & memori channel) |
 | `/ai-reset` | Hapus memori percakapan AI di channel ini |
 | `/info` | Statistik bot (ping Gateway & Lavalink, uptime, node, server) & tombol Invite |
@@ -57,6 +58,7 @@ Cukup mention `@Bot` di channel teks:
 - `@Bot #nama-voice-channel` atau `@Bot join` — pindahkan/masukkan bot ke voice channel
 - `@Bot leave` / `@Bot dc` — keluarkan bot dari voice
 - `@Bot playlist`, `@Bot timer`, `@Bot node`, `@Bot settings`, `@Bot admin`, `@Bot resetcache`, `@Bot resetfilter`, `@Bot info`, `@Bot ping`, `@Bot resetcmd`
+- `@Bot ai` / `@Bot aimenu` — buka Menu AI Chat interaktif
 - `@Bot <pesan bebas>` / `@Bot ask <pertanyaan>` / `@Bot ai-reset` (atau reply langsung balasan bot / chat di `AI_CHANNEL_ID`) — AI Chat *(jika `AI_API_KEY` belum diisi, bot otomatis menampilkan info bahwa fitur masih dalam pengembangan)*
 
 ## Struktur Proyek
@@ -76,10 +78,11 @@ kei-archive-bot/
 │       ├── state.rs               # Shared state (voice, queue, filter, nodes, timer, playlists)
 │       ├── discord/               # Semua fitur Discord
 │       │   ├── admin.rs           # Panel /admin Discord, handler tombol, & shortcut mention admin
+│       │   ├── ai.rs              # Menu /ai Discord, /ask, /ai-reset, modal, tombol, & mention AI
 │       │   ├── gateway.rs         # Discord Gateway v10, heartbeat/ping, presence, voice state
 │       │   ├── guild_cache.rs     # Cache daftar server & voice channel
 │       │   ├── rest.rs            # Helper Discord REST API, auto-detect owner & permission
-│       │   ├── slash_commands.rs  # Definisi 19 slash command & atomic sync/reset
+│       │   ├── slash_commands.rs  # Definisi 20 slash command & atomic sync/reset
 │       │   ├── interactions.rs    # Handler slash command, tombol, dropdown, & modal
 │       │   ├── mentions.rs        # Handler @Bot mention shortcuts
 │       │   ├── ui_embeds.rs       # Embed Menu Hub, Voice Panel, Music Panel, Queue, & Node
@@ -100,6 +103,7 @@ kei-archive-bot/
 │           ├── server.rs          # HTTP server ringan (auto-detect SERVER_PORT)
 │           ├── routes.rs          # Endpoint /api/status, /api/action, /invite, /health
 │           ├── admin_actions.rs   # Endpoint maintenance admin (reset cache, filter, volume, history)
+│           ├── ai_actions.rs      # Status JSON & endpoint aksi AI Chat (toggle, config, clear memory)
 │           └── index.html         # UI Web Dashboard lengkap (progress bar, filter, node, dll.)
 └── .github/workflows/
     └── release-bot.yml            # Auto-build binary Linux statis (x86_64 & aarch64)

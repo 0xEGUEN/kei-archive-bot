@@ -428,6 +428,14 @@ impl AppState {
             .unwrap_or((0, 0))
     }
 
+    pub fn ai_channel_memory_count(&self, channel_id: u64) -> usize {
+        self.ai_memory
+            .read()
+            .ok()
+            .and_then(|m| m.get(&channel_id).map(|(_, q)| q.len()))
+            .unwrap_or(0)
+    }
+
     pub fn log(&self, line: impl Into<String>) {
         let msg = line.into();
         println!("{msg}");

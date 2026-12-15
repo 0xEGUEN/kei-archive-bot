@@ -244,6 +244,8 @@ pub async fn chat(
             .ok()
             .and_then(|v| {
                 v.pointer("/error/message")
+                    .or_else(|| v.get("error"))
+                    .or_else(|| v.get("message"))
                     .and_then(Value::as_str)
                     .map(String::from)
             })

@@ -189,6 +189,11 @@ pub fn guild_commands_schema() -> Value {
             ]
         },
         {
+            "name": "ai",
+            "description": "Buka Menu AI Chat (status, model, memori, & tombol cepat)",
+            "type": 1
+        },
+        {
             "name": "ask",
             "description": "Ngobrol atau tanya apa saja ke AI Chat Kei",
             "type": 1,

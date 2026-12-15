@@ -7,6 +7,10 @@ use crate::{
     config::{activity_type_label, parse_activity_type, LavalinkNodeConfig, PresenceConfig},
     discord::{
         admin::{handle_admin_component, handle_admin_slash},
+        ai::{
+            handle_ai_ask_slash, handle_ai_component, handle_ai_menu_slash, handle_ai_modal,
+            handle_ai_reset_slash,
+        },
         panels_extra::{
             build_info_panel, build_lyrics_panel, build_playlist_panel, build_save_playlist_modal,
             build_search_panel, build_settings_panel, build_timer_panel,
@@ -62,7 +66,7 @@ pub async fn handle_interaction(http: Client, state: Arc<AppState>, interaction:
                 .await;
         }
         5 => {
-            handle_modal_submit(&http, &state, &interaction, id, token, username).await;
+            handle_modal_submit(&http, &state, &interaction, id, token, user_id, username).await;
         }
         _ => {}
     }
@@ -698,118 +702,14 @@ async fn handle_slash_command(
             let payload = json!({ "type": 4, "data": build_timer_panel(state) });
             let _ = send_interaction_callback(http, id, token, payload).await;
         }
+        "ai" => {
+            handle_ai_menu_slash(http, state, interaction, id, token).await;
+        }
         "ask" => {
-            let prompt = interaction
-                .pointer("/data/options/0/value")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            match crate::ai::ready_state(state) {
-                crate::ai::AiReadyState::NoApiKey => {
-                    let _ = send_interaction_callback(
-                        http,
-                        id,
-                        token,
-                        json!({
-                            "type": 4,
-                            "data": { "content": crate::ai::AI_DEV_NOTICE, "flags": 64 }
-                        }),
-                    )
-                    .await;
-                    return;
-                }
-                crate::ai::AiReadyState::Disabled => {
-                    let _ = send_interaction_callback(
-                        http,
-                        id,
-                        token,
-                        json!({
-                            "type": 4,
-                            "data": { "content": crate::ai::AI_DISABLED_NOTICE, "flags": 64 }
-                        }),
-                    )
-                    .await;
-                    return;
-                }
-                crate::ai::AiReadyState::Ready => {}
-            }
-
-            let _ = send_interaction_callback(http, id, token, json!({ "type": 5 })).await;
-            let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
-            let channel_str = interaction
-                .get("channel_id")
-                .and_then(Value::as_str)
-                .unwrap_or("0");
-            let ch_u64 = channel_str.parse::<u64>().unwrap_or(0);
-
-            match crate::ai::chat(http, state, ch_u64, user_id, &username, &prompt).await {
-                Ok(reply) => {
-                    let chunks = crate::ai::split_discord_chunks(&reply, 1950);
-                    if let Some(first) = chunks.first() {
-                        let _ = edit_original_interaction(
-                            http,
-                            app_id,
-                            token,
-                            json!({ "content": first }),
-                        )
-                        .await;
-                    }
-                    for extra in chunks.iter().skip(1) {
-                        crate::discord::rest::send_channel_reply(
-                            http,
-                            state,
-                            channel_str,
-                            None,
-                            json!({ "content": extra }),
-                        )
-                        .await;
-                    }
-                }
-                Err(err) => {
-                    let safe_err: String = err.chars().take(1900).collect();
-                    let _ = edit_original_interaction(
-                        http,
-                        app_id,
-                        token,
-                        json!({ "content": safe_err }),
-                    )
-                    .await;
-                }
-            }
+            handle_ai_ask_slash(http, state, interaction, id, token, user_id, &username).await;
         }
         "ai-reset" => {
-            if matches!(crate::ai::ready_state(state), crate::ai::AiReadyState::NoApiKey) {
-                let _ = send_interaction_callback(
-                    http,
-                    id,
-                    token,
-                    json!({
-                        "type": 4,
-                        "data": { "content": crate::ai::AI_DEV_NOTICE, "flags": 64 }
-                    }),
-                )
-                .await;
-                return;
-            }
-            let ch_u64 = interaction
-                .get("channel_id")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let cleared = state.clear_ai_memory_channel(ch_u64);
-            let msg = if cleared > 0 {
-                format!("🧹 Memori percakapan AI di channel ini dibersihkan (**{cleared} pesan** dihapus).")
-            } else {
-                "⚪ Memori percakapan AI di channel ini memang sudah kosong.".to_string()
-            };
-            let _ = send_interaction_callback(
-                http,
-                id,
-                token,
-                json!({ "type": 4, "data": { "content": msg } }),
-            )
-            .await;
+            handle_ai_reset_slash(http, state, interaction, id, token).await;
         }
         _ => {}
     }
@@ -841,6 +741,7 @@ async fn handle_component(
         || custom_id.starts_with("timer:")
         || custom_id.starts_with("set:")
         || custom_id.starts_with("admin:")
+        || custom_id.starts_with("ai:")
         || custom_id.starts_with("info:");
     if !is_public_btn
         && custom_id != "voice:refresh"
@@ -1123,6 +1024,11 @@ async fn handle_component(
             custom_id,
         )
         .await;
+        return;
+    }
+
+    if custom_id.starts_with("ai:") {
+        handle_ai_component(http, state, interaction, id, token, &username, custom_id).await;
         return;
     }
 
@@ -1487,18 +1393,25 @@ fn extract_modal_field(interaction: &Value, field_id: &str) -> String {
     String::new()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_modal_submit(
     http: &Client,
     state: &Arc<AppState>,
     interaction: &Value,
     id: &str,
     token: &str,
+    user_id: Option<u64>,
     username: String,
 ) {
     let custom_id = interaction
         .pointer("/data/custom_id")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if custom_id == "ai:ask_submit" {
+        let prompt = extract_modal_field(interaction, "prompt");
+        handle_ai_modal(http, state, interaction, id, token, user_id, &username, &prompt).await;
+        return;
+    }
     if custom_id == "pl:save_submit" {
         let name = extract_modal_field(interaction, "name");
         if state.get_playlist_by_name(&name).is_some()

@@ -176,7 +176,7 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                 {
                     "name": "🤖 AI Chat (Music-Aware)",
                     "value": format!(
-                        "> `/ask <pertanyaan>` • `/ai-reset` — Ngobrol dengan AI atau hapus memori channel\n> Tag `@{bot_name} <pesan bebas>` atau reply balasan bot untuk obrolan berlanjut *(Status: {})*",
+                        "> `/ai` atau `@{bot_name} ai` — Buka **Menu AI Chat** *(status, model, memori, tombol Tanya AI & toggle)*\n> `/ask <pertanyaan>` • `/ai-reset` — Ngobrol dengan AI atau hapus memori channel\n> Tag `@{bot_name} <pesan bebas>` atau reply balasan bot untuk obrolan berlanjut *(Status: {})*",
                         crate::ai::status_summary(state).1
                     ),
                     "inline": false

@@ -1,0 +1,673 @@
+use std::sync::Arc;
+
+use reqwest::Client;
+use serde_json::{json, Value};
+
+use crate::{
+    ai::{self, AiReadyState},
+    discord::rest::{
+        edit_original_interaction, send_channel_reply, send_interaction_callback,
+        user_is_owner_or_admin,
+    },
+    state::AppState,
+};
+
+pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -> Value {
+    let (status_kind, status_label) = ai::status_summary(state);
+    let (total_channels, total_msgs) = state.ai_memory_counts();
+    let ch_msgs = state.ai_channel_memory_count(channel_id);
+    let has_key = state.config.ai.api_key.is_some();
+    let ai_enabled = state.is_ai_enabled();
+    let dedicated_ch = state
+        .ai_channel_id()
+        .map(|id| format!("<#{id}>"))
+        .unwrap_or_else(|| "*Belum diatur (pakai `/ask` / `@Bot`)*".to_string());
+    let bot_name = state
+        .bot_username
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "Bot".to_string());
+
+    let base_desc = match status_kind {
+        "ready" => format!(
+            "Ngobrol langsung dengan AI yang sadar konteks musik & memori channel.\n• Ketik **`/ask <pertanyaan>`**, tag **`@{bot_name} <pesan>`**, atau **reply** balasan bot.\n• Klik **`💬 Tanya AI`** di bawah untuk kirim prompt lewat form."
+        ),
+        "disabled" => ai::AI_DISABLED_NOTICE.to_string(),
+        _ => ai::AI_DEV_NOTICE.to_string(),
+    };
+
+    let (description, color) = match notice {
+        Some(msg) => (format!("✅ **{msg}**\n\n{base_desc}"), 0x2ECC71u32),
+        None => {
+            let c = match status_kind {
+                "ready" => 0x5865F2u32,
+                "disabled" => 0x95A5A6u32,
+                _ => 0xF1C40Fu32,
+            };
+            (base_desc, c)
+        }
+    };
+
+    let toggle_label = if ai_enabled {
+        "⏸️ Matikan AI"
+    } else {
+        "▶️ Aktifkan AI"
+    };
+
+    json!({
+        "embeds": [{
+            "title": "🤖 Menu AI Chat (Music-Aware)",
+            "color": color,
+            "description": description,
+            "fields": [
+                {
+                    "name": "📡 Status & Model",
+                    "value": format!(
+                        "{status_label}\nProvider: `{}` • Model: `{}`",
+                        state.config.ai.provider_name,
+                        state.ai_model()
+                    ),
+                    "inline": false
+                },
+                {
+                    "name": "🧠 Memori Percakapan",
+                    "value": format!(
+                        "Channel ini: `{ch_msgs}` pesan\nTotal aktif: `{total_msgs}` pesan (`{total_channels}` channel)"
+                    ),
+                    "inline": true
+                },
+                {
+                    "name": "💬 Channel AI Khusus",
+                    "value": dedicated_ch,
+                    "inline": true
+                }
+            ],
+            "footer": { "text": "Gunakan /ai, /ask, /ai-reset • Konfigurasi lengkap di Web Dashboard" }
+        }],
+        "components": [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 1,
+                        "label": "💬 Tanya AI",
+                        "custom_id": "ai:ask_modal",
+                        "disabled": !ai::is_ready(state)
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🧹 Reset Memori Channel",
+                        "custom_id": "ai:clear_channel",
+                        "disabled": !has_key
+                    },
+                    {
+                        "type": 2,
+                        "style": if ai_enabled { 4 } else { 3 },
+                        "label": toggle_label,
+                        "custom_id": "ai:toggle",
+                        "disabled": !has_key
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🔃 Refresh",
+                        "custom_id": "ai:refresh"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "📖 Menu",
+                        "custom_id": "menu:page:0"
+                    }
+                ]
+            }
+        ]
+    })
+}
+
+pub fn build_ai_ask_modal() -> Value {
+    json!({
+        "custom_id": "ai:ask_submit",
+        "title": "🤖 Tanya AI Chat Kei",
+        "components": [
+            {
+                "type": 1,
+                "components": [{
+                    "type": 4,
+                    "custom_id": "prompt",
+                    "label": "Pertanyaan atau obrolan untuk Kei AI",
+                    "style": 2,
+                    "min_length": 1,
+                    "max_length": 1800,
+                    "placeholder": "Contoh: Rekomendasiin lagu chill yang mirip sama lagu sekarang dong...",
+                    "required": true
+                }]
+            }
+        ]
+    })
+}
+
+pub fn build_ai_notice_card(state: &AppState) -> Value {
+    let notice = match ai::ready_state(state) {
+        AiReadyState::NoApiKey => ai::AI_DEV_NOTICE,
+        AiReadyState::Disabled => ai::AI_DISABLED_NOTICE,
+        AiReadyState::Ready => "🟢 AI Chat aktif! Gunakan `/ask`, `/ai`, atau tag `@Bot <pesan>`.",
+    };
+    json!({
+        "embeds": [{
+            "title": "🤖 AI Chat",
+            "color": 0xF1C40Fu32,
+            "description": format!("{notice}\n\nKlik tombol di bawah untuk membuka Menu AI atau menu Voice / Music Bot.")
+        }],
+        "components": [{
+            "type": 1,
+            "components": [
+                { "type": 2, "style": 1, "label": "🤖 Menu AI", "custom_id": "ai:refresh" },
+                { "type": 2, "style": 2, "label": "📖 Semua Menu", "custom_id": "menu:page:0" },
+                { "type": 2, "style": 2, "label": "🎛️ Voice", "custom_id": "voice:refresh" },
+                { "type": 2, "style": 2, "label": "🎵 Music", "custom_id": "mp:refresh" }
+            ]
+        }]
+    })
+}
+
+async fn run_deferred_ai_reply(
+    http: &Client,
+    state: &Arc<AppState>,
+    interaction: &Value,
+    id: &str,
+    token: &str,
+    user_id: Option<u64>,
+    username: &str,
+    prompt: &str,
+) {
+    match ai::ready_state(state) {
+        AiReadyState::NoApiKey => {
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({
+                    "type": 4,
+                    "data": { "content": ai::AI_DEV_NOTICE, "flags": 64 }
+                }),
+            )
+            .await;
+            return;
+        }
+        AiReadyState::Disabled => {
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({
+                    "type": 4,
+                    "data": { "content": ai::AI_DISABLED_NOTICE, "flags": 64 }
+                }),
+            )
+            .await;
+            return;
+        }
+        AiReadyState::Ready => {}
+    }
+
+    let _ = send_interaction_callback(http, id, token, json!({ "type": 5 })).await;
+    let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
+    let channel_str = interaction
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .unwrap_or("0");
+    let ch_u64 = channel_str.parse::<u64>().unwrap_or(0);
+
+    match ai::chat(http, state, ch_u64, user_id, username, prompt).await {
+        Ok(reply) => {
+            let chunks = ai::split_discord_chunks(&reply, 1950);
+            if let Some(first) = chunks.first() {
+                let _ = edit_original_interaction(
+                    http,
+                    app_id,
+                    token,
+                    json!({ "content": first }),
+                )
+                .await;
+            }
+            for extra in chunks.iter().skip(1) {
+                send_channel_reply(http, state, channel_str, None, json!({ "content": extra }))
+                    .await;
+            }
+        }
+        Err(err) => {
+            let safe_err: String = err.chars().take(1900).collect();
+            let _ = edit_original_interaction(
+                http,
+                app_id,
+                token,
+                json!({ "content": safe_err }),
+            )
+            .await;
+        }
+    }
+}
+
+pub async fn handle_ai_menu_slash(
+    http: &Client,
+    state: &Arc<AppState>,
+    interaction: &Value,
+    id: &str,
+    token: &str,
+) {
+    let ch_u64 = interaction
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let payload = json!({
+        "type": 4,
+        "data": build_ai_panel(state, ch_u64, None)
+    });
+    if let Err(err) = send_interaction_callback(http, id, token, payload).await {
+        state.log_err(format!("[Discord UI] {err}"));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_ai_ask_slash(
+    http: &Client,
+    state: &Arc<AppState>,
+    interaction: &Value,
+    id: &str,
+    token: &str,
+    user_id: Option<u64>,
+    username: &str,
+) {
+    let prompt = interaction
+        .pointer("/data/options/0/value")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    run_deferred_ai_reply(http, state, interaction, id, token, user_id, username, &prompt).await;
+}
+
+pub async fn handle_ai_reset_slash(
+    http: &Client,
+    state: &Arc<AppState>,
+    interaction: &Value,
+    id: &str,
+    token: &str,
+) {
+    if matches!(ai::ready_state(state), AiReadyState::NoApiKey) {
+        let _ = send_interaction_callback(
+            http,
+            id,
+            token,
+            json!({
+                "type": 4,
+                "data": { "content": ai::AI_DEV_NOTICE, "flags": 64 }
+            }),
+        )
+        .await;
+        return;
+    }
+    let ch_u64 = interaction
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let cleared = state.clear_ai_memory_channel(ch_u64);
+    let msg = if cleared > 0 {
+        format!("🧹 Memori percakapan AI di channel ini dibersihkan (**{cleared} pesan** dihapus).")
+    } else {
+        "⚪ Memori percakapan AI di channel ini memang sudah kosong.".to_string()
+    };
+    let _ = send_interaction_callback(
+        http,
+        id,
+        token,
+        json!({ "type": 4, "data": { "content": msg } }),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_ai_component(
+    http: &Client,
+    state: &Arc<AppState>,
+    interaction: &Value,
+    id: &str,
+    token: &str,
+    username: &str,
+    custom_id: &str,
+) {
+    let ch_u64 = interaction
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    match custom_id {
+        "ai:ask_modal" => {
+            if !ai::is_ready(state) {
+                let notice = match ai::ready_state(state) {
+                    AiReadyState::NoApiKey => ai::AI_DEV_NOTICE,
+                    AiReadyState::Disabled => ai::AI_DISABLED_NOTICE,
+                    AiReadyState::Ready => "",
+                };
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({ "type": 4, "data": { "content": notice, "flags": 64 } }),
+                )
+                .await;
+                return;
+            }
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 9, "data": build_ai_ask_modal() }),
+            )
+            .await;
+        }
+        "ai:clear_channel" => {
+            let cleared = state.clear_ai_memory_channel(ch_u64);
+            let notice = if cleared > 0 {
+                format!("Memori AI channel ini dibersihkan ({cleared} pesan dihapus) oleh {username}.")
+            } else {
+                "Memori AI channel ini memang sudah kosong.".to_string()
+            };
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 7, "data": build_ai_panel(state, ch_u64, Some(&notice)) }),
+            )
+            .await;
+        }
+        "ai:toggle" => {
+            if !user_is_owner_or_admin(state, interaction) {
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({
+                        "type": 4,
+                        "data": {
+                            "content": "🔒 Hanya Owner Bot / Server Administrator yang boleh menyalakan atau mematikan AI Chat.",
+                            "flags": 64
+                        }
+                    }),
+                )
+                .await;
+                return;
+            }
+            if state.config.ai.api_key.is_none() {
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({ "type": 4, "data": { "content": ai::AI_DEV_NOTICE, "flags": 64 } }),
+                )
+                .await;
+                return;
+            }
+            let next = state.set_ai_enabled(!state.is_ai_enabled());
+            state.log(format!(
+                "[Discord:{username}] AI Chat: {}",
+                if next { "ON" } else { "OFF" }
+            ));
+            let notice = format!(
+                "AI Chat sekarang: {}.",
+                if next { "Aktif" } else { "Dimatikan" }
+            );
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 7, "data": build_ai_panel(state, ch_u64, Some(&notice)) }),
+            )
+            .await;
+        }
+        "ai:refresh" => {
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 7, "data": build_ai_panel(state, ch_u64, None) }),
+            )
+            .await;
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_ai_modal(
+    http: &Client,
+    state: &Arc<AppState>,
+    interaction: &Value,
+    id: &str,
+    token: &str,
+    user_id: Option<u64>,
+    username: &str,
+    prompt: &str,
+) {
+    run_deferred_ai_reply(
+        http,
+        state,
+        interaction,
+        id,
+        token,
+        user_id,
+        username,
+        prompt.trim(),
+    )
+    .await;
+}
+
+async fn send_ai_channel_chat(
+    http: &Client,
+    state: &Arc<AppState>,
+    channel_id: &str,
+    channel_id_u64: u64,
+    message_id: Option<&str>,
+    author_id: Option<u64>,
+    author_name: &str,
+    prompt: &str,
+) {
+    if ai::is_ready(state) {
+        ai::send_typing(http, state, channel_id).await;
+    }
+    match ai::chat(http, state, channel_id_u64, author_id, author_name, prompt).await {
+        Ok(reply) => {
+            let chunks = ai::split_discord_chunks(&reply, 1950);
+            for (idx, chunk) in chunks.iter().enumerate() {
+                send_channel_reply(
+                    http,
+                    state,
+                    channel_id,
+                    if idx == 0 { message_id } else { None },
+                    json!({ "content": chunk }),
+                )
+                .await;
+            }
+        }
+        Err(err) => {
+            let safe_err: String = err.chars().take(1900).collect();
+            send_channel_reply(
+                http,
+                state,
+                channel_id,
+                message_id,
+                json!({ "content": safe_err }),
+            )
+            .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_ai_non_mention(
+    http: &Client,
+    state: &Arc<AppState>,
+    msg: &Value,
+    channel_id: &str,
+    channel_id_u64: u64,
+    content: &str,
+    bot_id_str: &str,
+) {
+    let is_dedicated_ai_channel = state.ai_channel_id() == Some(channel_id_u64);
+    let is_reply_to_bot = msg
+        .pointer("/referenced_message/author/id")
+        .and_then(Value::as_str)
+        == Some(bot_id_str);
+
+    if !(is_dedicated_ai_channel || is_reply_to_bot) || !ai::is_ready(state) {
+        return;
+    }
+
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return;
+    }
+    let message_id = msg.get("id").and_then(Value::as_str);
+    let author_id = msg
+        .pointer("/author/id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+    let author_name = msg
+        .pointer("/author/username")
+        .and_then(Value::as_str)
+        .unwrap_or("User");
+
+    send_ai_channel_chat(
+        http,
+        state,
+        channel_id,
+        channel_id_u64,
+        message_id,
+        author_id,
+        author_name,
+        trimmed,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_ai_mention(
+    http: &Client,
+    state: &Arc<AppState>,
+    channel_id: &str,
+    channel_id_u64: u64,
+    message_id: Option<&str>,
+    author_id: Option<u64>,
+    author_name: &str,
+    cleaned: &str,
+    cleaned_lower: &str,
+) -> bool {
+    if matches!(cleaned_lower, "ai" | "aimenu" | "ai-menu" | "chat") {
+        send_channel_reply(
+            http,
+            state,
+            channel_id,
+            message_id,
+            build_ai_panel(state, channel_id_u64, None),
+        )
+        .await;
+        return true;
+    }
+
+    if matches!(cleaned_lower, "ai-reset" | "resetai" | "clearai") {
+        if matches!(ai::ready_state(state), AiReadyState::NoApiKey) {
+            send_channel_reply(
+                http,
+                state,
+                channel_id,
+                message_id,
+                json!({ "content": ai::AI_DEV_NOTICE }),
+            )
+            .await;
+            return true;
+        }
+        let cleared = state.clear_ai_memory_channel(channel_id_u64);
+        let msg_txt = if cleared > 0 {
+            format!("🧹 Memori percakapan AI di channel ini dibersihkan (**{cleared} pesan** dihapus).")
+        } else {
+            "⚪ Memori percakapan AI di channel ini sudah kosong.".to_string()
+        };
+        send_channel_reply(
+            http,
+            state,
+            channel_id,
+            message_id,
+            json!({ "content": msg_txt }),
+        )
+        .await;
+        return true;
+    }
+
+    if let Some(rest) = cleaned
+        .strip_prefix("ask ")
+        .or_else(|| cleaned.strip_prefix("Ask "))
+        .or_else(|| cleaned.strip_prefix("ASK "))
+        .or_else(|| cleaned.strip_prefix("ai "))
+        .or_else(|| cleaned.strip_prefix("AI "))
+    {
+        let prompt = rest.trim();
+        send_ai_channel_chat(
+            http,
+            state,
+            channel_id,
+            channel_id_u64,
+            message_id,
+            author_id,
+            author_name,
+            prompt,
+        )
+        .await;
+        return true;
+    }
+
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_ai_freeform_mention(
+    http: &Client,
+    state: &Arc<AppState>,
+    channel_id: &str,
+    channel_id_u64: u64,
+    message_id: Option<&str>,
+    author_id: Option<u64>,
+    author_name: &str,
+    cleaned: &str,
+) {
+    match ai::ready_state(state) {
+        AiReadyState::Ready => {
+            send_ai_channel_chat(
+                http,
+                state,
+                channel_id,
+                channel_id_u64,
+                message_id,
+                author_id,
+                author_name,
+                cleaned,
+            )
+            .await;
+        }
+        AiReadyState::NoApiKey | AiReadyState::Disabled => {
+            send_channel_reply(
+                http,
+                state,
+                channel_id,
+                message_id,
+                build_ai_notice_card(state),
+            )
+            .await;
+        }
+    }
+}

@@ -406,35 +406,41 @@ fn load_ai_config() -> Result<AiConfig, String> {
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty());
 
-    let (provider_name, base_url) = if let Some(b) = custom_base {
+    let (provider_name, base_url, provider_default_model) = if let Some(b) = custom_base {
         let endpoint = if b.ends_with("/chat/completions") {
             b
         } else {
             format!("{b}/chat/completions")
         };
-        let label = if endpoint.contains("generativelanguage.googleapis.com") {
-            "Google Gemini"
+        let (label, fallback_model) = if endpoint.contains("kamihub.my.id") {
+            ("KamiHub", "kamihub/hy4-flash")
+        } else if endpoint.contains("generativelanguage.googleapis.com") {
+            ("Google Gemini", "gemini-2.5-flash")
         } else if endpoint.contains("groq.com") {
-            "Groq"
+            ("Groq", "llama-3.3-70b-versatile")
         } else if endpoint.contains("openrouter.ai") {
-            "OpenRouter"
+            ("OpenRouter", "meta-llama/llama-3.3-70b-instruct:free")
         } else if endpoint.contains("deepseek.com") {
-            "DeepSeek"
+            ("DeepSeek", "deepseek-chat")
         } else if endpoint.contains("openai.com") {
-            "OpenAI"
+            ("OpenAI", "gpt-4o-mini")
         } else {
-            "Custom OpenAI-Compatible"
+            ("Custom OpenAI-Compatible", default_model)
         };
-        (label.to_string(), endpoint)
+        (label.to_string(), endpoint, fallback_model)
     } else {
-        (default_provider.to_string(), default_base.to_string())
+        (
+            default_provider.to_string(),
+            default_base.to_string(),
+            default_model,
+        )
     };
 
     let model = env::var("AI_MODEL")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_model.to_string());
+        .unwrap_or_else(|| provider_default_model.to_string());
 
     let system_prompt = env::var("AI_SYSTEM_PROMPT")
         .ok()
