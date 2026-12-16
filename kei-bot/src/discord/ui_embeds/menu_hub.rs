@@ -169,7 +169,7 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                 {
                     "name": "🤖 AI Chat, Media & Direct Message (DM)",
                     "value": format!(
-                        "> `/ai` atau `@{bot_name} ai` — Buka **Menu AI Chat** *(status, token usage, toggle AI & DM)*\n> `/ask <pertanyaan>` • `/ai-reset` — Ngobrol AI, baca gambar/stiker/GIF, atau hapus memori\n> `/gif <query>` • `/image <query> [source]` — Cari & kirim GIF (Tenor) atau gambar (Pinterest / Web)\n> Shortcut tag/DM: `@{bot_name} gif ...` • `pinterest ...` • `image ...` • chat DM langsung *(Status: {})*",
+                        "> `/ai` atau `@{bot_name} ai` — Buka **Menu AI Chat** *(status, token usage, toggle AI & DM)*\n> `/ai-voice` atau `@{bot_name} voiceai` — Menu **Voice AI** *(🚧 Dalam Pengembangan)*\n> `/ask <pertanyaan>` • `/ai-reset` — Ngobrol AI, baca gambar/stiker/GIF, atau hapus memori\n> `/gif <query>` • `/image <query> [source]` — Cari & kirim GIF (Tenor) atau gambar (Pinterest / Web)\n> Shortcut tag/DM: `@{bot_name} gif ...` • `pinterest ...` • `image ...` • chat DM langsung *(Status: {})*",
                         crate::ai::status_summary(state).1
                     ),
                     "inline": false

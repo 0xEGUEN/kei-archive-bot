@@ -12,7 +12,10 @@ use serde_json::{json, Value};
 use crate::{
     discord::{
         admin::{handle_admin_component, handle_admin_slash, handle_setavatar_slash},
-        ai::{handle_ai_component, handle_ai_menu_slash, handle_ai_ask_slash, handle_ai_reset_slash},
+        ai::{
+            handle_ai_ask_slash, handle_ai_component, handle_ai_menu_slash,
+            handle_ai_reset_slash, handle_ai_voice_slash,
+        },
         media_cmd::{handle_media_component, handle_media_slash},
         moderation::{handle_mod_component, handle_mod_slash, is_mod_slash_command},
         rest::{send_interaction_callback, user_can_control_interaction},
@@ -116,6 +119,7 @@ async fn handle_slash_command(
             handle_ai_ask_slash(http, state, interaction, id, token, user_id, &username).await;
         }
         "ai-reset" => handle_ai_reset_slash(http, state, interaction, id, token).await,
+        "ai-voice" => handle_ai_voice_slash(http, state, id, token).await,
         "gif" | "image" => {
             handle_media_slash(http, state, interaction, id, token, &username, name).await;
         }

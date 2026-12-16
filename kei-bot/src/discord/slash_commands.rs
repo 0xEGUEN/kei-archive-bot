@@ -218,6 +218,11 @@ pub fn guild_commands_schema() -> Value {
             "type": 1
         },
         {
+            "name": "ai-voice",
+            "description": "[Dev] Buka menu & toggle Voice AI Chat di Voice Channel (Dalam Pengembangan)",
+            "type": 1
+        },
+        {
             "name": "gif",
             "description": "Cari dan kirim GIF dari Tenor / fallback anime GIF",
             "type": 1,
@@ -525,7 +530,7 @@ pub async fn register_guild_commands(
     match put_json_with_retry(http, &state.config.token, &url, &body).await {
         Ok(resp) if resp.status().is_success() => {
             state.log(format!(
-                "[Discord UI] Synced all 31 slash commands on guild {guild_id}."
+                "[Discord UI] Synced all 32 slash commands on guild {guild_id}."
             ));
         }
         Ok(resp) => {

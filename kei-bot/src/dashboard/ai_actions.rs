@@ -29,6 +29,7 @@ pub fn build_ai_json(state: &AppState) -> Value {
     json!({
         "has_api_key": state.config.ai.api_key.is_some(),
         "enabled": state.is_ai_enabled(),
+        "voice_enabled": state.is_ai_voice_enabled(),
         "dm_enabled": state.is_dm_enabled(),
         "status_kind": ai_status_kind,
         "status_label": ai_status_label,
@@ -94,6 +95,17 @@ pub fn handle_action(
             Some(Ok(format!(
                 "Mode Direct Message (DM) sekarang: {}.",
                 if next { "ON (Aktif)" } else { "OFF (Dimatikan)" }
+            )))
+        }
+        "ai_voice_toggle" => {
+            let next = state.toggle_ai_voice_enabled();
+            state.log(format!(
+                "[Web UI] AI Voice (Dev): {}",
+                if next { "ON" } else { "OFF" }
+            ));
+            Some(Ok(format!(
+                "🚧 Preferensi Voice AI sekarang: {} (fitur masih dalam pengembangan).",
+                if next { "Enabled (Siap)" } else { "Disabled (Off)" }
             )))
         }
         "ai_config" => {

@@ -200,6 +200,7 @@ pub struct AppState {
     pub custom_lavalink_nodes: RwLock<Vec<LavalinkNodeConfig>>,
     pub mod_warns: RwLock<HashMap<(u64, u64), Vec<crate::moderation_tools::WarnEntry>>>,
     pub ai_enabled: AtomicBool,
+    pub ai_voice_enabled: AtomicBool,
     pub ai_model: RwLock<String>,
     pub ai_system_prompt: RwLock<String>,
     pub ai_channel_id: AtomicU64,
@@ -235,6 +236,7 @@ impl AppState {
         let dm_enabled = saved.dm_enabled.unwrap_or(config.dm_enabled);
         let default_volume = saved.default_volume.unwrap_or(100);
         let ai_enabled = saved.ai_enabled.unwrap_or(config.ai.enabled);
+        let ai_voice_enabled = saved.ai_voice_enabled.unwrap_or(false);
         let ai_model = saved
             .ai_model
             .filter(|s| !s.trim().is_empty())
@@ -323,6 +325,7 @@ impl AppState {
             custom_lavalink_nodes: RwLock::new(saved.custom_lavalink_nodes),
             mod_warns: RwLock::new(crate::moderation_tools::load_warns()),
             ai_enabled: AtomicBool::new(ai_enabled),
+            ai_voice_enabled: AtomicBool::new(ai_voice_enabled),
             ai_model: RwLock::new(ai_model),
             ai_system_prompt: RwLock::new(ai_system_prompt),
             ai_channel_id: AtomicU64::new(ai_channel_id),
@@ -387,6 +390,7 @@ impl AppState {
             &p,
             &custom_nodes,
             self.is_ai_enabled(),
+            self.is_ai_voice_enabled(),
             &ai_model,
             &ai_prompt,
             self.ai_channel_id(),
@@ -402,6 +406,17 @@ impl AppState {
         self.ai_enabled.store(enabled, Ordering::Relaxed);
         self.persist_state();
         enabled
+    }
+
+    pub fn is_ai_voice_enabled(&self) -> bool {
+        self.ai_voice_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle_ai_voice_enabled(&self) -> bool {
+        let next = !self.is_ai_voice_enabled();
+        self.ai_voice_enabled.store(next, Ordering::Relaxed);
+        self.persist_state();
+        next
     }
 
     pub fn ai_model(&self) -> String {

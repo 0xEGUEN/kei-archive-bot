@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::{
     ai_allowed_mentions,
-    panel::{build_ai_ask_modal, build_ai_panel},
+    panel::{build_ai_ask_modal, build_ai_panel, build_ai_voice_panel},
 };
 use crate::{
     ai::{self, AiReadyState},
@@ -218,6 +218,21 @@ pub async fn handle_ai_menu_slash(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn handle_ai_voice_slash(
+    http: &Client,
+    state: &Arc<AppState>,
+    id: &str,
+    token: &str,
+) {
+    let payload = json!({
+        "type": 4,
+        "data": build_ai_voice_panel(state, None)
+    });
+    if let Err(err) = send_interaction_callback(http, id, token, payload).await {
+        state.log_err(format!("[Discord UI] {err}"));
+    }
+}
+
 pub async fn handle_ai_ask_slash(
     http: &Client,
     state: &Arc<AppState>,
@@ -459,6 +474,64 @@ pub async fn handle_ai_component(
                 id,
                 token,
                 json!({ "type": 7, "data": build_ai_panel(state, ch_u64, Some(&notice)) }),
+            )
+            .await;
+        }
+        "ai:voice_panel" => {
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 7, "data": build_ai_voice_panel(state, None) }),
+            )
+            .await;
+        }
+        "ai:voice_toggle" => {
+            if !user_is_owner_or_admin(state, interaction) {
+                let _ = send_interaction_callback(
+                    http,
+                    id,
+                    token,
+                    json!({
+                        "type": 4,
+                        "data": {
+                            "content": "🔒 Hanya Owner Bot / Server Administrator yang boleh mengubah pengaturan Voice AI.",
+                            "flags": 64
+                        }
+                    }),
+                )
+                .await;
+                return;
+            }
+            let next = state.toggle_ai_voice_enabled();
+            state.log(format!(
+                "[Discord:{username}] AI Voice (Dev): {}",
+                if next { "ON" } else { "OFF" }
+            ));
+            let notice = format!(
+                "Preferensi Voice AI sekarang: {} (fitur suara VC masih dalam pengembangan).",
+                if next { "ON (Enabled)" } else { "OFF (Disabled)" }
+            );
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 7, "data": build_ai_voice_panel(state, Some(&notice)) }),
+            )
+            .await;
+        }
+        "ai:voice_status" => {
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({
+                    "type": 4,
+                    "data": {
+                        "content": ai::AI_VOICE_DEV_NOTICE,
+                        "flags": 64
+                    }
+                }),
             )
             .await;
         }

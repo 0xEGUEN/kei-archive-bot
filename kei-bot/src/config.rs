@@ -124,6 +124,7 @@ pub struct SavedState {
     pub activity_text: Option<String>,
     pub custom_lavalink_nodes: Vec<LavalinkNodeConfig>,
     pub ai_enabled: Option<bool>,
+    pub ai_voice_enabled: Option<bool>,
     pub ai_model: Option<String>,
     pub ai_system_prompt: Option<String>,
     pub ai_channel_id: Option<u64>,
@@ -210,6 +211,7 @@ pub fn load_saved_state() -> SavedState {
             .map(String::from),
         custom_lavalink_nodes,
         ai_enabled: val.get("ai_enabled").and_then(Value::as_bool),
+        ai_voice_enabled: val.get("ai_voice_enabled").and_then(Value::as_bool),
         ai_model: val
             .get("ai_model")
             .and_then(Value::as_str)
@@ -258,6 +260,7 @@ pub fn write_saved_state(
     presence: &PresenceConfig,
     custom_nodes: &[LavalinkNodeConfig],
     ai_enabled: bool,
+    ai_voice_enabled: bool,
     ai_model: &str,
     ai_system_prompt: &str,
     ai_channel_id: Option<u64>,
@@ -290,6 +293,7 @@ pub fn write_saved_state(
         "activity_text": presence.activity_text,
         "custom_lavalink_nodes": nodes_json,
         "ai_enabled": ai_enabled,
+        "ai_voice_enabled": ai_voice_enabled,
         "ai_model": ai_model,
         "ai_system_prompt": ai_system_prompt,
         "ai_channel_id": ai_channel_id.map(|v| v.to_string()),

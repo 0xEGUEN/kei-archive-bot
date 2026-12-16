@@ -47,6 +47,12 @@ function renderAiStatus(ai) {
       btnDmToggle.textContent = dmOn ? "💬 DM Bot: Aktif" : "💬 DM Bot: Dimatikan";
       btnDmToggle.className = "sm " + (dmOn ? "success" : "");
     }
+    const btnAiVoiceToggle = document.getElementById("btnAiVoiceToggle");
+    if (btnAiVoiceToggle) {
+      const voiceOn = !!ai.voice_enabled;
+      btnAiVoiceToggle.textContent = voiceOn ? "🚧 Voice AI (Dev): ON" : "🚧 Voice AI (Dev): OFF";
+      btnAiVoiceToggle.className = "sm " + (voiceOn ? "success" : "");
+    }
     const aiUsage = ai.usage || {};
     const usedTotal = Number(aiUsage.total_tokens || 0);
     const usedIn = Number(aiUsage.prompt_tokens || 0);

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::{
     ai_allowed_mentions,
-    panel::{build_ai_notice_card, build_ai_panel},
+    panel::{build_ai_notice_card, build_ai_panel, build_ai_voice_panel},
 };
 use crate::{
     ai::{self, AiReadyState},
@@ -376,6 +376,21 @@ pub async fn handle_ai_mention(
             channel_id,
             message_id,
             build_ai_panel(state, channel_id_u64, None),
+        )
+        .await;
+        return true;
+    }
+
+    if matches!(
+        cleaned_lower,
+        "voiceai" | "voice-ai" | "aivoice" | "ai-voice"
+    ) {
+        send_channel_reply(
+            http,
+            state,
+            channel_id,
+            message_id,
+            build_ai_voice_panel(state, None),
         )
         .await;
         return true;

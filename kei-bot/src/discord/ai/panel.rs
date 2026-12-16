@@ -13,6 +13,7 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
     let has_key = state.config.ai.api_key.is_some();
     let ai_enabled = state.is_ai_enabled();
     let dm_enabled = state.is_dm_enabled();
+    let voice_ai_enabled = state.is_ai_voice_enabled();
     let dedicated_ch = state
         .ai_channel_id()
         .map(|id| format!("<#{id}>"))
@@ -21,6 +22,11 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
         "🟢 **ON** *(Balas DM otomatis)*"
     } else {
         "⏸️ **OFF** *(DM diabaikan)*"
+    };
+    let voice_ai_label = if voice_ai_enabled {
+        "🚧 **ON (Dev)**"
+    } else {
+        "🚧 **OFF (Dev)**"
     };
     let bot_name = state
         .bot_username
@@ -131,8 +137,8 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
                     "inline": true
                 },
                 {
-                    "name": "💬 Channel AI & Mode DM",
-                    "value": format!("{dedicated_ch}\nDM Bot: {dm_label}"),
+                    "name": "💬 Channel AI, DM & Voice AI",
+                    "value": format!("{dedicated_ch}\nDM Bot: {dm_label} • Voice AI: {voice_ai_label}"),
                     "inline": true
                 }
             ],
@@ -199,6 +205,105 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
                         "style": if dm_enabled { 3 } else { 2 },
                         "label": if dm_enabled { "💬 DM: ON" } else { "💬 DM: OFF" },
                         "custom_id": "ai:dm_toggle"
+                    },
+                    {
+                        "type": 2,
+                        "style": if voice_ai_enabled { 3 } else { 2 },
+                        "label": if voice_ai_enabled { "🗣️ Voice AI: ON (Dev)" } else { "🗣️ Voice AI (Dev)" },
+                        "custom_id": "ai:voice_panel"
+                    }
+                ]
+            }
+        ]
+    })
+}
+
+pub fn build_ai_voice_panel(state: &AppState, notice: Option<&str>) -> Value {
+    let voice_ai_enabled = state.is_ai_voice_enabled();
+    let vc_status = match state.channel_id() {
+        Some(ch) => format!("🟢 Terhubung / Target: <#{ch}>"),
+        None => "⚪ Standby *(belum masuk voice channel)*".to_string(),
+    };
+    let toggle_state = if voice_ai_enabled {
+        "🟢 **ENABLED** *(Menunggu rilis TTS/STT)*"
+    } else {
+        "⏸️ **DISABLED** *(Mati)*"
+    };
+    let (description, color) = match notice {
+        Some(msg) => (
+            format!(
+                "✅ **{msg}**\n\n{}\n\n• **Tahap 1 (TTS Output):** Balasan AI dibacakan ke Voice Channel.\n• **Tahap 2 (STT + DAVE E2EE):** Dengar suara member di VC untuk ngobrol dua arah.",
+                ai::AI_VOICE_DEV_NOTICE
+            ),
+            0x2ECC71u32,
+        ),
+        None => (
+            format!(
+                "{}\n\n• **Tahap 1 (TTS Output):** Balasan AI dibacakan ke Voice Channel.\n• **Tahap 2 (STT + DAVE E2EE):** Dengar suara member di VC untuk ngobrol dua arah.\n\n*Toggle di bawah menyimpan preferensi aktivasi Voice AI — audio TTS belum dikirim ke VC sampai pipeline suara selesai dibangun.*",
+                ai::AI_VOICE_DEV_NOTICE
+            ),
+            0xF1C40Fu32,
+        ),
+    };
+
+    json!({
+        "embeds": [{
+            "author": bot_author(state, "VOICE AI COMPANION • IN DEVELOPMENT"),
+            "title": "🚧 Menu Voice AI Chat (Dalam Pengembangan)",
+            "color": color,
+            "description": description,
+            "fields": [
+                {
+                    "name": "🛠️ Status Fitur",
+                    "value": "🚧 **In Development** *(Preview Menu)*",
+                    "inline": true
+                },
+                {
+                    "name": "🎛️ Preferensi Voice AI",
+                    "value": toggle_state,
+                    "inline": true
+                },
+                {
+                    "name": "🎧 Status Voice Channel",
+                    "value": vc_status,
+                    "inline": false
+                }
+            ],
+            "footer": { "text": "Gunakan /ai-voice, @Bot voiceai, atau Web Dashboard → Admin & Status" }
+        }],
+        "components": [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": if voice_ai_enabled { 4 } else { 3 },
+                        "label": if voice_ai_enabled { "⏸️ Disable Voice AI (Dev)" } else { "▶️ Enable Voice AI (Dev)" },
+                        "custom_id": "ai:voice_toggle"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🚧 Cek Status Pipeline",
+                        "custom_id": "ai:voice_status"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🤖 Menu AI",
+                        "custom_id": "ai:refresh"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🎛️ Voice Panel",
+                        "custom_id": "voice:refresh"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "📖 Menu",
+                        "custom_id": "menu:page:0"
                     }
                 ]
             }

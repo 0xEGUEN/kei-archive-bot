@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 pub use interactions::{
     handle_ai_ask_slash, handle_ai_component, handle_ai_menu_slash, handle_ai_modal,
-    handle_ai_reset_slash,
+    handle_ai_reset_slash, handle_ai_voice_slash,
 };
 pub use messages::{
     display_name_from_msg, handle_ai_dm_message, handle_ai_freeform_mention, handle_ai_mention,
