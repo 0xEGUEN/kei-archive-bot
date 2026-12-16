@@ -402,6 +402,28 @@ pub fn guild_commands_schema() -> Value {
             ]
         },
         {
+            "name": "purge",
+            "description": "[Mod] Hapus sejumlah pesan terakhir di channel ini (1-100)",
+            "type": 1,
+            "default_member_permissions": "8192",
+            "options": [
+                {
+                    "name": "jumlah",
+                    "description": "Jumlah pesan yang akan dihapus (1-100)",
+                    "type": 4,
+                    "min_value": 1,
+                    "max_value": 100,
+                    "required": true
+                },
+                {
+                    "name": "user",
+                    "description": "Opsional: hanya hapus pesan dari member ini",
+                    "type": 6,
+                    "required": false
+                }
+            ]
+        },
+        {
             "name": "node",
             "description": "Cek status server audio Lavalink & pindah/tambah node",
             "type": 1
@@ -477,7 +499,7 @@ pub async fn register_guild_commands(
     match put_json_with_retry(http, &state.config.token, &url, &body).await {
         Ok(resp) if resp.status().is_success() => {
             state.log(format!(
-                "[Discord UI] Synced all 29 slash commands on guild {guild_id}."
+                "[Discord UI] Synced all 30 slash commands on guild {guild_id}."
             ));
         }
         Ok(resp) => {

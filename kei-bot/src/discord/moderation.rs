@@ -4,7 +4,10 @@ use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::{
-    discord::rest::send_interaction_callback,
+    discord::rest::{
+        bulk_delete_messages, edit_original_interaction, fetch_recent_messages,
+        send_interaction_callback, user_can_manage_messages_interaction, PERM_MANAGE_MESSAGES,
+    },
     moderation_tools::{self, WarnEntry},
     state::AppState,
 };
@@ -230,7 +233,7 @@ fn build_warnings_panel(
 pub fn is_mod_slash_command(name: &str) -> bool {
     matches!(
         name,
-        "kick" | "ban" | "unban" | "timeout" | "untimeout" | "warn" | "warnings"
+        "kick" | "ban" | "unban" | "timeout" | "untimeout" | "warn" | "warnings" | "purge"
     )
 }
 
@@ -575,6 +578,81 @@ pub async fn handle_mod_slash(
                     "type": 4,
                     "data": build_warnings_panel(gid, target_id, &target_label, &warns, None)
                 }),
+            )
+            .await;
+        }
+        "purge" => {
+            let _ = PERM_MANAGE_MESSAGES;
+            if !user_can_manage_messages_interaction(state, Some(gid), interaction) {
+                reply_ephemeral(http, id, token, "🔒 Kamu perlu izin **Manage Messages** atau **Administrator** untuk menghapus pesan.").await;
+                return;
+            }
+            let Some(channel_id) = interaction
+                .get("channel_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                reply_ephemeral(http, id, token, "❌ Channel tidak ditemukan.").await;
+                return;
+            };
+            let count = get_option_i64(interaction, "jumlah")
+                .unwrap_or(5)
+                .clamp(1, 100) as usize;
+            let filter_uid = get_option_str(interaction, "user").and_then(|s| s.parse::<u64>().ok());
+
+            let _ = send_interaction_callback(
+                http,
+                id,
+                token,
+                json!({ "type": 5, "data": { "flags": 64 } }),
+            )
+            .await;
+            let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
+            let fetch_limit: u8 = if filter_uid.is_some() { 100 } else { count as u8 };
+
+            let msg_text = match fetch_recent_messages(http, state, channel_id, fetch_limit, None).await {
+                Ok(msgs) => {
+                    let ids: Vec<u64> = msgs
+                        .iter()
+                        .filter(|m| {
+                            filter_uid.is_none()
+                                || m.pointer("/author/id")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| s.parse::<u64>().ok())
+                                    == filter_uid
+                        })
+                        .filter_map(|m| m.get("id").and_then(Value::as_str)?.parse::<u64>().ok())
+                        .take(count)
+                        .collect();
+                    match bulk_delete_messages(http, state, channel_id, &ids).await {
+                        Ok((0, skipped)) if skipped > 0 => {
+                            "⚠️ Tidak ada pesan yang dihapus (semuanya lebih dari 14 hari).".to_string()
+                        }
+                        Ok((0, _)) => "⚪ Tidak ada pesan yang cocok untuk dihapus.".to_string(),
+                        Ok((deleted, skipped)) => {
+                            let target_note = filter_uid
+                                .map(|uid| format!(" dari <@{uid}>"))
+                                .unwrap_or_default();
+                            state.log(format!(
+                                "[Mod] {username} purged {deleted} messages in ch={channel_id}"
+                            ));
+                            let old_note = if skipped > 0 {
+                                format!(" *({skipped} pesan >14 hari dilewati)*")
+                            } else {
+                                String::new()
+                            };
+                            format!("🧹 Berhasil menghapus **{deleted} pesan**{target_note}.{old_note}")
+                        }
+                        Err(err) => err,
+                    }
+                }
+                Err(err) => err,
+            };
+            let _ = edit_original_interaction(
+                http,
+                app_id,
+                token,
+                json!({ "content": msg_text, "allowed_mentions": { "parse": [] } }),
             )
             .await;
         }

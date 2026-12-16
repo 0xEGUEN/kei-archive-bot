@@ -511,7 +511,7 @@ fn build_system_prompt(state: &AppState, channel_id: u64, ctx: &AiActionContext)
         ));
     }
     extras.push(
-        "Kamu berjalan di Discord dan BISA men-tag / mention user langsung dengan menulis format persis <@USER_ID> (contoh: <@123456789>). Kalau user minta di-tag atau menyuruhmu men-tag seseorang dari daftar di atas, langsung pakai <@USER_ID>—jangan bilang kamu tidak bisa tag/ping. Dilarang memakai @everyone, @here, atau mention role."
+        "Kamu berjalan di Discord dan BISA men-tag / mention user langsung dengan menulis format persis <@USER_ID> (contoh: <@123456789>). Kalau user minta di-tag atau menyuruhmu men-tag seseorang dari daftar di atas, langsung pakai <@USER_ID>—jangan bilang kamu tidak bisa tag/ping. Jika ID seseorang belum ada di daftar di atas, JANGAN mengarang placeholder seperti `<@USER_ID>` atau `<@ID_NAMA>`; sebut saja namanya biasa atau minta user mention langsung orangnya. Dilarang memakai @everyone, @here, atau mention role."
             .to_string(),
     );
     extras.push(
@@ -519,6 +519,7 @@ fn build_system_prompt(state: &AppState, channel_id: u64, ctx: &AiActionContext)
             .to_string(),
     );
     extras.push(ai_actions::build_media_actions_prompt_block());
+    extras.push(ai_actions::build_message_actions_prompt_block(ctx));
     if ctx.allow_actions {
         extras.push(ai_actions::build_actions_prompt_block(state, ctx.guild_id));
     } else {

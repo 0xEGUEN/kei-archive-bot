@@ -5,7 +5,13 @@ use serde_json::Value;
 
 use crate::{
     admin_tools::format_filter_label,
-    discord::{media_cmd::build_media_card, rest::ensure_voice_for_play},
+    discord::{
+        media_cmd::build_media_card,
+        rest::{
+            bulk_delete_messages, delete_discord_message, ensure_voice_for_play,
+            fetch_recent_messages,
+        },
+    },
     media_search::{self, CachedMediaSearch},
     music,
     state::{
@@ -19,9 +25,14 @@ const MAX_ACTIONS_PER_REPLY: usize = 3;
 #[derive(Clone, Debug)]
 pub struct AiActionContext {
     pub guild_id: Option<u64>,
+    pub channel_id: u64,
+    pub trigger_message_id: Option<u64>,
+    pub reply_target_message_id: Option<u64>,
+    pub reply_target_author_id: Option<u64>,
     pub user_id: Option<u64>,
     pub username: String,
     pub can_control_voice: bool,
+    pub can_manage_messages: bool,
     pub allow_actions: bool,
 }
 
@@ -51,6 +62,8 @@ pub enum AiAction {
     Queue,
     Gif(String),
     Image { query: String, pinterest: bool },
+    DeleteReply,
+    Purge(u8),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -66,6 +79,21 @@ pub fn build_media_actions_prompt_block() -> String {
 - [[ACTION:image|kata kunci gambar]] (cari & kirim gambar dari web / Pinterest)\n\
 Aturan media: HANYA pakai tag ini jika user minta dikirimkan GIF, stiker reaksi, foto, meme, atau gambar. Jangan jelaskan atau tampilkan sintaks [[ACTION:...]] ke user."
         .to_string()
+}
+
+pub fn build_message_actions_prompt_block(ctx: &AiActionContext) -> String {
+    let mut block = "Kamu juga BISA menghapus pesan di Discord dengan menaruh tag aksi di AKHIR jawabanmu:\n\
+- [[ACTION:delete_reply]] (hapus pesan yang sedang di-reply user, atau kalau tidak me-reply pesan apa pun, hapus pesan terakhir bot sendiri di channel ini)"
+        .to_string();
+    if ctx.allow_actions && ctx.guild_id.is_some() {
+        block.push_str(
+            "\n- [[ACTION:purge|jumlah]] (hapus 1-50 pesan terakhir di channel ini sebelum pesan pemicu; khusus Admin / Manage Messages)",
+        );
+    }
+    block.push_str(
+        "\nAturan hapus pesan: Kalau user me-reply pesan atau meminta 'hapus pesannya', 'delete ini', 'hapus pesanmu', atau 'bersihin N pesan', LANGSUNG jalankan tag [[ACTION:delete_reply]] atau [[ACTION:purge|N]] dan jawab singkat (misal 'Oke, kuhapus.')—JANGAN bilang kamu tidak bisa menghapus pesan dari Discord.",
+    );
+    block
 }
 
 pub fn build_actions_prompt_block(state: &AppState, guild_id: Option<u64>) -> String {
@@ -288,6 +316,20 @@ fn parse_single_action(raw: &str) -> Option<AiAction> {
                 })
             }
         }
+        "delete" | "delete_reply" | "delete_msg" | "hapus" | "unsend" => {
+            let digits: String = arg1.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u8>() {
+                if n > 1 {
+                    return Some(AiAction::Purge(n.clamp(1, 50)));
+                }
+            }
+            Some(AiAction::DeleteReply)
+        }
+        "purge" | "clear" | "bulk_delete" | "hapus_banyak" => {
+            let digits: String = arg1.chars().filter(|c| c.is_ascii_digit()).collect();
+            let count = digits.parse::<u8>().unwrap_or(5).clamp(1, 50);
+            Some(AiAction::Purge(count))
+        }
         _ => None,
     }
 }
@@ -396,8 +438,11 @@ pub async fn execute_actions(
 
     for (idx, action) in actions.iter().cloned().enumerate() {
         let has_more = idx + 1 < actions.len();
-        let is_media_action = matches!(action, AiAction::Gif(_) | AiAction::Image { .. });
-        if !ctx.allow_actions && !is_media_action {
+        let allow_in_dm = matches!(
+            action,
+            AiAction::Gif(_) | AiAction::Image { .. } | AiAction::DeleteReply
+        );
+        if !ctx.allow_actions && !allow_in_dm {
             continue;
         }
         match action {
@@ -819,6 +864,119 @@ pub async fn execute_actions(
                     }
                 }
             }
+            AiAction::DeleteReply => {
+                if ctx.channel_id == 0 {
+                    results.push("⚠️ Channel tidak valid untuk menghapus pesan.".to_string());
+                    continue;
+                }
+                let bot_id = state.bot_id.read().ok().and_then(|g| *g);
+                let target = if let Some(tid) = ctx.reply_target_message_id {
+                    let is_bot_msg = bot_id.is_some() && ctx.reply_target_author_id == bot_id;
+                    Ok((tid, ctx.reply_target_author_id, is_bot_msg))
+                } else {
+                    match fetch_recent_messages(http, state, ctx.channel_id, 15, ctx.trigger_message_id).await {
+                        Ok(msgs) => {
+                            let found = msgs.into_iter().find_map(|m| {
+                                let mid = m.get("id").and_then(Value::as_str)?.parse::<u64>().ok()?;
+                                let aid = m.pointer("/author/id").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
+                                if bot_id.is_some() && aid == bot_id {
+                                    Some((mid, aid, true))
+                                } else {
+                                    None
+                                }
+                            });
+                            found.ok_or_else(|| "⚪ Tidak ditemukan pesan bot terbaru untuk dihapus.".to_string())
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+                let (target_msg_id, target_author_id, is_bot_msg) = match target {
+                    Ok(t) => t,
+                    Err(msg_err) => {
+                        results.push(msg_err);
+                        continue;
+                    }
+                };
+                let is_self_user_msg = ctx.user_id.is_some() && target_author_id == ctx.user_id;
+                let permitted = if is_bot_msg {
+                    true
+                } else if ctx.guild_id.is_none() {
+                    false
+                } else {
+                    ctx.can_manage_messages || is_self_user_msg
+                };
+                if !permitted {
+                    if ctx.guild_id.is_none() {
+                        results.push("⚠️ Di DM aku hanya bisa menghapus pesanku sendiri.".to_string());
+                    } else {
+                        results.push(
+                            "🔒 Kamu perlu izin **Manage Messages** atau **Administrator** untuk menghapus pesan member lain."
+                                .to_string(),
+                        );
+                    }
+                    continue;
+                }
+                match delete_discord_message(http, state, ctx.channel_id, target_msg_id).await {
+                    Ok(()) => {
+                        state.log(format!(
+                            "[AI Action] Deleted message {target_msg_id} in ch={} by {}",
+                            ctx.channel_id, ctx.username
+                        ));
+                        results.push("🗑️ Pesan dihapus.".to_string());
+                    }
+                    Err(err) => {
+                        results.push(err);
+                    }
+                }
+            }
+            AiAction::Purge(count) => {
+                if ctx.guild_id.is_none() {
+                    results.push("⚠️ Hapus banyak pesan sekaligus hanya tersedia di server.".to_string());
+                    continue;
+                }
+                if !ctx.can_manage_messages {
+                    results.push(
+                        "🔒 Kamu butuh izin **Manage Messages** atau **Administrator** untuk menghapus banyak pesan."
+                            .to_string(),
+                    );
+                    continue;
+                }
+                if ctx.channel_id == 0 {
+                    results.push("⚠️ Channel tidak valid.".to_string());
+                    continue;
+                }
+                let target_count = count.clamp(1, 50);
+                match fetch_recent_messages(http, state, ctx.channel_id, target_count, ctx.trigger_message_id).await {
+                    Ok(msgs) => {
+                        let ids: Vec<u64> = msgs
+                            .iter()
+                            .filter_map(|m| m.get("id").and_then(Value::as_str)?.parse::<u64>().ok())
+                            .collect();
+                        match bulk_delete_messages(http, state, ctx.channel_id, &ids).await {
+                            Ok((0, skipped)) if skipped > 0 => {
+                                results.push("⚠️ Tidak ada pesan yang bisa dihapus massal (semuanya lebih dari 14 hari).".to_string());
+                            }
+                            Ok((0, _)) => {
+                                results.push("⚪ Tidak ada pesan yang ditemukan untuk dihapus.".to_string());
+                            }
+                            Ok((deleted, skipped)) => {
+                                state.log(format!(
+                                    "[AI Action] Purged {deleted} messages in ch={} by {}",
+                                    ctx.channel_id, ctx.username
+                                ));
+                                let extra = if skipped > 0 {
+                                    format!(" *({skipped} pesan >14 hari dilewati)*")
+                                } else {
+                                    String::new()
+                                };
+                                results.push(format!("🧹 **{deleted} pesan** berhasil dihapus.{extra}"));
+                            }
+                            Err(err) => results.push(err),
+                        }
+                    }
+                    Err(err) => results.push(err),
+                }
+            }
         }
     }
 
@@ -883,6 +1041,17 @@ mod tests {
                     pinterest: false
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn parses_delete_and_purge_actions() {
+        let raw = "Oke kuhapus [[ACTION:delete_reply]] [[ACTION:purge|12]] [[ACTION:hapus|5]]";
+        let (clean, actions) = extract_actions(raw);
+        assert_eq!(clean, "Oke kuhapus");
+        assert_eq!(
+            actions,
+            vec![AiAction::DeleteReply, AiAction::Purge(12), AiAction::Purge(5)]
         );
     }
 }

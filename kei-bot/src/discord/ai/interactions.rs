@@ -13,7 +13,8 @@ use crate::{
     ai_media,
     discord::rest::{
         edit_original_interaction, send_channel_reply, send_interaction_callback,
-        send_interaction_followup, user_can_control_interaction, user_is_owner_or_admin,
+        send_interaction_followup, user_can_control_interaction,
+        user_can_manage_messages_interaction, user_is_owner_or_admin,
     },
     state::AppState,
 };
@@ -101,11 +102,21 @@ async fn run_deferred_ai_reply(
     } else {
         user_can_control_interaction(state, interaction)
     };
+    let can_manage_messages = if is_dm {
+        false
+    } else {
+        user_can_manage_messages_interaction(state, guild_id, interaction)
+    };
     let action_ctx = AiActionContext {
         guild_id,
+        channel_id: ch_u64,
+        trigger_message_id: None,
+        reply_target_message_id: None,
+        reply_target_author_id: None,
         user_id,
         username: display_name.to_string(),
         can_control_voice,
+        can_manage_messages,
         allow_actions,
     };
     match ai::chat(http, state, ch_u64, &action_ctx, prompt, &media, false).await {

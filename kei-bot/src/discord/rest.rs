@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -9,6 +12,9 @@ pub const DISCORD_API: &str = "https://discord.com/api/v10";
 
 // ADMINISTRATOR (1<<3) | MANAGE_CHANNELS (1<<4) | MANAGE_GUILD (1<<5) | MOVE_MEMBERS (1<<24)
 pub const ALLOWED_PERMS_MASK: u64 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 24);
+pub const PERM_MANAGE_MESSAGES: u64 = 1 << 13;
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+const BULK_DELETE_MAX_AGE_MS: u64 = 14 * 24 * 60 * 60 * 1000 - 60_000;
 
 pub fn build_http_client() -> Client {
     Client::builder()
@@ -179,6 +185,202 @@ pub fn user_can_control_message(state: &AppState, guild_id: u64, msg: &Value) ->
     }
 
     (effective_perms & ALLOWED_PERMS_MASK) != 0
+}
+
+pub fn user_can_manage_messages(state: &AppState, guild_id: u64, msg: &Value) -> bool {
+    let author_id = msg
+        .pointer("/author/id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+
+    if state.is_bot_owner(author_id) {
+        return true;
+    }
+
+    if let (Some(aid), Ok(owners)) = (author_id, state.guild_owners.read()) {
+        if owners.get(&guild_id).copied() == Some(aid) {
+            return true;
+        }
+    }
+
+    let Ok(all_roles) = state.guild_roles.read() else {
+        return false;
+    };
+    let Some(guild_role_map) = all_roles.get(&guild_id) else {
+        return false;
+    };
+
+    let mut effective_perms = guild_role_map.get(&guild_id).copied().unwrap_or(0);
+    if let Some(member_roles) = msg.pointer("/member/roles").and_then(Value::as_array) {
+        for r in member_roles {
+            if let Some(rid) = r.as_str().and_then(|s| s.parse::<u64>().ok()) {
+                if let Some(&rp) = guild_role_map.get(&rid) {
+                    effective_perms |= rp;
+                }
+            }
+        }
+    }
+
+    (effective_perms & ((1 << 3) | PERM_MANAGE_MESSAGES)) != 0
+}
+
+pub fn user_can_manage_messages_interaction(
+    state: &AppState,
+    guild_id: Option<u64>,
+    interaction: &Value,
+) -> bool {
+    let uid = interaction
+        .pointer("/member/user/id")
+        .or_else(|| interaction.pointer("/user/id"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+
+    if state.is_bot_owner(uid) {
+        return true;
+    }
+
+    if let (Some(gid), Some(u), Ok(owners)) = (guild_id, uid, state.guild_owners.read()) {
+        if owners.get(&gid).copied() == Some(u) {
+            return true;
+        }
+    }
+
+    interaction
+        .pointer("/member/permissions")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|p| (p & ((1 << 3) | PERM_MANAGE_MESSAGES)) != 0)
+        .unwrap_or(false)
+}
+
+pub async fn fetch_recent_messages(
+    http: &Client,
+    state: &AppState,
+    channel_id: u64,
+    limit: u8,
+    before: Option<u64>,
+) -> Result<Vec<Value>, String> {
+    let clamped = limit.clamp(1, 100);
+    let mut url = format!("{DISCORD_API}/channels/{channel_id}/messages?limit={clamped}");
+    if let Some(b) = before {
+        url.push_str(&format!("&before={b}"));
+    }
+
+    let resp = http
+        .get(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .send()
+        .await
+        .map_err(|e| format!("Gagal mengambil riwayat pesan: {e}"))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        resp.json::<Vec<Value>>()
+            .await
+            .map_err(|e| format!("Respons daftar pesan tidak valid: {e}"))
+    } else if status.as_u16() == 403 {
+        Err("🔒 Bot tidak punya izin **Read Message History** di channel ini.".to_string())
+    } else {
+        let body = resp.text().await.unwrap_or_default();
+        Err(format!("❌ Gagal mengambil pesan ({status}): {body}"))
+    }
+}
+
+pub async fn delete_discord_message(
+    http: &Client,
+    state: &AppState,
+    channel_id: u64,
+    message_id: u64,
+) -> Result<(), String> {
+    let url = format!("{DISCORD_API}/channels/{channel_id}/messages/{message_id}");
+    for attempt in 0..2 {
+        let resp = http
+            .delete(&url)
+            .header("Authorization", format!("Bot {}", state.config.token))
+            .send()
+            .await
+            .map_err(|e| format!("Gagal menghapus pesan: {e}"))?;
+
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        if status.as_u16() == 429 && attempt == 0 {
+            let wait_secs = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("retry_after").and_then(Value::as_f64))
+                .unwrap_or(1.0)
+                .clamp(0.2, 5.0);
+            tokio::time::sleep(Duration::from_secs_f64(wait_secs + 0.1)).await;
+            continue;
+        }
+        return match status.as_u16() {
+            403 => Err(
+                "🔒 Bot tidak punya izin **Manage Messages** untuk menghapus pesan tersebut."
+                    .to_string(),
+            ),
+            404 => Err("⚪ Pesan tersebut sudah terhapus atau tidak ditemukan.".to_string()),
+            _ => {
+                let body = resp.text().await.unwrap_or_default();
+                Err(format!("❌ Gagal menghapus pesan ({status}): {body}"))
+            }
+        };
+    }
+    Err("⏱️ Terkena rate limit saat menghapus pesan, coba lagi sebentar.".to_string())
+}
+
+pub fn is_within_bulk_delete_window(message_id: u64) -> bool {
+    let created_ms = (message_id >> 22).saturating_add(DISCORD_EPOCH_MS);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    now_ms.saturating_sub(created_ms) < BULK_DELETE_MAX_AGE_MS
+}
+
+pub async fn bulk_delete_messages(
+    http: &Client,
+    state: &AppState,
+    channel_id: u64,
+    message_ids: &[u64],
+) -> Result<(usize, usize), String> {
+    let fresh: Vec<u64> = message_ids
+        .iter()
+        .copied()
+        .filter(|&id| is_within_bulk_delete_window(id))
+        .take(100)
+        .collect();
+    let skipped_old = message_ids.len().saturating_sub(fresh.len());
+
+    if fresh.is_empty() {
+        return Ok((0, skipped_old));
+    }
+    if fresh.len() == 1 {
+        delete_discord_message(http, state, channel_id, fresh[0]).await?;
+        return Ok((1, skipped_old));
+    }
+
+    let url = format!("{DISCORD_API}/channels/{channel_id}/messages/bulk-delete");
+    let id_strings: Vec<String> = fresh.iter().map(u64::to_string).collect();
+    let resp = http
+        .post(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .json(&json!({ "messages": id_strings }))
+        .send()
+        .await
+        .map_err(|e| format!("Gagal menghapus banyak pesan: {e}"))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        Ok((fresh.len(), skipped_old))
+    } else if status.as_u16() == 403 {
+        Err("🔒 Bot tidak punya izin **Manage Messages** di channel ini.".to_string())
+    } else {
+        let body = resp.text().await.unwrap_or_default();
+        Err(format!("❌ Gagal bulk-delete pesan ({status}): {body}"))
+    }
 }
 
 /// Ensures the bot has (or is connecting to) a voice channel for playback.

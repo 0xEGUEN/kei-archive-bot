@@ -11,7 +11,7 @@ use crate::{
     ai::{self, AiReadyState},
     ai_actions::AiActionContext,
     ai_media::{self, AiMediaPayload},
-    discord::rest::{send_channel_reply, user_can_control_message},
+    discord::rest::{send_channel_reply, user_can_control_message, user_can_manage_messages},
     state::AppState,
 };
 
@@ -79,13 +79,23 @@ pub fn ingest_message_users(state: &AppState, channel_id: u64, msg: &Value, bot_
     }
 }
 
-fn append_reply_text_note(msg: &Value, media: &mut AiMediaPayload) {
+fn append_reply_text_note(state: &AppState, msg: &Value, media: &mut AiMediaPayload) {
     if let Some(ref_msg) = msg.get("referenced_message").filter(|v| v.is_object()) {
         let ref_author = ref_msg
             .pointer("/author/global_name")
             .or_else(|| ref_msg.pointer("/author/username"))
             .and_then(Value::as_str)
             .unwrap_or("User");
+        let ref_author_id = ref_msg
+            .pointer("/author/id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok());
+        let bot_id = state.bot_id.read().ok().and_then(|g| *g);
+        let owner_hint = if bot_id.is_some() && ref_author_id == bot_id {
+            "pesan milikmu sendiri (bot)"
+        } else {
+            "pesan milik user lain"
+        };
         let ref_text = ref_msg
             .get("content")
             .and_then(Value::as_str)
@@ -93,9 +103,13 @@ fn append_reply_text_note(msg: &Value, media: &mut AiMediaPayload) {
             .trim();
         if !ref_text.is_empty() {
             let short: String = ref_text.chars().take(240).collect();
-            media
-                .notes
-                .push(format!("Teks pesan yang di-reply ({ref_author}): \"{short}\""));
+            media.notes.push(format!(
+                "User sedang me-reply {owner_hint} ({ref_author}): \"{short}\""
+            ));
+        } else {
+            media.notes.push(format!(
+                "User sedang me-reply {owner_hint} ({ref_author})."
+            ));
         }
     }
 }
@@ -131,11 +145,36 @@ async fn send_ai_channel_chat(
             .map(|g| user_can_control_message(state, g, msg))
             .unwrap_or(false)
     };
+    let can_manage_messages = if is_dm {
+        false
+    } else {
+        guild_id
+            .map(|g| user_can_manage_messages(state, g, msg))
+            .unwrap_or(false)
+    };
+    let trigger_message_id = msg
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+    let reply_target_message_id = msg
+        .pointer("/referenced_message/id")
+        .or_else(|| msg.pointer("/message_reference/message_id"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+    let reply_target_author_id = msg
+        .pointer("/referenced_message/author/id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
     let action_ctx = AiActionContext {
         guild_id,
+        channel_id: channel_id_u64,
+        trigger_message_id,
+        reply_target_message_id,
+        reply_target_author_id,
         user_id: author_id,
         username: author_name.to_string(),
         can_control_voice,
+        can_manage_messages,
         allow_actions,
     };
     match ai::chat(http, state, channel_id_u64, &action_ctx, prompt, media, true).await {
@@ -234,7 +273,7 @@ pub async fn handle_ai_dm_message(
     } else {
         AiMediaPayload::default()
     };
-    append_reply_text_note(msg, &mut media);
+    append_reply_text_note(state, msg, &mut media);
     send_ai_channel_chat(
         http,
         state,
@@ -300,7 +339,7 @@ pub async fn handle_ai_non_mention(
     } else {
         AiMediaPayload::default()
     };
-    append_reply_text_note(msg, &mut media);
+    append_reply_text_note(state, msg, &mut media);
 
     send_ai_channel_chat(
         http,
@@ -401,7 +440,7 @@ pub async fn handle_ai_mention(
         } else {
             AiMediaPayload::default()
         };
-        append_reply_text_note(msg, &mut media);
+        append_reply_text_note(state, msg, &mut media);
         send_ai_channel_chat(
             http,
             state,
@@ -452,7 +491,7 @@ pub async fn handle_ai_freeform_mention(
             } else {
                 AiMediaPayload::default()
             };
-            append_reply_text_note(msg, &mut media);
+            append_reply_text_note(state, msg, &mut media);
             send_ai_channel_chat(
                 http,
                 state,
