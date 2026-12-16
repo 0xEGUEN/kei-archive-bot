@@ -24,7 +24,7 @@ use crate::{
         guild_cache,
         interactions::handle_interaction,
         mentions::handle_mention_message,
-        rest::refresh_guild_voice_channels,
+        rest::{refresh_guild_voice_channels, scan_guild_members_startup},
         slash_commands::{clear_global_commands, register_guild_commands},
     },
     music::lavalink,
@@ -558,7 +558,9 @@ pub async fn run_gateway_session(
                                         }
                                     }
                                     "GUILD_CREATE" => {
-                                        if let Some(gid) = guild_cache::ingest_guild_create(&state, d) {
+                                        if let Some((gid, active_text_channels)) =
+                                            guild_cache::ingest_guild_create(&state, d)
+                                        {
                                             if let Some(app_id) = state.application_id.read().ok().and_then(|g| *g) {
                                                 let http_c = http.clone();
                                                 let st_c = Arc::clone(&state);
@@ -566,6 +568,17 @@ pub async fn run_gateway_session(
                                                     register_guild_commands(&http_c, &st_c, app_id, gid).await;
                                                 });
                                             }
+                                            let http_m = http.clone();
+                                            let st_m = Arc::clone(&state);
+                                            tokio::spawn(async move {
+                                                scan_guild_members_startup(
+                                                    &http_m,
+                                                    &st_m,
+                                                    gid,
+                                                    active_text_channels,
+                                                )
+                                                .await;
+                                            });
                                         }
                                     }
                                     "INTERACTION_CREATE" => {
@@ -617,6 +630,20 @@ pub async fn run_gateway_session(
                                             .pointer("/member/user/bot")
                                             .and_then(Value::as_bool)
                                             .unwrap_or(false);
+
+                                        if let (Some(member), Some(user)) =
+                                            (d.get("member"), d.pointer("/member/user"))
+                                        {
+                                            let bot_id = state.bot_id.read().ok().and_then(|g| *g);
+                                            guild_cache::cache_user_profile(
+                                                &state,
+                                                gid,
+                                                0,
+                                                user,
+                                                Some(member),
+                                                bot_id,
+                                            );
+                                        }
 
                                         if let (Some(g), Some(u)) = (gid, uid) {
                                             if let Ok(mut user_vc) = state.user_voice_channels.write() {

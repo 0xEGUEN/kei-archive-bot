@@ -383,6 +383,183 @@ pub async fn bulk_delete_messages(
     }
 }
 
+fn index_messages_profiles(state: &AppState, guild_id: Option<u64>, channel_id: u64, msgs: &[Value]) {
+    let bot_id = state.bot_id.read().ok().and_then(|g| *g);
+    for m in msgs {
+        if let Some(author) = m.get("author") {
+            crate::discord::guild_cache::cache_user_profile(
+                state,
+                guild_id,
+                channel_id,
+                author,
+                m.get("member"),
+                bot_id,
+            );
+        }
+        if let Some(mentions) = m.get("mentions").and_then(Value::as_array) {
+            for u in mentions {
+                crate::discord::guild_cache::cache_user_profile(
+                    state,
+                    guild_id,
+                    channel_id,
+                    u,
+                    u.get("member"),
+                    bot_id,
+                );
+            }
+        }
+    }
+}
+
+pub async fn scan_guild_members_startup(
+    http: &Client,
+    state: &Arc<AppState>,
+    guild_id: u64,
+    active_text_channels: Vec<u64>,
+) {
+    let bot_id = state.bot_id.read().ok().and_then(|g| *g);
+    let url = format!("{DISCORD_API}/guilds/{guild_id}/members?limit=1000");
+    if let Ok(resp) = http
+        .get(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(members) = resp.json::<Vec<Value>>().await {
+                let count = members.len();
+                for member in members {
+                    if let Some(user) = member.get("user") {
+                        crate::discord::guild_cache::cache_user_profile(
+                            state,
+                            Some(guild_id),
+                            0,
+                            user,
+                            Some(&member),
+                            bot_id,
+                        );
+                    }
+                }
+                state.log(format!(
+                    "[Discord] Scanned {count} member profiles on guild {guild_id}."
+                ));
+                return;
+            }
+        } else if resp.status().as_u16() == 403 {
+            if let Ok(mut blocked) = state.guild_member_search_blocked.write() {
+                blocked.insert(guild_id);
+            }
+            state.log(format!(
+                "[Discord] Server Members Intent belum aktif di Developer Portal (guild {guild_id}) — scan otomatis via chat & voice."
+            ));
+        }
+    }
+
+    let mut scanned = 0usize;
+    for ch_id in active_text_channels.into_iter().take(5) {
+        if let Ok(mut s) = state.scanned_ai_channels.write() {
+            s.insert(ch_id);
+        }
+        if let Ok(msgs) = fetch_recent_messages(http, state, ch_id, 100, None).await {
+            index_messages_profiles(state, Some(guild_id), ch_id, &msgs);
+            scanned += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    if scanned > 0 {
+        let total = state
+            .guild_members
+            .read()
+            .ok()
+            .and_then(|m| m.get(&guild_id).map(|g| g.len()))
+            .unwrap_or(0);
+        state.log(format!(
+            "[Discord] Indexed {total} active member profiles from {scanned} channel(s) in guild {guild_id}."
+        ));
+    }
+}
+
+pub async fn ensure_channel_scanned_and_search_members(
+    http: &Client,
+    state: &AppState,
+    guild_id: Option<u64>,
+    channel_id: u64,
+    prompt: &str,
+) {
+    if channel_id != 0 && guild_id.is_some() {
+        let should_scan = state
+            .scanned_ai_channels
+            .write()
+            .map(|mut s| s.insert(channel_id))
+            .unwrap_or(false);
+        if should_scan {
+            if let Ok(msgs) = fetch_recent_messages(http, state, channel_id, 100, None).await {
+                index_messages_profiles(state, guild_id, channel_id, &msgs);
+            }
+        }
+    }
+
+    let Some(gid) = guild_id else {
+        return;
+    };
+    let is_blocked = state
+        .guild_member_search_blocked
+        .read()
+        .map(|b| b.contains(&gid))
+        .unwrap_or(false);
+    if is_blocked {
+        return;
+    }
+
+    let bot_id = state.bot_id.read().ok().and_then(|g| *g);
+    let tokens = crate::state::extract_member_query_tokens(prompt);
+    let mut searches = 0usize;
+    for tok in tokens {
+        if tok.chars().count() < 3 {
+            continue;
+        }
+        if !state.find_matching_guild_members(gid, &tok, 1).is_empty() {
+            continue;
+        }
+        searches += 1;
+        if searches > 2 {
+            break;
+        }
+        let url = format!("{DISCORD_API}/guilds/{gid}/members/search");
+        let Ok(resp) = http
+            .get(&url)
+            .query(&[("query", tok.as_str()), ("limit", "5")])
+            .header("Authorization", format!("Bot {}", state.config.token))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if resp.status().as_u16() == 403 {
+            if let Ok(mut b) = state.guild_member_search_blocked.write() {
+                b.insert(gid);
+            }
+            break;
+        }
+        if resp.status().is_success() {
+            if let Ok(members) = resp.json::<Vec<Value>>().await {
+                for member in members {
+                    if let Some(user) = member.get("user") {
+                        crate::discord::guild_cache::cache_user_profile(
+                            state,
+                            Some(gid),
+                            channel_id,
+                            user,
+                            Some(&member),
+                            bot_id,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Ensures the bot has (or is connecting to) a voice channel for playback.
 /// Returns `true` if a target already exists or a join/target command was dispatched.
 pub fn ensure_voice_for_play(state: &AppState, guild_id: Option<u64>, user_id: Option<u64>) -> bool {

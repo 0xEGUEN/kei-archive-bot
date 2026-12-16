@@ -96,6 +96,16 @@ async fn run_deferred_ai_reply(
             .and_then(|s| s.parse::<u64>().ok())
             .or_else(|| state.guild_id())
     };
+    if let Some(gid) = guild_id {
+        if let Some(uid) = user_id {
+            let nick = interaction.pointer("/member/nick").and_then(Value::as_str);
+            let gname = interaction
+                .pointer("/member/user/global_name")
+                .or_else(|| interaction.pointer("/user/global_name"))
+                .and_then(Value::as_str);
+            state.remember_guild_member_names(gid, uid, &[Some(username), gname, nick]);
+        }
+    }
     let allow_actions = !is_dm || is_owner;
     let can_control_voice = if is_dm {
         is_owner

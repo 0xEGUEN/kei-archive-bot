@@ -479,7 +479,12 @@ pub fn resolve_and_sanitize_mentions(reply: &str, known_users: &[(u64, String)])
     out
 }
 
-fn build_system_prompt(state: &AppState, channel_id: u64, ctx: &AiActionContext) -> String {
+fn build_system_prompt(
+    state: &AppState,
+    channel_id: u64,
+    ctx: &AiActionContext,
+    user_prompt: &str,
+) -> String {
     let mut prompt = state.ai_system_prompt();
     let mut extras = Vec::new();
     if let Some(uid) = ctx.user_id {
@@ -500,15 +505,34 @@ fn build_system_prompt(state: &AppState, channel_id: u64, ctx: &AiActionContext)
         }
         seen_ids.push(*uid);
         user_tags.push(format!("{name} (<@{uid}>)"));
-        if user_tags.len() >= 10 {
+        if user_tags.len() >= 12 {
             break;
         }
     }
     if !user_tags.is_empty() {
         extras.push(format!(
-            "User lain yang dikenal di channel ini: {}.",
+            "User yang dikenal di channel ini: {}.",
             user_tags.join(", ")
         ));
+    }
+
+    if let Some(gid) = ctx.guild_id {
+        let matched = state.find_matching_guild_members(gid, user_prompt, 12);
+        let mut guild_tags = Vec::new();
+        for (uid, aliases) in matched {
+            if ctx.user_id == Some(uid) || seen_ids.contains(&uid) {
+                continue;
+            }
+            seen_ids.push(uid);
+            let label = aliases.join(" / ");
+            guild_tags.push(format!("{label} (<@{uid}>)"));
+        }
+        if !guild_tags.is_empty() {
+            extras.push(format!(
+                "Profil member server yang terdeteksi: {}.",
+                guild_tags.join(", ")
+            ));
+        }
     }
     extras.push(
         "Kamu berjalan di Discord dan BISA men-tag / mention user langsung dengan menulis format persis <@USER_ID> (contoh: <@123456789>). Kalau user minta di-tag atau menyuruhmu men-tag seseorang dari daftar di atas, langsung pakai <@USER_ID>—jangan bilang kamu tidak bisa tag/ping. Jika ID seseorang belum ada di daftar di atas, JANGAN mengarang placeholder seperti `<@USER_ID>` atau `<@ID_NAMA>`; sebut saja namanya biasa atau minta user mention langsung orangnya. Dilarang memakai @everyone, @here, atau mention role."
@@ -608,7 +632,18 @@ pub async fn chat(
 
     if let Some(uid) = ctx.user_id {
         state.remember_ai_user(channel_id, uid, &ctx.username);
+        if let Some(gid) = ctx.guild_id {
+            state.remember_guild_member_names(gid, uid, &[Some(&ctx.username)]);
+        }
     }
+    crate::discord::rest::ensure_channel_scanned_and_search_members(
+        http,
+        state,
+        ctx.guild_id,
+        channel_id,
+        effective_prompt,
+    )
+    .await;
     let formatted_user_msg = match ctx.user_id {
         Some(uid) => format!("{} (<@{uid}>): {text_with_media}", ctx.username),
         None => format!("{}: {text_with_media}", ctx.username),
@@ -631,7 +666,7 @@ pub async fn chat(
     let mut base_messages = Vec::with_capacity(history_snapshot.len() + 2);
     base_messages.push(json!({
         "role": "system",
-        "content": build_system_prompt(state, channel_id, ctx)
+        "content": build_system_prompt(state, channel_id, ctx, effective_prompt)
     }));
     for m in &history_snapshot {
         base_messages.push(json!({
@@ -790,7 +825,10 @@ pub async fn chat(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "❌ AI tidak mengembalikan jawaban teks.".to_string())?;
 
-    let known_users = state.known_ai_users(channel_id);
+    let mut known_users = state.known_ai_users(channel_id);
+    if let Some(gid) = ctx.guild_id {
+        known_users.extend(state.known_guild_members_flat(gid));
+    }
     let (clean_text, parsed_actions) = ai_actions::extract_actions(&raw_reply);
     let sanitized_text = resolve_and_sanitize_mentions(&clean_text, &known_users);
     let action_exec = if parsed_actions.is_empty() {

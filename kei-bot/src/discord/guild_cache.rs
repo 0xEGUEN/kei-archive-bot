@@ -4,8 +4,47 @@ use serde_json::Value;
 
 use crate::{discord::rest::store_voice_channels_from_slice, state::AppState};
 
-pub fn ingest_guild_create(state: &AppState, d: &Value) -> Option<u64> {
+pub fn cache_user_profile(
+    state: &AppState,
+    guild_id: Option<u64>,
+    channel_id: u64,
+    user: &Value,
+    member: Option<&Value>,
+    bot_id: Option<u64>,
+) {
+    if user.get("bot").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    let Some(uid) = user
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return;
+    };
+    if bot_id == Some(uid) {
+        return;
+    }
+
+    let username = user.get("username").and_then(Value::as_str);
+    let global_name = user.get("global_name").and_then(Value::as_str);
+    let nick = member
+        .and_then(|m| m.get("nick"))
+        .and_then(Value::as_str);
+
+    if let Some(gid) = guild_id {
+        state.remember_guild_member_names(gid, uid, &[username, global_name, nick]);
+    }
+    if channel_id != 0 {
+        for n in [username, global_name, nick].into_iter().flatten() {
+            state.remember_ai_user(channel_id, uid, n);
+        }
+    }
+}
+
+pub fn ingest_guild_create(state: &AppState, d: &Value) -> Option<(u64, Vec<u64>)> {
     let guild_id = d.get("id").and_then(Value::as_str)?.parse::<u64>().ok()?;
+    let bot_id = state.bot_id.read().ok().and_then(|g| *g);
 
     if let Some(name) = d.get("name").and_then(Value::as_str) {
         if let Ok(mut names) = state.guild_names.write() {
@@ -53,14 +92,50 @@ pub fn ingest_guild_create(state: &AppState, d: &Value) -> Option<u64> {
         }
     }
 
+    let mut active_text_channels: Vec<(u64, u64)> = Vec::new();
     if let Some(channels) = d.get("channels").and_then(Value::as_array) {
         store_voice_channels_from_slice(state, guild_id, channels);
+        for ch in channels {
+            let kind = ch.get("type").and_then(Value::as_u64).unwrap_or(255);
+            if kind != 0 && kind != 5 {
+                continue;
+            }
+            let Some(cid) = ch
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let last_mid = ch
+                .get("last_message_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if last_mid > 0 {
+                active_text_channels.push((last_mid, cid));
+            }
+        }
+        active_text_channels.sort_by_key(|a| std::cmp::Reverse(a.0));
+    }
+
+    if let Some(members) = d.get("members").and_then(Value::as_array) {
+        for member in members {
+            if let Some(user) = member.get("user") {
+                cache_user_profile(state, Some(guild_id), 0, user, Some(member), bot_id);
+            }
+        }
     }
 
     if let Ok(mut user_vc) = state.user_voice_channels.write() {
         user_vc.retain(|&(g, _), _| g != guild_id);
         if let Some(vstates) = d.get("voice_states").and_then(Value::as_array) {
             for vs in vstates {
+                if let Some(member) = vs.get("member") {
+                    if let Some(user) = member.get("user") {
+                        cache_user_profile(state, Some(guild_id), 0, user, Some(member), bot_id);
+                    }
+                }
                 if vs
                     .pointer("/member/user/bot")
                     .and_then(Value::as_bool)
@@ -83,7 +158,12 @@ pub fn ingest_guild_create(state: &AppState, d: &Value) -> Option<u64> {
         }
     }
 
-    Some(guild_id)
+    let text_ids = active_text_channels
+        .into_iter()
+        .take(5)
+        .map(|(_, cid)| cid)
+        .collect();
+    Some((guild_id, text_ids))
 }
 
 pub fn ingest_guild_update(state: &AppState, d: &Value) {
@@ -139,6 +219,12 @@ pub fn ingest_guild_delete(state: &AppState, d: &Value) {
     }
     if let Ok(mut user_vc) = state.user_voice_channels.write() {
         user_vc.retain(|&(g, _), _| g != guild_id);
+    }
+    if let Ok(mut members) = state.guild_members.write() {
+        members.remove(&guild_id);
+    }
+    if let Ok(mut blocked) = state.guild_member_search_blocked.write() {
+        blocked.remove(&guild_id);
     }
 }
 

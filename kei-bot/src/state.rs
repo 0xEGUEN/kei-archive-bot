@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering},
         RwLock,
@@ -207,6 +207,9 @@ pub struct AppState {
     pub ai_cooldowns: RwLock<HashMap<u64, Instant>>,
     pub ai_usage: RwLock<AiUsageStats>,
     pub ai_known_users: RwLock<HashMap<u64, Vec<(u64, String)>>>,
+    pub guild_members: RwLock<HashMap<u64, HashMap<u64, Vec<String>>>>,
+    pub scanned_ai_channels: RwLock<HashSet<u64>>,
+    pub guild_member_search_blocked: RwLock<HashSet<u64>>,
     pub presence: RwLock<PresenceConfig>,
     pub logs: RwLock<VecDeque<String>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCommand>,
@@ -327,6 +330,9 @@ impl AppState {
             ai_cooldowns: RwLock::new(HashMap::new()),
             ai_usage: RwLock::new(ai_usage),
             ai_known_users: RwLock::new(HashMap::new()),
+            guild_members: RwLock::new(HashMap::new()),
+            scanned_ai_channels: RwLock::new(HashSet::new()),
+            guild_member_search_blocked: RwLock::new(HashSet::new()),
             presence: RwLock::new(presence),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             cmd_tx,
@@ -510,7 +516,7 @@ impl AppState {
                 list.remove(pos);
             }
             list.push((user_id, clean));
-            while list.len() > 24 {
+            while list.len() > 40 {
                 list.remove(0);
             }
         }
@@ -522,6 +528,114 @@ impl AppState {
             .ok()
             .and_then(|m| m.get(&channel_id).cloned())
             .unwrap_or_default()
+    }
+
+    pub fn remember_guild_member_names(&self, guild_id: u64, user_id: u64, names: &[Option<&str>]) {
+        if guild_id == 0 || user_id == 0 {
+            return;
+        }
+        let mut cleaned = Vec::new();
+        for raw in names.iter().flatten() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let alias: String = trimmed.chars().take(48).collect();
+            if !cleaned
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&alias))
+            {
+                cleaned.push(alias);
+            }
+        }
+        if cleaned.is_empty() {
+            return;
+        }
+
+        if let Ok(mut guilds) = self.guild_members.write() {
+            if guilds.len() >= 64 && !guilds.contains_key(&guild_id) {
+                if let Some(&first_gid) = guilds.keys().next() {
+                    guilds.remove(&first_gid);
+                }
+            }
+            let members = guilds.entry(guild_id).or_default();
+            if members.len() >= 2000 && !members.contains_key(&user_id) {
+                return;
+            }
+            let entry = members.entry(user_id).or_default();
+            for alias in cleaned {
+                if !entry.iter().any(|e| e.eq_ignore_ascii_case(&alias)) {
+                    entry.push(alias);
+                }
+            }
+            while entry.len() > 6 {
+                entry.remove(0);
+            }
+        }
+    }
+
+    pub fn known_guild_members_flat(&self, guild_id: u64) -> Vec<(u64, String)> {
+        let Ok(guilds) = self.guild_members.read() else {
+            return Vec::new();
+        };
+        let Some(members) = guilds.get(&guild_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (&uid, aliases) in members {
+            for alias in aliases {
+                out.push((uid, alias.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn find_matching_guild_members(
+        &self,
+        guild_id: u64,
+        prompt: &str,
+        limit: usize,
+    ) -> Vec<(u64, Vec<String>)> {
+        let tokens = extract_member_query_tokens(prompt);
+        let Ok(guilds) = self.guild_members.read() else {
+            return Vec::new();
+        };
+        let Some(members) = guilds.get(&guild_id) else {
+            return Vec::new();
+        };
+        if tokens.is_empty() {
+            return members
+                .iter()
+                .take(limit)
+                .map(|(&uid, aliases)| (uid, aliases.clone()))
+                .collect();
+        }
+
+        let mut scored: Vec<(u8, u64, Vec<String>)> = Vec::new();
+        for (&uid, aliases) in members {
+            let mut best = 0u8;
+            for alias in aliases {
+                let low = alias.to_ascii_lowercase();
+                for tok in &tokens {
+                    if low == *tok {
+                        best = best.max(10);
+                    } else if low.split_whitespace().any(|w| w == tok || w.starts_with(tok)) {
+                        best = best.max(6);
+                    } else if tok.chars().count() >= 3 && low.contains(tok) {
+                        best = best.max(3);
+                    }
+                }
+            }
+            if best > 0 {
+                scored.push((best, uid, aliases.clone()));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, uid, aliases)| (uid, aliases))
+            .collect()
     }
 
     pub fn ai_usage_snapshot(&self) -> AiUsageStats {
@@ -1352,4 +1466,45 @@ fn format_utc_hms() -> String {
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     format!("{h:02}:{m:02}:{s:02}Z")
+}
+
+pub fn extract_member_query_tokens(prompt: &str) -> Vec<String> {
+    const STOPWORDS: &[&str] = &[
+        "yang", "dan", "atau", "ini", "itu", "ada", "tidak", "nggak", "enggak", "gak", "bukan",
+        "tolong", "coba", "panggil", "panggilin", "tag", "tagin", "mention", "ping", "suruh",
+        "bilang", "bilangin", "kasih", "kirim", "buat", "untuk", "dari", "sama", "dengan",
+        "bisa", "mau", "dong", "aja", "saja", "deh", "sih", "lah", "kok", "tuh", "yah",
+        "trus", "terus", "lalu", "habis", "udah", "sudah", "belum", "lagi", "kalau", "kalo",
+        "aku", "kamu", "kau", "dia", "mereka", "kita", "kami", "gue", "gw", "lu", "lo",
+        "bro", "bang", "mas", "kak", "dek", "om", "pak", "bu", "si", "ke", "di", "ya", "yg",
+        "the", "and", "for", "with", "that", "this", "from", "you", "your", "please", "call",
+    ];
+    let mut tokens = Vec::new();
+    for raw in prompt.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.chars().count() < 2 || tok.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if STOPWORDS.contains(&tok.as_str()) {
+            continue;
+        }
+        if !tokens.contains(&tok) {
+            tokens.push(tok);
+            if tokens.len() >= 10 {
+                break;
+            }
+        }
+    }
+    tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_member_query_tokens;
+
+    #[test]
+    fn extracts_member_query_tokens_skipping_stopwords() {
+        let toks = extract_member_query_tokens("panggil @Bima trus suruh belajar CTF 123");
+        assert_eq!(toks, vec!["bima", "belajar", "ctf"]);
+    }
 }

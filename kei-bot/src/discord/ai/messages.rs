@@ -37,45 +37,42 @@ pub fn ingest_message_users(state: &AppState, channel_id: u64, msg: &Value, bot_
     if channel_id == 0 {
         return;
     }
-    if let Some(uid) = msg
-        .pointer("/author/id")
+    let guild_id = msg
+        .get("guild_id")
         .and_then(Value::as_str)
-        .and_then(|s| s.parse::<u64>().ok())
-    {
-        if uid != bot_id {
-            if let Some(u) = msg.pointer("/author/username").and_then(Value::as_str) {
-                state.remember_ai_user(channel_id, uid, u);
-            }
-            if let Some(g) = msg.pointer("/author/global_name").and_then(Value::as_str) {
-                state.remember_ai_user(channel_id, uid, g);
-            }
-            if let Some(n) = msg.pointer("/member/nick").and_then(Value::as_str) {
-                state.remember_ai_user(channel_id, uid, n);
-            }
-        }
+        .and_then(|s| s.parse::<u64>().ok());
+
+    if let Some(author) = msg.get("author") {
+        crate::discord::guild_cache::cache_user_profile(
+            state,
+            guild_id,
+            channel_id,
+            author,
+            msg.get("member"),
+            Some(bot_id),
+        );
     }
     if let Some(mentions) = msg.get("mentions").and_then(Value::as_array) {
         for u in mentions {
-            let Some(uid) = u
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<u64>().ok())
-            else {
-                continue;
-            };
-            if uid == bot_id {
-                continue;
-            }
-            if let Some(uname) = u.get("username").and_then(Value::as_str) {
-                state.remember_ai_user(channel_id, uid, uname);
-            }
-            if let Some(gname) = u.get("global_name").and_then(Value::as_str) {
-                state.remember_ai_user(channel_id, uid, gname);
-            }
-            if let Some(nick) = u.pointer("/member/nick").and_then(Value::as_str) {
-                state.remember_ai_user(channel_id, uid, nick);
-            }
+            crate::discord::guild_cache::cache_user_profile(
+                state,
+                guild_id,
+                channel_id,
+                u,
+                u.get("member"),
+                Some(bot_id),
+            );
         }
+    }
+    if let Some(ref_author) = msg.pointer("/referenced_message/author") {
+        crate::discord::guild_cache::cache_user_profile(
+            state,
+            guild_id,
+            channel_id,
+            ref_author,
+            msg.pointer("/referenced_message/member"),
+            Some(bot_id),
+        );
     }
 }
 
