@@ -270,10 +270,17 @@ pub async fn sync_music_panel(http: &Client, state: &Arc<AppState>) {
     };
     let url = format!("{DISCORD_API}/channels/{ch_id}/messages/{msg_id}");
     let payload = build_music_panel(state);
-    let _ = http
-        .patch(&url)
-        .header("Authorization", format!("Bot {}", state.config.token))
-        .json(&payload)
-        .send()
-        .await;
+    if let Ok(Ok(resp)) = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        http.patch(&url)
+            .header("Authorization", format!("Bot {}", state.config.token))
+            .json(&payload)
+            .send(),
+    )
+    .await
+    {
+        if matches!(resp.status().as_u16(), 403 | 404) {
+            state.set_music_panel_target(0, 0);
+        }
+    }
 }

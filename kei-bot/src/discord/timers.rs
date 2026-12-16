@@ -3,16 +3,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+use reqwest::Client;
 use tokio::sync::watch;
 
-use crate::state::{AppState, BotCommand, MusicCommand, SleepTimerAction, VoiceStatus};
+use crate::{
+    discord::ui_embeds::sync_music_panel,
+    state::{AppState, BotCommand, MusicCommand, SleepTimerAction, VoiceStatus},
+};
 
 const AUTO_LEAVE_EMPTY_SECS: u64 = 120;
 
-pub fn spawn_background_timers(state: Arc<AppState>, mut shutdown_rx: watch::Receiver<bool>) {
+pub fn spawn_background_timers(
+    state: Arc<AppState>,
+    http: Client,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     tokio::spawn(async move {
         let mut empty_since: Option<(u64, u64, Instant)> = None;
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -23,6 +32,15 @@ pub fn spawn_background_timers(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 }
                 _ = ticker.tick() => {
                     let now = Instant::now();
+
+                    // 0. Live progress bar sync on active Discord Music Panel
+                    if state.music_panel_target().is_some()
+                        && state.current_track().is_some()
+                        && !state.is_music_paused()
+                        && !state.is_paused()
+                    {
+                        sync_music_panel(&http, &state).await;
+                    }
 
                     // 1. Sleep Timer check
                     if let Some(timer) = state.get_sleep_timer() {
