@@ -250,7 +250,7 @@ pub fn build_voice_panel(state: &AppState) -> Value {
                     {
                         "type": 2,
                         "style": 2,
-                        "label": "🗣️ Voice AI (Dev)",
+                        "label": "🗣️ Voice AI",
                         "custom_id": "ai:voice_panel"
                     },
                     {

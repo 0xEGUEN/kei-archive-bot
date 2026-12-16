@@ -509,8 +509,8 @@ pub async fn handle_ai_component(
                 if next { "ON" } else { "OFF" }
             ));
             let notice = format!(
-                "Preferensi Voice AI sekarang: {} (fitur suara VC masih dalam pengembangan).",
-                if next { "ON (Enabled)" } else { "OFF (Disabled)" }
+                "✅ Voice AI diset **{}** *(🚧 fitur suara VC masih dalam pengembangan)*.",
+                if next { "ON" } else { "OFF" }
             );
             let _ = send_interaction_callback(
                 http,

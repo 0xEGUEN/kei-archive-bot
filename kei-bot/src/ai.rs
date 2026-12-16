@@ -13,7 +13,7 @@ use crate::{
 
 pub const AI_DEV_NOTICE: &str = "🚧 **Fitur AI Chat masih dalam tahap pengembangan / belum diaktifkan.**\nAdmin belum mengisi `AI_API_KEY` di `.env` *(mendukung Google Gemini, Groq, OpenRouter, & OpenAI-compatible)*.";
 pub const AI_DISABLED_NOTICE: &str = "⏸️ **Fitur AI Chat sedang dinonaktifkan sementara oleh Admin.**\nAktifkan kembali lewat Web Dashboard → **Admin & Status**.";
-pub const AI_VOICE_DEV_NOTICE: &str = "🚧 **Fitur Voice AI (Kei bicara/ngobrol langsung di VC) masih dalam tahap pengembangan.**\nToggle status sudah disiapkan & tersimpan untuk rilis pipeline suara TTS/STT berikutnya.";
+pub const AI_VOICE_DEV_NOTICE: &str = "🚧 Voice AI masih dalam pengembangan — suara VC belum aktif.";
 
 const MAX_HISTORY_PER_CHANNEL: usize = 12;
 const MAX_TRACKED_CHANNELS: usize = 30;
