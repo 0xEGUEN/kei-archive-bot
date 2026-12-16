@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::{
     discord::{
-        admin::handle_admin_mention,
+        admin::{handle_admin_mention, handle_owner_avatar_message},
         ai::{
             display_name_from_msg, handle_ai_freeform_mention, handle_ai_mention,
             handle_ai_non_mention, ingest_message_users,
@@ -152,7 +152,21 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         return;
     }
 
-    // 2b. Owner/Admin panel & cache/filter reset shortcuts
+    // 2b. Owner avatar shortcut (`@Bot setavatar` / `@Bot pfp`) & Admin panel shortcuts
+    if handle_owner_avatar_message(
+        &http,
+        &state,
+        channel_id,
+        message_id,
+        &msg,
+        &author_name,
+        &cleaned,
+        &cleaned_lower,
+    )
+    .await
+    {
+        return;
+    }
     if handle_admin_mention(
         &http,
         &state,

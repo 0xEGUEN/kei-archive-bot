@@ -424,6 +424,32 @@ pub fn guild_commands_schema() -> Value {
             ]
         },
         {
+            "name": "setavatar",
+            "description": "[Owner] Ubah atau reset foto profil (avatar) bot",
+            "type": 1,
+            "default_member_permissions": "8",
+            "options": [
+                {
+                    "name": "gambar",
+                    "description": "Upload gambar PNG / JPG / GIF",
+                    "type": 11,
+                    "required": false
+                },
+                {
+                    "name": "url",
+                    "description": "Atau tempel link gambar HTTPS (PNG / JPG / GIF)",
+                    "type": 3,
+                    "required": false
+                },
+                {
+                    "name": "reset",
+                    "description": "Set True untuk reset avatar ke default Discord",
+                    "type": 5,
+                    "required": false
+                }
+            ]
+        },
+        {
             "name": "node",
             "description": "Cek status server audio Lavalink & pindah/tambah node",
             "type": 1
@@ -499,7 +525,7 @@ pub async fn register_guild_commands(
     match put_json_with_retry(http, &state.config.token, &url, &body).await {
         Ok(resp) if resp.status().is_success() => {
             state.log(format!(
-                "[Discord UI] Synced all 30 slash commands on guild {guild_id}."
+                "[Discord UI] Synced all 31 slash commands on guild {guild_id}."
             ));
         }
         Ok(resp) => {

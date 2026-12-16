@@ -560,6 +560,60 @@ pub async fn ensure_channel_scanned_and_search_members(
     }
 }
 
+pub async fn update_bot_avatar(
+    http: &Client,
+    state: &AppState,
+    avatar_data_uri: Option<&str>,
+) -> Result<Option<String>, String> {
+    let url = format!("{DISCORD_API}/users/@me");
+    let body = match avatar_data_uri {
+        Some(uri) => json!({ "avatar": uri }),
+        None => json!({ "avatar": Value::Null }),
+    };
+
+    let resp = http
+        .patch(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("❌ Gagal menghubungi Discord API: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let raw_body = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 429 {
+            let retry_after = serde_json::from_str::<Value>(&raw_body)
+                .ok()
+                .and_then(|v| v.get("retry_after").and_then(Value::as_f64))
+                .unwrap_or(60.0);
+            return Err(format!(
+                "⏱️ Discord membatasi penggantian foto profil terlalu sering. Coba lagi dalam **{} detik**.",
+                retry_after.ceil() as u64
+            ));
+        }
+        let msg = serde_json::from_str::<Value>(&raw_body)
+            .ok()
+            .and_then(|v| v.get("message").and_then(Value::as_str).map(String::from))
+            .unwrap_or(raw_body);
+        return Err(format!("❌ Discord menolak perubahan avatar ({status}): {msg}"));
+    }
+
+    let val = resp
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("❌ Respons Discord tidak valid: {e}"))?;
+    let uid = val.get("id").and_then(Value::as_str).unwrap_or("0");
+    let new_url = val.get("avatar").and_then(Value::as_str).map(|av| {
+        let ext = if av.starts_with("a_") { "gif" } else { "png" };
+        format!("https://cdn.discordapp.com/avatars/{uid}/{av}.{ext}?size=256")
+    });
+    if let Ok(mut guard) = state.bot_avatar_url.write() {
+        *guard = new_url.clone();
+    }
+    Ok(new_url)
+}
+
 /// Ensures the bot has (or is connecting to) a voice channel for playback.
 /// Returns `true` if a target already exists or a join/target command was dispatched.
 pub fn ensure_voice_for_play(state: &AppState, guild_id: Option<u64>, user_id: Option<u64>) -> bool {

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::{
     discord::{
-        admin::{handle_admin_component, handle_admin_slash},
+        admin::{handle_admin_component, handle_admin_slash, handle_setavatar_slash},
         ai::{handle_ai_component, handle_ai_menu_slash, handle_ai_ask_slash, handle_ai_reset_slash},
         media_cmd::{handle_media_component, handle_media_slash},
         moderation::{handle_mod_component, handle_mod_slash, is_mod_slash_command},
@@ -110,6 +110,7 @@ async fn handle_slash_command(
             slash_system::handle_system_slash(http, state, interaction, id, token, name).await;
         }
         "admin" => handle_admin_slash(http, state, interaction, id, token).await,
+        "setavatar" => handle_setavatar_slash(http, state, interaction, id, token, user_id, &username).await,
         "ai" => handle_ai_menu_slash(http, state, interaction, id, token).await,
         "ask" => {
             handle_ai_ask_slash(http, state, interaction, id, token, user_id, &username).await;

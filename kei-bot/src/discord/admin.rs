@@ -5,8 +5,12 @@ use serde_json::{json, Value};
 
 use crate::{
     admin_tools::{self, format_filter_label, DEFAULT_RESET_VOLUME},
+    ai_media,
     discord::{
-        rest::{send_channel_reply, send_interaction_callback, user_is_owner_or_admin},
+        rest::{
+            edit_original_interaction, send_channel_reply, send_interaction_callback,
+            update_bot_avatar, user_is_owner_or_admin,
+        },
         slash_commands::reset_and_resync_commands,
         ui_embeds::bot_author,
     },
@@ -365,5 +369,226 @@ pub async fn handle_admin_mention(
         build_admin_panel(state, notice.as_deref()),
     )
     .await;
+    true
+}
+
+pub async fn handle_setavatar_slash(
+    http: &Client,
+    state: &Arc<AppState>,
+    interaction: &Value,
+    id: &str,
+    token: &str,
+    user_id: Option<u64>,
+    username: &str,
+) {
+    if !state.is_bot_owner(user_id) {
+        let _ = send_interaction_callback(
+            http,
+            id,
+            token,
+            json!({
+                "type": 4,
+                "data": {
+                    "content": "🔒 Perintah `/setavatar` khusus hanya untuk **Owner Bot**.",
+                    "flags": 64
+                }
+            }),
+        )
+        .await;
+        return;
+    }
+
+    let options = interaction.pointer("/data/options").and_then(Value::as_array);
+    let get_opt = |opt_name: &str| -> Option<&Value> {
+        options?.iter().find(|o| o.get("name").and_then(Value::as_str) == Some(opt_name))
+    };
+
+    let reset = get_opt("reset")
+        .and_then(|o| o.get("value"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let att_url = get_opt("gambar")
+        .and_then(|o| o.get("value"))
+        .and_then(Value::as_str)
+        .and_then(|att_id| {
+            let p = format!("/data/resolved/attachments/{att_id}/url");
+            interaction.pointer(&p).and_then(Value::as_str)
+        })
+        .map(String::from);
+
+    let url_opt = get_opt("url")
+        .and_then(|o| o.get("value"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if !reset && att_url.is_none() && url_opt.is_none() {
+        let _ = send_interaction_callback(
+            http,
+            id,
+            token,
+            json!({
+                "type": 4,
+                "data": {
+                    "content": "⚠️ Pilih salah satu opsi: upload file **`gambar`** (PNG/JPG/GIF), isi **`url`**, atau set **`reset: True`**.",
+                    "flags": 64
+                }
+            }),
+        )
+        .await;
+        return;
+    }
+
+    let _ = send_interaction_callback(
+        http,
+        id,
+        token,
+        json!({ "type": 5, "data": { "flags": 64 } }),
+    )
+    .await;
+    let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
+
+    let payload = if reset {
+        match update_bot_avatar(http, state, None).await {
+            Ok(_) => {
+                state.log(format!("[Owner] {username} reset bot avatar to default."));
+                json!({ "content": "✅ Foto profil bot berhasil direset ke avatar default Discord." })
+            }
+            Err(err) => json!({ "content": err }),
+        }
+    } else {
+        let img_url = att_url.or(url_opt).unwrap_or_default();
+        match ai_media::fetch_avatar_data_uri(&img_url).await {
+            Ok(data_uri) => match update_bot_avatar(http, state, Some(&data_uri)).await {
+                Ok(new_url) => {
+                    state.log(format!("[Owner] {username} updated bot avatar."));
+                    let mut embed = json!({
+                        "title": "✅ Foto Profil Bot Diperbarui",
+                        "color": 0x2ECC71u32,
+                        "description": "Avatar bot berhasil diganti! *(Di beberapa perangkat Discord, cache gambar perlu beberapa detik untuk ikut berubah.)*"
+                    });
+                    if let Some(u) = new_url {
+                        embed["thumbnail"] = json!({ "url": u });
+                    }
+                    json!({ "embeds": [embed] })
+                }
+                Err(err) => json!({ "content": err }),
+            },
+            Err(err) => json!({ "content": err }),
+        }
+    };
+
+    let _ = edit_original_interaction(http, app_id, token, payload).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_owner_avatar_message(
+    http: &Client,
+    state: &Arc<AppState>,
+    channel_id: &str,
+    message_id: Option<&str>,
+    msg: &Value,
+    author_name: &str,
+    cleaned: &str,
+    cleaned_lower: &str,
+) -> bool {
+    let rest = if cleaned_lower == "setavatar" || cleaned_lower == "pfp" {
+        ""
+    } else if let Some(r) = cleaned_lower
+        .strip_prefix("setavatar ")
+        .or_else(|| cleaned_lower.strip_prefix("pfp "))
+    {
+        let offset = cleaned.len().saturating_sub(r.len());
+        cleaned.get(offset..).unwrap_or("").trim()
+    } else {
+        return false;
+    };
+
+    let author_id = msg
+        .pointer("/author/id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+    if !state.is_bot_owner(author_id) {
+        send_channel_reply(
+            http,
+            state,
+            channel_id,
+            message_id,
+            json!({ "content": "🔒 Perintah ganti foto profil khusus untuk **Owner Bot**." }),
+        )
+        .await;
+        return true;
+    }
+
+    if matches!(
+        rest.to_ascii_lowercase().as_str(),
+        "reset" | "default" | "clear" | "hapus"
+    ) {
+        let payload = match update_bot_avatar(http, state, None).await {
+            Ok(_) => {
+                state.log(format!("[Owner] {author_name} reset bot avatar to default."));
+                json!({ "content": "✅ Foto profil bot berhasil direset ke default." })
+            }
+            Err(err) => json!({ "content": err }),
+        };
+        send_channel_reply(http, state, channel_id, message_id, payload).await;
+        return true;
+    }
+
+    let first_url = |m: &Value| -> Option<String> {
+        m.get("attachments")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|a| a.get("url").and_then(Value::as_str))
+            .map(String::from)
+    };
+    let trimmed_rest = rest.trim_matches(|c| c == '<' || c == '>');
+    let img_url = if trimmed_rest.starts_with("http://") || trimmed_rest.starts_with("https://") {
+        Some(
+            trimmed_rest
+                .split_whitespace()
+                .next()
+                .unwrap_or(trimmed_rest)
+                .to_string(),
+        )
+    } else {
+        first_url(msg).or_else(|| msg.get("referenced_message").and_then(first_url))
+    };
+
+    let Some(target_url) = img_url else {
+        send_channel_reply(
+            http,
+            state,
+            channel_id,
+            message_id,
+            json!({
+                "content": "⚠️ Lampirkan gambar (PNG/JPG/GIF), kirim link `https://...`, atau ketik `setavatar reset` (atau pakai `/setavatar`)."
+            }),
+        )
+        .await;
+        return true;
+    };
+
+    let payload = match ai_media::fetch_avatar_data_uri(&target_url).await {
+        Ok(data_uri) => match update_bot_avatar(http, state, Some(&data_uri)).await {
+            Ok(new_url) => {
+                state.log(format!("[Owner] {author_name} updated bot avatar."));
+                let mut embed = json!({
+                    "title": "✅ Foto Profil Bot Diperbarui",
+                    "color": 0x2ECC71u32,
+                    "description": "Avatar bot berhasil diganti!"
+                });
+                if let Some(u) = new_url {
+                    embed["thumbnail"] = json!({ "url": u });
+                }
+                json!({ "embeds": [embed] })
+            }
+            Err(err) => json!({ "content": err }),
+        },
+        Err(err) => json!({ "content": err }),
+    };
+
+    send_channel_reply(http, state, channel_id, message_id, payload).await;
     true
 }

@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use crate::{
     discord::{
+        admin::handle_owner_avatar_message,
         ai::{display_name_from_msg, handle_ai_dm_message, handle_ai_mention},
         media_cmd::handle_media_mention,
         panels_extra::{build_info_panel, build_settings_panel},
@@ -52,6 +53,20 @@ pub(super) async fn handle_dm_message(
         return;
     }
     if handle_media_mention(http, state, channel_id, None, &author_name, cleaned).await {
+        return;
+    }
+    if handle_owner_avatar_message(
+        http,
+        state,
+        channel_id,
+        None,
+        msg,
+        &author_name,
+        cleaned,
+        &cleaned_lower,
+    )
+    .await
+    {
         return;
     }
 

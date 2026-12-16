@@ -12,6 +12,7 @@ use crate::{discord::rest::DISCORD_API, state::AppState};
 
 const MAX_AI_IMAGES: usize = 3;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024; // 4 MB per image
+const MAX_AVATAR_BYTES: usize = 8 * 1024 * 1024; // 8 MB Discord avatar limit
 const MAX_OG_HTML_BYTES: usize = 512 * 1024; // 512 KB cap for OpenGraph HTML
 
 pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
@@ -696,6 +697,67 @@ async fn download_candidates(_http: &Client, candidates: Vec<ImageCandidate>) ->
         });
     }
     out
+}
+
+pub async fn fetch_avatar_data_uri(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if !is_safe_public_media_url(trimmed) || !is_safe_resolved_https_url(trimmed).await {
+        return Err(
+            "❌ URL gambar harus HTTPS publik yang valid (tidak boleh mengarah ke IP lokal/privat)."
+                .to_string(),
+        );
+    }
+
+    let safe_http = safe_external_http_client();
+    let resp = timeout(Duration::from_secs(10), safe_http.get(trimmed).send())
+        .await
+        .map_err(|_| "⏱️ Timeout saat mengunduh gambar avatar.".to_string())?
+        .map_err(|e| format!("❌ Gagal mengunduh gambar avatar: {e}"))?;
+
+    if !resp.status().is_success() || !is_safe_public_media_url(resp.url().as_str()) {
+        return Err(format!(
+            "❌ Gagal mengambil gambar (HTTP {}).",
+            resp.status()
+        ));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_AVATAR_BYTES as u64 {
+            return Err("❌ Ukuran gambar melebihi batas maksimal Discord (8 MB).".to_string());
+        }
+    }
+
+    let bytes = timeout(Duration::from_secs(10), resp.bytes())
+        .await
+        .map_err(|_| "⏱️ Timeout saat membaca data gambar.".to_string())?
+        .map_err(|e| format!("❌ Gagal membaca bytes gambar: {e}"))?;
+
+    if bytes.is_empty() {
+        return Err("❌ File gambar kosong.".to_string());
+    }
+    if bytes.len() > MAX_AVATAR_BYTES {
+        return Err("❌ Ukuran gambar melebihi batas maksimal Discord (8 MB).".to_string());
+    }
+
+    let mime = if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        "image/png"
+    } else if bytes.len() >= 3 && &bytes[0..3] == b"\xff\xd8\xff" {
+        "image/jpeg"
+    } else if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Err(
+            "❌ Format WebP belum didukung untuk foto profil bot Discord. Gunakan PNG, JPG, atau GIF."
+                .to_string(),
+        );
+    } else {
+        return Err(
+            "❌ File bukan gambar yang valid. Gunakan gambar berformat PNG, JPG, atau GIF."
+                .to_string(),
+        );
+    };
+
+    let b64 = encode_base64(&bytes);
+    Ok(format!("data:{mime};base64,{b64}"))
 }
 
 pub async fn extract_from_message(http: &Client, state: &AppState, msg: &Value) -> AiMediaPayload {
