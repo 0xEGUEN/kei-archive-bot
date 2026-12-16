@@ -2,6 +2,7 @@ use serde_json::{json, Value};
 
 use crate::{
     ai::{self, AiReadyState},
+    discord::ui_embeds::bot_author,
     state::AppState,
 };
 
@@ -103,6 +104,7 @@ pub fn build_ai_panel(state: &AppState, channel_id: u64, notice: Option<&str>) -
 
     json!({
         "embeds": [{
+            "author": bot_author(state, "AI CHAT & MEDIA ASSISTANT"),
             "title": "🤖 Menu AI Chat (Music-Aware)",
             "color": color,
             "description": description,

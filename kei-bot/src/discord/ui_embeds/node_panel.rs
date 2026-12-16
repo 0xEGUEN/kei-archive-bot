@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 
+use super::bot_author;
 use crate::{music::lavalink, state::AppState};
 
 pub fn build_add_node_modal() -> Value {
@@ -187,7 +188,8 @@ pub fn build_node_panel(state: &AppState) -> Value {
     json!({
         "embeds": [
             {
-                "title": "🌐 Server Audio (Lavalink Node Panel)",
+                "author": bot_author(state, "LAVALINK AUDIO NODES"),
+                "title": "🌐 Server Audio (Lavalink v4)",
                 "color": color,
                 "description": "Ganti server lewat dropdown, atau klik **➕ Tambah Node** untuk memasukkan server Lavalink sendiri (otomatis disimpan).",
                 "fields": [

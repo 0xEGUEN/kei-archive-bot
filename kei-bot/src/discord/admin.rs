@@ -8,6 +8,7 @@ use crate::{
     discord::{
         rest::{send_channel_reply, send_interaction_callback, user_is_owner_or_admin},
         slash_commands::reset_and_resync_commands,
+        ui_embeds::bot_author,
     },
     state::AppState,
 };
@@ -35,7 +36,8 @@ pub fn build_admin_panel(state: &AppState, notice: Option<&str>) -> Value {
 
     json!({
         "embeds": [{
-            "title": "🛡️ Admin Panel — Reset Cache & Filter",
+            "author": bot_author(state, "ADMIN & MAINTENANCE"),
+            "title": "🛡️ Admin Panel — Cache, Filter & Audio",
             "color": color,
             "description": description,
             "fields": [

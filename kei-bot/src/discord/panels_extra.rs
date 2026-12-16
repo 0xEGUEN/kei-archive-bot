@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 use crate::{
     dashboard::routes::build_invite_url,
+    discord::ui_embeds::bot_author,
     music::lyrics::LyricsResult,
     state::{
         format_duration, format_mm_ss, format_track_duration, AppState, SleepTimerAction, Track,
@@ -14,16 +15,17 @@ use crate::{
 pub fn build_progress_bar(pos_ms: u64, duration_secs: Option<u64>) -> String {
     let pos_secs = pos_ms / 1000;
     let Some(dur) = duration_secs.filter(|&d| d > 0) else {
-        return format!("`{}` ▬▬▬▬▬▬▬▬▬▬ 🔴 `LIVE`", format_mm_ss(pos_secs));
+        return format!("`{}` `▬▬▬▬▬▬▬▬▬▬` 🔴 `LIVE`", format_mm_ss(pos_secs));
     };
     let clamped_pos = pos_secs.min(dur);
     let slots: usize = 12;
     let ratio = (clamped_pos as f64 / dur as f64).clamp(0.0, 1.0);
+    let pct = (ratio * 100.0).round() as u64;
     let marker = ((ratio * (slots - 1) as f64).round() as usize).min(slots - 1);
     let mut bar = String::with_capacity(slots * 3);
     for i in 0..slots {
         if i == marker {
-            bar.push('●');
+            bar.push('🔘');
         } else if i < marker {
             bar.push('━');
         } else {
@@ -31,7 +33,7 @@ pub fn build_progress_bar(pos_ms: u64, duration_secs: Option<u64>) -> String {
         }
     }
     format!(
-        "`{}` {} `{}`",
+        "`{}` `{}` `{}` · `{pct}%`",
         format_mm_ss(clamped_pos),
         bar,
         format_mm_ss(dur)
@@ -278,10 +280,11 @@ pub fn build_playlist_panel(state: &AppState) -> Value {
 
     json!({
         "embeds": [{
-            "title": "💾 Saved Playlists (Favorit)",
+            "author": bot_author(state, "SAVED PLAYLISTS"),
+            "title": "💾 Daftar Playlist Tersimpan",
             "color": 0x1DB954u32,
             "description": desc,
-            "footer": { "text": "Disimpan permanen di .bin/playlists.json • Pakai /playlist save / load / delete" }
+            "footer": { "text": "Tersimpan permanen di .bin/playlists.json • /playlist save | load | delete" }
         }],
         "components": components
     })
@@ -318,10 +321,11 @@ pub fn build_timer_panel(state: &AppState) -> Value {
 
     json!({
         "embeds": [{
-            "title": "⏱️ Sleep Timer",
+            "author": bot_author(state, "SLEEP TIMER"),
+            "title": "⏱️ Pengatur Tidur Otomatis",
             "color": color,
             "description": status_val,
-            "footer": { "text": "Cocok buat dengerin musik sebelum tidur — bot otomatis berhenti sesuai jadwal" }
+            "footer": { "text": "Otomatis berhenti atau keluar voice saat waktu habis • /timer [menit]" }
         }],
         "components": [
             {
@@ -395,44 +399,45 @@ pub fn build_settings_panel(state: &AppState) -> Value {
 
     json!({
         "embeds": [{
-            "title": "⚙️ Pengaturan Bot (Live Settings)",
+            "author": bot_author(state, "LIVE SETTINGS"),
+            "title": "⚙️ Pengaturan Bot",
             "color": 0xE67E22u32,
-            "description": "Ubah pengaturan langsung dari Discord tanpa perlu edit `.env` — otomatis tersimpan di `.bin/state.json`.",
+            "description": "Ubah perilaku bot secara live tanpa edit `.env` — otomatis tersimpan di `.bin/state.json`.",
             "fields": [
                 {
                     "name": "🔓 Kontrol Voice Publik",
                     "value": if public {
-                        "🟢 **ON** — Semua member boleh mindahin / leave bot"
+                        "🟢 **ON**\nSemua member boleh kontrol voice"
                     } else {
-                        "🔒 **OFF** — Hanya Owner Bot & Admin / Manage Channels / Move Members"
+                        "🔒 **OFF**\nKhusus Owner / Admin / Move Members"
                     },
-                    "inline": false
+                    "inline": true
                 },
                 {
-                    "name": "🚪 Mode Voice (24/7 vs Auto-Leave)",
+                    "name": "🚪 Mode Voice",
                     "value": if auto_leave {
-                        "🟡 **Auto-Leave Aktif** — Otomatis keluar jika voice kosong 2 menit"
+                        "🟡 **Auto-Leave**\nKeluar jika kosong 2 menit"
                     } else {
-                        "🟢 **24/7 Always-On** — Tetap standby di voice meskipun kosong"
+                        "🟢 **24/7 Always-On**\nStay di voice terus"
                     },
-                    "inline": false
+                    "inline": true
                 },
                 {
-                    "name": "💬 Mode Direct Message (DM)",
+                    "name": "💬 Mode Direct Message",
                     "value": if dm_enabled {
-                        "🟢 **ON** — Bot membalas chat, gambar, stiker, & menu di DM"
+                        "🟢 **ON**\nBalas chat & media di DM"
                     } else {
-                        "⏸️ **OFF** — Bot mengabaikan pesan DM yang masuk"
+                        "⏸️ **OFF**\nPesan DM diabaikan"
                     },
-                    "inline": false
+                    "inline": true
                 },
                 {
                     "name": "🔊 Volume Default",
-                    "value": format!("**`{vol}%`** *(100% paling ringan/passthrough di Lavalink)*"),
+                    "value": format!("**`{vol}%`** *(100% passthrough paling jernih di Lavalink)*"),
                     "inline": false
                 }
             ],
-            "footer": { "text": "Khusus Owner Bot / Server Administrator" }
+            "footer": { "text": "Khusus Owner Bot / Server Administrator • /settings" }
         }],
         "components": [
             {

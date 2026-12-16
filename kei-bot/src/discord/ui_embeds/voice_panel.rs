@@ -1,6 +1,10 @@
 use serde_json::{json, Value};
 
-use crate::state::{format_duration, format_track_duration, AppState, VoiceStatus};
+use super::bot_author;
+use crate::{
+    discord::panels_extra::build_progress_bar,
+    state::{format_duration, AppState, VoiceStatus},
+};
 
 pub fn build_leave_reply(state: &AppState, prev_channel: Option<u64>, was_active: bool) -> Value {
     let bot_name = state
@@ -18,7 +22,7 @@ pub fn build_leave_reply(state: &AppState, prev_channel: Option<u64>, was_active
             "👋 Keluar dari Voice Channel",
             0x95A5A6u32,
             format!(
-                "Bot telah keluar dari {ch_text} dan musik dihentikan (mode Always-On dijeda).\nPakai **`/voice`**, **`@{bot_name} join`**, atau **`@{bot_name} #nama-voice`** kapan saja untuk masuk lagi."
+                "Bot telah keluar dari {ch_text} dan musik dihentikan *(mode Always-On dijeda)*.\nPakai **`/voice`**, **`@{bot_name} join`**, atau **`@{bot_name} #nama-voice`** kapan saja untuk masuk lagi."
             ),
         )
     } else {
@@ -33,6 +37,7 @@ pub fn build_leave_reply(state: &AppState, prev_channel: Option<u64>, was_active
 
     json!({
         "embeds": [{
+            "author": bot_author(state, "VOICE STATUS"),
             "title": title,
             "color": color,
             "description": desc
@@ -75,6 +80,11 @@ pub fn build_voice_panel(state: &AppState) -> Value {
         .ping_ms()
         .map(|ms| format!("`{ms} ms`"))
         .unwrap_or_else(|| "`...`".to_string());
+    let mode_label = if state.auto_leave_empty() {
+        "Auto-Leave"
+    } else {
+        "24/7 Always-On"
+    };
 
     let now_playing = state.current_track();
     let queue_len = state.queue_snapshot().len();
@@ -83,7 +93,7 @@ pub fn build_voice_panel(state: &AppState) -> Value {
 
     let (status_label, color, detail) = match state.get_status() {
         VoiceStatus::Idle => (
-            "⚪ Standby (Belum Pilih Channel)".to_string(),
+            "⚪ Standby".to_string(),
             0x5865F2u32,
             "Pilih voice channel di dropdown bawah atau tag `@Bot #nama-voice`!".to_string(),
         ),
@@ -91,7 +101,7 @@ pub fn build_voice_panel(state: &AppState) -> Value {
             endpoint,
             dave_version,
         } => (
-            "🟢 Connected (Always-On)".to_string(),
+            "🟢 Connected".to_string(),
             0x2ECC71u32,
             format!("DAVE v{dave_version} • `{endpoint}`"),
         ),
@@ -101,12 +111,12 @@ pub fn build_voice_panel(state: &AppState) -> Value {
             "Menghubungkan ke Voice Gateway...".to_string(),
         ),
         VoiceStatus::Paused => (
-            "⏸️ Paused (Left Voice)".to_string(),
+            "⏸️ Paused".to_string(),
             0x95A5A6u32,
             "Auto-rejoin dijeda sementara".to_string(),
         ),
         VoiceStatus::Disconnected { reason } => (
-            "🔴 Disconnected (Auto-Reconnecting)".to_string(),
+            "🔴 Reconnecting".to_string(),
             0xE74C3Cu32,
             reason,
         ),
@@ -125,15 +135,17 @@ pub fn build_voice_panel(state: &AppState) -> Value {
     let music_display = match now_playing {
         Some(t) => {
             let icon = if music_paused { "⏸️" } else { "🎵" };
-            let dur = format_track_duration(t.duration_secs);
-            if queue_len > 0 {
-                format!(
-                    "{icon} [{}]({}) `({dur})` • +{queue_len} antrean",
-                    t.title, t.webpage_url
-                )
+            let bar = build_progress_bar(state.current_position_ms(), t.duration_secs);
+            let extra = if queue_len > 0 {
+                format!(" *(+{queue_len} antrean)*")
             } else {
-                format!("{icon} [{}]({}) `({dur})`", t.title, t.webpage_url)
-            }
+                String::new()
+            };
+            format!(
+                "{icon} **[{}]({})**{extra}\n{bar}",
+                t.title.replace(['[', ']'], ""),
+                t.webpage_url
+            )
         }
         None => "*Tidak ada musik — pakai `/play <judul>` atau `@Bot play <judul>`*".to_string(),
     };
@@ -155,16 +167,18 @@ pub fn build_voice_panel(state: &AppState) -> Value {
     json!({
         "embeds": [
             {
-                "title": "🎧 Always-On Voice & Music Panel",
+                "author": bot_author(state, "ALWAYS-ON VOICE & MUSIC"),
+                "title": "🎧 Kontrol Voice Channel",
                 "color": color,
                 "fields": [
-                    { "name": "Status", "value": status_label, "inline": true },
-                    { "name": "Voice Channel", "value": channel_display, "inline": true },
-                    { "name": "Audio State", "value": audio_label, "inline": true },
-                    { "name": "Uptime", "value": format!("`{uptime}`"), "inline": true },
-                    { "name": "Ping", "value": ping_str, "inline": true },
-                    { "name": "Now Playing", "value": music_display, "inline": false },
-                    { "name": "Detail", "value": detail, "inline": false }
+                    { "name": "📡 Status", "value": status_label, "inline": true },
+                    { "name": "🔊 Channel", "value": channel_display, "inline": true },
+                    { "name": "♾️ Mode", "value": format!("`{mode_label}`"), "inline": true },
+                    { "name": "🎙️ Audio State", "value": audio_label, "inline": true },
+                    { "name": "⏱️ Uptime & Ping", "value": format!("`{uptime}` • {ping_str}"), "inline": true },
+                    { "name": "🔊 Volume", "value": format!("`{}%`", state.volume_percent()), "inline": true },
+                    { "name": "🎶 Sedang Diputar", "value": music_display, "inline": false },
+                    { "name": "🛰️ Koneksi", "value": detail, "inline": false }
                 ],
                 "footer": {
                     "text": "Pakai /play <judul>, /skip, /stop, /queue atau @Bot #nama-voice"
