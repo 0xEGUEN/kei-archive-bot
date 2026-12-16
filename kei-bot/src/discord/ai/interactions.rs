@@ -108,7 +108,7 @@ async fn run_deferred_ai_reply(
         can_control_voice,
         allow_actions,
     };
-    match ai::chat(http, state, ch_u64, &action_ctx, prompt, &media).await {
+    match ai::chat(http, state, ch_u64, &action_ctx, prompt, &media, false).await {
         Ok(reply) => {
             let chunks = if reply.text.trim().is_empty() && !reply.media_cards.is_empty() {
                 Vec::new()

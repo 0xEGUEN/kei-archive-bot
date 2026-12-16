@@ -1,8 +1,35 @@
-use std::{env, fs, path::Path};
+use std::{
+    env, fs,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+};
 
 use serde_json::{json, Value};
 
 pub const STATE_FILE: &str = ".bin/state.json";
+
+static FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Serializes atomic write-and-rename updates across tasks so `.tmp` paths never collide.
+pub fn atomic_write_file(target: &str, contents: &str) {
+    let _guard = FILE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = Path::new(target).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = format!("{target}.{}.{seq}.tmp", std::process::id());
+    if fs::write(&tmp, contents).is_ok() {
+        if fs::rename(&tmp, target).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct PresenceConfig {
@@ -272,13 +299,7 @@ pub fn write_saved_state(
         "ai_total_tokens": ai_usage.total_tokens,
         "ai_request_count": ai_usage.request_count
     });
-    if let Some(parent) = Path::new(STATE_FILE).parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = format!("{STATE_FILE}.tmp");
-    if fs::write(&tmp, data.to_string()).is_ok() {
-        let _ = fs::rename(&tmp, STATE_FILE);
-    }
+    atomic_write_file(STATE_FILE, &data.to_string());
 }
 
 fn parse_bool_env(name: &str, default: bool) -> bool {

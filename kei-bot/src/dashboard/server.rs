@@ -1,4 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use reqwest::Client as HttpClient;
 use serde_json::{json, Value};
@@ -17,9 +22,55 @@ const JS_CORE: &str = include_str!("web/js/core.js");
 const JS_MUSIC: &str = include_str!("web/js/music.js");
 const JS_ADMIN_AI: &str = include_str!("web/js/admin_ai.js");
 const JS_STATUS: &str = include_str!("web/js/status.js");
-const MAX_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+const MAX_AUTH_FAILURES: u32 = 8;
+
+#[derive(Default)]
+struct AuthRateLimiter {
+    attempts: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+impl AuthRateLimiter {
+    fn is_blocked(&self, ip: IpAddr) -> bool {
+        let Ok(mut map) = self.attempts.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if let Some(&(count, first_at)) = map.get(&ip) {
+            if now.saturating_duration_since(first_at) > AUTH_WINDOW {
+                map.remove(&ip);
+                return false;
+            }
+            return count >= MAX_AUTH_FAILURES;
+        }
+        false
+    }
+
+    fn record_failure(&self, ip: IpAddr) {
+        let Ok(mut map) = self.attempts.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if map.len() > 256 {
+            map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= AUTH_WINDOW);
+        }
+        let entry = map.entry(ip).or_insert((0, now));
+        if now.saturating_duration_since(entry.1) > AUTH_WINDOW {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+
+    fn record_success(&self, ip: IpAddr) {
+        if let Ok(mut map) = self.attempts.lock() {
+            map.remove(&ip);
+        }
+    }
+}
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -55,6 +106,7 @@ pub fn spawn_dashboard_server(
 
     let port = state.config.web_port;
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let auth_limiter = Arc::new(AuthRateLimiter::default());
     tokio::spawn(async move {
         let addr = format!("0.0.0.0:{port}");
         let listener = match TcpListener::bind(&addr).await {
@@ -77,16 +129,17 @@ pub fn spawn_dashboard_server(
                 }
                 accepted = listener.accept() => {
                     match accepted {
-                        Ok((stream, _)) => {
+                        Ok((stream, peer_addr)) => {
                             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                                 drop(stream);
                                 continue;
                             };
                             let st = Arc::clone(&state);
                             let http_c = http.clone();
+                            let limiter = Arc::clone(&auth_limiter);
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let _ = handle_client(stream, st, http_c).await;
+                                let _ = handle_client(stream, peer_addr.ip(), st, http_c, limiter).await;
                             });
                         }
                         Err(err) => {
@@ -102,8 +155,10 @@ pub fn spawn_dashboard_server(
 
 async fn handle_client(
     mut stream: TcpStream,
+    peer_ip: IpAddr,
     state: Arc<AppState>,
     http: HttpClient,
+    auth_limiter: Arc<AuthRateLimiter>,
 ) -> Result<(), String> {
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 1024];
@@ -258,8 +313,26 @@ async fn handle_client(
         ("GET", "/health") => {
             write_response(&mut stream, "200 OK", "text/plain; charset=utf-8", b"ok").await;
         }
+        ("HEAD", "/health") => {
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+            let _ = timeout(IO_TIMEOUT, stream.write_all(header.as_bytes())).await;
+            let _ = timeout(IO_TIMEOUT, stream.flush()).await;
+        }
         ("GET", "/invite") => {
+            if state.config.web_password.is_some() && auth_limiter.is_blocked(peer_ip) {
+                write_response(
+                    &mut stream,
+                    "429 Too Many Requests",
+                    "text/plain; charset=utf-8",
+                    b"Too many failed auth attempts, retry in 1 minute.",
+                )
+                .await;
+                return Ok(());
+            }
             if !is_authorized(&state, auth_header.as_deref()) {
+                if auth_header.is_some() {
+                    auth_limiter.record_failure(peer_ip);
+                }
                 write_response(
                     &mut stream,
                     "401 Unauthorized",
@@ -269,6 +342,7 @@ async fn handle_client(
                 .await;
                 return Ok(());
             }
+            auth_limiter.record_success(peer_ip);
             if let Some(url) = routes::build_invite_url(&state) {
                 let header = format!(
                     "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
@@ -286,7 +360,25 @@ async fn handle_client(
             }
         }
         ("GET", "/api/status") => {
+            if state.config.web_password.is_some() && auth_limiter.is_blocked(peer_ip) {
+                let err = json!({
+                    "auth_required": true,
+                    "authenticated": false,
+                    "error": "Terlalu banyak percobaan password gagal, coba lagi 1 menit."
+                });
+                write_response(
+                    &mut stream,
+                    "429 Too Many Requests",
+                    "application/json; charset=utf-8",
+                    err.to_string().as_bytes(),
+                )
+                .await;
+                return Ok(());
+            }
             if !is_authorized(&state, auth_header.as_deref()) {
+                if auth_header.is_some() {
+                    auth_limiter.record_failure(peer_ip);
+                }
                 let payload = json!({
                     "auth_required": true,
                     "authenticated": false
@@ -300,6 +392,7 @@ async fn handle_client(
                 .await;
                 return Ok(());
             }
+            auth_limiter.record_success(peer_ip);
             let payload = routes::build_status_json(&state);
             write_response(
                 &mut stream,
@@ -327,7 +420,20 @@ async fn handle_client(
                 return Ok(());
             }
 
+            if state.config.web_password.is_some() && auth_limiter.is_blocked(peer_ip) {
+                let err = json!({ "error": "Terlalu banyak percobaan password gagal. Tunggu 1 menit." });
+                write_response(
+                    &mut stream,
+                    "429 Too Many Requests",
+                    "application/json; charset=utf-8",
+                    err.to_string().as_bytes(),
+                )
+                .await;
+                return Ok(());
+            }
+
             if !is_authorized(&state, auth_header.as_deref()) {
+                auth_limiter.record_failure(peer_ip);
                 let err = json!({ "error": "Password salah atau belum diisi (WEB_PASSWORD)." });
                 write_response(
                     &mut stream,
@@ -338,6 +444,7 @@ async fn handle_client(
                 .await;
                 return Ok(());
             }
+            auth_limiter.record_success(peer_ip);
 
             let Ok(req_json) = serde_json::from_slice::<Value>(body_slice) else {
                 let err = json!({ "error": "JSON tidak valid." });

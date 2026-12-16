@@ -381,24 +381,6 @@ pub fn split_discord_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-pub fn peek_cooldown(state: &AppState, user_id: Option<u64>) -> Result<(), u64> {
-    let Some(uid) = user_id else {
-        return Ok(());
-    };
-    let cd = Duration::from_secs(state.config.ai.cooldown_secs);
-    let now = Instant::now();
-    if let Ok(map) = state.ai_cooldowns.read() {
-        if let Some(last) = map.get(&uid) {
-            let elapsed = now.saturating_duration_since(*last);
-            if elapsed < cd {
-                let rem = (cd - elapsed).as_secs().max(1);
-                return Err(rem);
-            }
-        }
-    }
-    Ok(())
-}
-
 pub fn check_cooldown(state: &AppState, user_id: Option<u64>) -> Result<(), u64> {
     let Some(uid) = user_id else {
         return Ok(());
@@ -585,6 +567,7 @@ pub async fn chat(
     ctx: &AiActionContext,
     user_prompt: &str,
     media: &AiMediaPayload,
+    cooldown_reserved: bool,
 ) -> Result<AiChatReply, String> {
     let api_key = match ready_state(state) {
         AiReadyState::NoApiKey => return Err(AI_DEV_NOTICE.to_string()),
@@ -602,10 +585,12 @@ pub async fn chat(
         return Err("Ketik pesan atau lampirkan gambar/stiker untuk ditanyakan ke AI.".to_string());
     }
 
-    if let Err(wait_secs) = check_cooldown(state, ctx.user_id) {
-        return Err(format!(
-            "⏳ Tunggu **{wait_secs} detik** lagi sebelum kirim pesan AI berikutnya."
-        ));
+    if !cooldown_reserved {
+        if let Err(wait_secs) = check_cooldown(state, ctx.user_id) {
+            return Err(format!(
+                "⏳ Tunggu **{wait_secs} detik** lagi sebelum kirim pesan AI berikutnya."
+            ));
+        }
     }
     let effective_prompt = if cleaned_prompt.is_empty() {
         "Lihat gambar/stiker yang baru aku kirim ini dan tanggapi dengan santai."

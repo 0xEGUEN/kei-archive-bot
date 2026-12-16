@@ -206,7 +206,7 @@ async function refreshStatus() {
     updateMiniPlayerVisibility();
 
     const canSeek = !!(np && np.duration_secs > 0);
-    document.getElementById("btnMusicBack").disabled = !s.has_history;
+    document.getElementById("btnMusicBack").disabled = !s.has_history && !np;
     document.getElementById("btnSeekBack").disabled = !canSeek;
     document.getElementById("btnSeekFwd").disabled = !canSeek;
     const btnMP = document.getElementById("btnMusicPause");

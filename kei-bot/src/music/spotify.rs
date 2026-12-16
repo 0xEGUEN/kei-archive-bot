@@ -201,7 +201,8 @@ pub async fn resolve_spotify_input(
                 .ok_or_else(|| "Daftar lagu Spotify kosong atau privat.".to_string())?;
 
             let mut tracks = Vec::new();
-            for item in track_items.iter().take(25) {
+            let total_items = track_items.len();
+            for item in track_items.iter().take(50) {
                 let Some(t) = item.get("title").and_then(Value::as_str) else {
                     continue;
                 };
@@ -253,10 +254,17 @@ pub async fn resolve_spotify_input(
                 );
             }
 
-            state.log(format!(
-                "[Music] Loaded {} track(s) from Spotify '{list_name}' (lazy resolve).",
-                tracks.len()
-            ));
+            if total_items > tracks.len() {
+                state.log(format!(
+                    "[Music] Spotify '{list_name}' memiliki {total_items} lagu; memuat {} lagu pertama.",
+                    tracks.len()
+                ));
+            } else {
+                state.log(format!(
+                    "[Music] Loaded {} track(s) from Spotify '{list_name}' (lazy resolve).",
+                    tracks.len()
+                ));
+            }
             Ok(ResolvedInput::Playlist {
                 name: list_name,
                 tracks,

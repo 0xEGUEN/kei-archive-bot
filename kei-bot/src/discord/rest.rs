@@ -99,7 +99,13 @@ pub fn user_is_owner_or_admin(state: &AppState, interaction: &Value) -> bool {
         return true;
     }
 
-    if state.config.owner_id.is_some() {
+    let has_known_owners = state.config.owner_id.is_some()
+        || state
+            .app_owner_ids
+            .read()
+            .map(|owners| !owners.is_empty())
+            .unwrap_or(false);
+    if has_known_owners {
         return false;
     }
 

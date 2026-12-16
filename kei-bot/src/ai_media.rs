@@ -1,6 +1,10 @@
-use std::time::Duration;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::OnceLock,
+    time::Duration,
+};
 
-use reqwest::Client;
+use reqwest::{redirect::Policy, Client};
 use serde_json::Value;
 use tokio::time::timeout;
 
@@ -10,20 +14,43 @@ const MAX_AI_IMAGES: usize = 3;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024; // 4 MB per image
 const MAX_OG_HTML_BYTES: usize = 512 * 1024; // 512 KB cap for OpenGraph HTML
 
-/// Blocks SSRF attempts against loopback, link-local, or private network hosts.
-pub fn is_safe_public_media_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
+pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_globally_routable_v4(v4),
+        IpAddr::V6(v6) => is_globally_routable_v6(v6),
     }
-    let host = if authority.starts_with('[') {
-        // Block raw IPv6 literals (loopback/ULA/link-local)
-        return false;
+}
+
+fn is_globally_routable_v4(ip: Ipv4Addr) -> bool {
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64))
+}
+
+fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_globally_routable_v4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local)
+}
+
+/// Validates that a hostname/IP string is not obviously local, private, or link-local.
+pub fn is_safe_public_host(raw_host: &str) -> bool {
+    let host = if raw_host.starts_with('[') {
+        if let Some(inner) = raw_host.strip_prefix('[').and_then(|s| s.split(']').next()) {
+            inner.trim().to_ascii_lowercase()
+        } else {
+            return false;
+        }
     } else {
-        authority
+        raw_host
             .split(':')
             .next()
             .unwrap_or("")
@@ -31,7 +58,6 @@ pub fn is_safe_public_media_url(url: &str) -> bool {
             .to_ascii_lowercase()
     };
     if host.is_empty()
-        || !host.contains('.')
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
@@ -40,19 +66,78 @@ pub fn is_safe_public_media_url(url: &str) -> bool {
     {
         return false;
     }
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        if ip.is_private()
-            || ip.is_loopback()
-            || ip.is_link_local()
-            || ip.is_unspecified()
-            || ip.is_broadcast()
-            || ip.is_multicast()
-            || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
-        {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_globally_routable_ip(ip);
+    }
+    host.contains('.')
+}
+
+/// Resolves DNS and verifies every returned IP is globally routable (anti-DNS-rebinding SSRF check).
+pub async fn verify_public_host_dns(host: &str, port: u16) -> bool {
+    if !is_safe_public_host(host) {
+        return false;
+    }
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return is_globally_routable_ip(ip);
+    }
+    let Ok(Ok(addrs)) = timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((clean, port)),
+    )
+    .await
+    else {
+        return false;
+    };
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if !is_globally_routable_ip(addr.ip()) {
             return false;
         }
     }
-    true
+    any
+}
+
+fn extract_https_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(authority)
+}
+
+/// Blocks SSRF attempts against loopback, link-local, or private network hosts.
+pub fn is_safe_public_media_url(url: &str) -> bool {
+    let Some(authority) = extract_https_host(url) else {
+        return false;
+    };
+    if authority.starts_with('[') {
+        return false;
+    }
+    is_safe_public_host(authority)
+}
+
+/// Shared HTTP client for external media/scraping requests that blocks redirects to unsafe/private URLs.
+pub fn safe_external_http_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(12))
+            .user_agent("kei-archive-bot/1.0")
+            .redirect(Policy::custom(|attempt| {
+                if attempt.previous().len() >= 4 {
+                    attempt.stop()
+                } else if is_safe_public_media_url(attempt.url().as_str()) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .build()
+            .expect("Failed to create safe media HTTP client")
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -521,20 +606,36 @@ fn extract_og_image_from_html(html: &str) -> Option<String> {
     None
 }
 
-async fn resolve_og_image(http: &Client, page_url: &str) -> Option<String> {
-    if !is_safe_public_media_url(page_url) {
+async fn is_safe_resolved_https_url(url: &str) -> bool {
+    let Some(authority) = extract_https_host(url) else {
+        return false;
+    };
+    if authority.starts_with('[') {
+        return false;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+        None => (authority, 443),
+    };
+    verify_public_host_dns(host, port).await
+}
+
+async fn resolve_og_image(_http: &Client, page_url: &str) -> Option<String> {
+    if !is_safe_resolved_https_url(page_url).await {
         return None;
     }
+    let safe_http = safe_external_http_client();
     let resp = timeout(
         Duration::from_secs(5),
-        http.get(page_url)
+        safe_http
+            .get(page_url)
             .header("Accept", "text/html,application/xhtml+xml")
             .send(),
     )
     .await
     .ok()?
     .ok()?;
-    if !resp.status().is_success() {
+    if !resp.status().is_success() || !is_safe_public_media_url(resp.url().as_str()) {
         return None;
     }
     if resp.content_length().is_some_and(|l| l > MAX_OG_HTML_BYTES as u64) {
@@ -548,16 +649,17 @@ async fn resolve_og_image(http: &Client, page_url: &str) -> Option<String> {
     extract_og_image_from_html(&html)
 }
 
-async fn download_candidates(http: &Client, candidates: Vec<ImageCandidate>) -> Vec<AiImageInput> {
+async fn download_candidates(_http: &Client, candidates: Vec<ImageCandidate>) -> Vec<AiImageInput> {
+    let safe_http = safe_external_http_client();
     let mut out = Vec::new();
     for cand in candidates.into_iter().take(MAX_AI_IMAGES) {
-        if !is_safe_public_media_url(&cand.url) {
+        if !is_safe_resolved_https_url(&cand.url).await {
             continue;
         }
-        let Ok(Ok(resp)) = timeout(Duration::from_secs(8), http.get(&cand.url).send()).await else {
+        let Ok(Ok(resp)) = timeout(Duration::from_secs(8), safe_http.get(&cand.url).send()).await else {
             continue;
         };
-        if !resp.status().is_success() {
+        if !resp.status().is_success() || !is_safe_public_media_url(resp.url().as_str()) {
             continue;
         }
         if let Some(len) = resp.content_length() {
@@ -783,7 +885,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        encode_base64, extract_og_image_from_html, has_discord_media, is_safe_public_media_url,
+        encode_base64, extract_og_image_from_html, has_discord_media, is_safe_public_host,
+        is_safe_public_media_url,
     };
 
     #[test]
@@ -796,6 +899,21 @@ mod tests {
         assert!(!is_safe_public_media_url("https://169.254.169.254/latest/meta-data/.png"));
         assert!(!is_safe_public_media_url("https://192.168.1.1/a.png"));
         assert!(!is_safe_public_media_url("https://[::1]/a.png"));
+    }
+
+    #[test]
+    fn validates_public_hosts_for_custom_nodes() {
+        assert!(is_safe_public_host("lava.example.com"));
+        assert!(is_safe_public_host("1.1.1.1"));
+        assert!(!is_safe_public_host("localhost"));
+        assert!(!is_safe_public_host("127.0.0.1"));
+        assert!(!is_safe_public_host("10.0.0.5"));
+        assert!(!is_safe_public_host("192.168.1.10"));
+        assert!(!is_safe_public_host("169.254.169.254"));
+        assert!(!is_safe_public_host("[::1]"));
+        assert!(!is_safe_public_host("[fe80::1]"));
+        assert!(!is_safe_public_host("[::ffff:127.0.0.1]"));
+        assert!(!is_safe_public_host("intranet.local"));
     }
 
     #[test]

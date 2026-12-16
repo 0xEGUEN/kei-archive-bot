@@ -346,12 +346,17 @@ pub fn handle_action(
             Ok(format!("Volume diatur ke {clamped}%."))
         }
         "music_seek" => {
-            if state.current_track().is_none() {
+            let Some(cur) = state.current_track() else {
                 return Err("Tidak ada lagu yang sedang diputar.".to_string());
-            }
+            };
             if let Some(pos_ms) = req_json.get("position_ms").and_then(Value::as_u64) {
-                state.send_music(MusicCommand::Seek(pos_ms));
-                return Ok(format!("Melompat ke {}.", format_mm_ss(pos_ms / 1000)));
+                let max_ms = cur
+                    .duration_secs
+                    .map(|s| s.saturating_mul(1000))
+                    .unwrap_or(u64::MAX);
+                let clamped = pos_ms.min(max_ms.saturating_sub(500));
+                state.send_music(MusicCommand::Seek(clamped));
+                return Ok(format!("Melompat ke {}.", format_mm_ss(clamped / 1000)));
             }
             if let Some(time_str) = req_json.get("time").and_then(Value::as_str) {
                 let (is_rel, secs) = parse_seek_input(time_str)?;
@@ -436,8 +441,9 @@ pub fn handle_action(
                 || stripped.contains('@')
                 || stripped.contains(':')
                 || stripped.chars().any(char::is_whitespace)
+                || !crate::ai_media::is_safe_public_host(&stripped)
             {
-                return Err("Host Lavalink tidak valid (masukkan hostname/IP tanpa port atau path).".to_string());
+                return Err("Host Lavalink harus berupa domain/IP publik yang valid (tanpa localhost/IP privat, port, atau path).".to_string());
             }
             let host = stripped;
             let port = req_json
@@ -473,19 +479,30 @@ pub fn handle_action(
             } else {
                 raw_name.chars().take(40).collect()
             };
-            state.add_custom_lavalink_node(LavalinkNodeConfig {
+            let st_c = Arc::clone(state);
+            let log_name = name.clone();
+            let node_cfg = LavalinkNodeConfig {
                 name: name.clone(),
                 host: host.clone(),
                 port,
                 password,
                 secure,
+            };
+            tokio::spawn(async move {
+                if !crate::ai_media::verify_public_host_dns(&node_cfg.host, node_cfg.port).await {
+                    st_c.log_err(format!(
+                        "[Web UI] Ditolak custom node '{log_name}': host mengarah ke IP lokal/privat."
+                    ));
+                    return;
+                }
+                st_c.add_custom_lavalink_node(node_cfg);
+                st_c.request_lavalink_node(Some(log_name.clone()));
+                st_c.log(format!(
+                    "[Web UI] Added custom Lavalink node '{log_name}' ({host}:{port}, ssl={secure})"
+                ));
             });
-            state.request_lavalink_node(Some(name.clone()));
-            state.log(format!(
-                "[Web UI] Added custom Lavalink node '{name}' ({host}:{port}, ssl={secure})"
-            ));
             Ok(format!(
-                "Node kustom '{name}' disimpan & mencoba terhubung..."
+                "Memverifikasi & menyimpan node kustom '{name}'..."
             ))
         }
         "node_clear_custom" => {

@@ -477,7 +477,7 @@ pub async fn register_guild_commands(
     match put_json_with_retry(http, &state.config.token, &url, &body).await {
         Ok(resp) if resp.status().is_success() => {
             state.log(format!(
-                "[Discord UI] Slash commands (/voice, /leave, /play, /search, /lyrics, /seek, /playlist, /timer, /skip, /stop, /queue, /node, /settings, /admin, /info, /status, /help) synced on guild {guild_id}."
+                "[Discord UI] Synced all 29 slash commands on guild {guild_id}."
             ));
         }
         Ok(resp) => {

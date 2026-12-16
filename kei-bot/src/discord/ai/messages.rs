@@ -138,7 +138,7 @@ async fn send_ai_channel_chat(
         can_control_voice,
         allow_actions,
     };
-    match ai::chat(http, state, channel_id_u64, &action_ctx, prompt, media).await {
+    match ai::chat(http, state, channel_id_u64, &action_ctx, prompt, media, true).await {
         Ok(reply) => {
             let chunks = if reply.text.trim().is_empty() && !reply.media_cards.is_empty() {
                 Vec::new()
@@ -217,7 +217,7 @@ pub async fn handle_ai_dm_message(
         send_channel_reply(http, state, channel_id, None, build_ai_notice_card(state)).await;
         return;
     }
-    if let Err(wait_secs) = ai::peek_cooldown(state, author_id) {
+    if let Err(wait_secs) = ai::check_cooldown(state, author_id) {
         send_channel_reply(
             http,
             state,
@@ -281,7 +281,7 @@ pub async fn handle_ai_non_mention(
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok());
     let author_name = display_name_from_msg(msg);
-    if let Err(wait_secs) = ai::peek_cooldown(state, author_id) {
+    if let Err(wait_secs) = ai::check_cooldown(state, author_id) {
         send_channel_reply(
             http,
             state,
@@ -383,7 +383,7 @@ pub async fn handle_ai_mention(
     {
         let prompt = rest.trim();
         if ai::is_ready(state) {
-            if let Err(wait_secs) = ai::peek_cooldown(state, author_id) {
+            if let Err(wait_secs) = ai::check_cooldown(state, author_id) {
                 send_channel_reply(
                     http,
                     state,
@@ -435,7 +435,7 @@ pub async fn handle_ai_freeform_mention(
 ) {
     match ai::ready_state(state) {
         AiReadyState::Ready => {
-            if let Err(wait_secs) = ai::peek_cooldown(state, author_id) {
+            if let Err(wait_secs) = ai::check_cooldown(state, author_id) {
                 send_channel_reply(
                     http,
                     state,

@@ -24,7 +24,9 @@ pub fn build_queue_embed(state: &AppState) -> Value {
             let progress = build_progress_bar(state.current_position_ms(), t.duration_secs);
             desc.push_str(&format!(
                 "**Sedang Diputar:**\n{icon} **[{}]({})** — *{}*\n{progress}\n\n",
-                t.title, t.webpage_url, t.author
+                t.title.replace(['[', ']'], ""),
+                t.webpage_url,
+                t.author
             ));
         }
         None => {
@@ -47,7 +49,7 @@ pub fn build_queue_embed(state: &AppState) -> Value {
             desc.push_str(&format!(
                 "`{:>2}.` [{}]({}) `({dur})` — {}\n",
                 i + 1,
-                t.title,
+                t.title.replace(['[', ']'], ""),
                 t.webpage_url,
                 t.requested_by
             ));

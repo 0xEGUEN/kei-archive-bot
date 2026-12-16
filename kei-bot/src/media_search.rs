@@ -4,7 +4,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::time::timeout;
 
-use crate::ai_media::is_safe_public_media_url;
+use crate::ai_media::{is_safe_public_media_url, safe_external_http_client};
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
@@ -85,7 +85,7 @@ pub fn extract_tenor_gifs_from_html(html: &str) -> Vec<MediaSearchItem> {
             let after_prefix = &candidate[prefix.len()..];
             let id_seg = after_prefix.split('/').next().unwrap_or("");
             // Strip Tenor's quality suffix (AAAAC / AAAAM) to deduplicate variants of the same GIF
-            let base_id = if id_seg.len() > 5 {
+            let base_id = if id_seg.is_ascii() && id_seg.len() > 5 {
                 &id_seg[..id_seg.len() - 5]
             } else {
                 id_seg
@@ -178,10 +178,15 @@ pub fn extract_bing_image_urls(html: &str, prefer_pinterest: bool) -> Vec<MediaS
     combined
 }
 
-async fn fetch_html_limited(http: &Client, url: &str) -> Result<String, String> {
+async fn fetch_html_limited(_http: &Client, url: &str) -> Result<String, String> {
+    if !is_safe_public_media_url(url) {
+        return Err("URL pencarian media tidak valid.".to_string());
+    }
+    let safe_http = safe_external_http_client();
     let resp = timeout(
         Duration::from_secs(9),
-        http.get(url)
+        safe_http
+            .get(url)
             .header("User-Agent", BROWSER_UA)
             .header("Accept", "text/html,application/xhtml+xml")
             .header("Accept-Language", "en-US,en;q=0.9,id;q=0.8")
@@ -193,6 +198,9 @@ async fn fetch_html_limited(http: &Client, url: &str) -> Result<String, String> 
 
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
+    }
+    if !is_safe_public_media_url(resp.url().as_str()) {
+        return Err("Redirect pencarian media diblokir.".to_string());
     }
     let bytes = timeout(Duration::from_secs(9), resp.bytes())
         .await

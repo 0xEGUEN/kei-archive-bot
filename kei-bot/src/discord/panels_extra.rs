@@ -47,7 +47,7 @@ pub fn build_search_panel(search_id: u64, query: &str, tracks: &[Track]) -> Valu
 
     for (idx, t) in tracks.iter().take(5).enumerate() {
         let dur = format_track_duration(t.duration_secs);
-        let safe_title: String = t.title.chars().take(120).collect();
+        let safe_title: String = t.title.replace(['[', ']'], "").chars().take(120).collect();
         let safe_author: String = t.author.chars().take(80).collect();
         desc.push_str(&format!(
             "`{}.` [{}]({}) — *{}* `({dur})`\n",

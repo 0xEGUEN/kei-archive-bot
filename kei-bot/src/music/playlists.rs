@@ -1,8 +1,6 @@
-use std::{fs, path::Path};
-
 use serde_json::{json, Value};
 
-use crate::state::Track;
+use crate::{config::atomic_write_file, state::Track};
 
 pub const PLAYLISTS_FILE: &str = ".bin/playlists.json";
 const MAX_PLAYLISTS: usize = 25;
@@ -36,16 +34,21 @@ impl SavedTrack {
     }
 
     pub fn to_runtime_track(&self, requested_by: String, requested_by_id: Option<u64>) -> Track {
-        let is_playable_url = (self.webpage_url.starts_with("http://")
-            || self.webpage_url.starts_with("https://"))
+        let is_spotify = self.webpage_url.contains("open.spotify.com/");
+        let is_playable_url = !is_spotify
+            && (self.webpage_url.starts_with("http://")
+                || self.webpage_url.starts_with("https://"))
             && !self.webpage_url.eq_ignore_ascii_case("https://youtube.com")
             && !self.webpage_url.eq_ignore_ascii_case("https://youtube.com/");
         let lazy_query = if is_playable_url {
             self.webpage_url.clone()
-        } else if !self.author.is_empty() && !self.author.eq_ignore_ascii_case("Unknown Artist") {
-            format!("{} {}", self.author, self.title)
+        } else if !self.author.is_empty()
+            && !self.author.eq_ignore_ascii_case("Unknown Artist")
+            && !self.author.eq_ignore_ascii_case("Spotify")
+        {
+            format!("{} - {} audio", self.author, self.title)
         } else {
-            self.title.clone()
+            format!("{} audio", self.title)
         };
 
         Track {
@@ -63,7 +66,7 @@ impl SavedTrack {
 }
 
 pub fn load_playlists() -> Vec<SavedPlaylist> {
-    let Ok(raw) = fs::read_to_string(PLAYLISTS_FILE) else {
+    let Ok(raw) = std::fs::read_to_string(PLAYLISTS_FILE) else {
         return Vec::new();
     };
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
@@ -157,13 +160,7 @@ pub fn write_playlists(playlists: &[SavedPlaylist]) {
         })
         .collect();
 
-    if let Some(parent) = Path::new(PLAYLISTS_FILE).parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = format!("{PLAYLISTS_FILE}.tmp");
-    if fs::write(&tmp, Value::Array(data).to_string()).is_ok() {
-        let _ = fs::rename(&tmp, PLAYLISTS_FILE);
-    }
+    atomic_write_file(PLAYLISTS_FILE, &Value::Array(data).to_string());
 }
 
 pub fn sanitize_playlist_name(raw: &str) -> String {

@@ -152,13 +152,14 @@ pub(super) async fn handle_modal_submit(
     let host_invalid = host.is_empty()
         || host.contains('@')
         || host.contains(':')
-        || host.chars().any(char::is_whitespace);
+        || host.chars().any(char::is_whitespace)
+        || !crate::ai_media::is_safe_public_host(&host);
     if host_invalid || password.is_empty() {
         reply_ephemeral(
             http,
             id,
             token,
-            "❌ Host (tanpa port/spasi) dan Password tidak boleh kosong atau tidak valid.",
+            "❌ Host harus berupa domain/IP publik yang valid (tanpa localhost/IP privat/spasi) dan Password tidak boleh kosong.",
         )
         .await;
         return;
@@ -198,7 +199,8 @@ pub(super) async fn handle_modal_submit(
         None => return,
     };
 
-    let ok = music::lavalink::probe_node(http, &node, false).await;
+    let ok = crate::ai_media::verify_public_host_dns(&node.host, node.port).await
+        && music::lavalink::probe_node(http, &node, false).await;
     if !ok {
         let _ = edit_original_interaction(
             http,

@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     fs,
-    path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -9,7 +8,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::time::timeout;
 
-use crate::{discord::rest::DISCORD_API, state::AppState};
+use crate::{config::atomic_write_file, discord::rest::DISCORD_API, state::AppState};
 
 pub const WARNS_FILE: &str = ".bin/warns.json";
 const MAX_WARNS_PER_USER: usize = 25;
@@ -124,13 +123,7 @@ fn save_warns(store: &WarnStore) {
         root.insert(gid.to_string(), Value::Object(users_map));
     }
 
-    if let Some(parent) = Path::new(WARNS_FILE).parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = format!("{WARNS_FILE}.tmp");
-    if fs::write(&tmp, Value::Object(root).to_string()).is_ok() {
-        let _ = fs::rename(&tmp, WARNS_FILE);
-    }
+    atomic_write_file(WARNS_FILE, &Value::Object(root).to_string());
 }
 
 pub fn add_warn(
@@ -142,7 +135,10 @@ pub fn add_warn(
     mod_id: u64,
 ) -> (WarnEntry, usize) {
     let clean_reason: String = reason.trim().chars().take(300).collect();
-    let mut guard = state.mod_warns.write().expect("mod_warns lock poisoned");
+    let mut guard = state
+        .mod_warns
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     let list = guard.entry((guild_id, user_id)).or_default();
     let next_id = list.iter().map(|w| w.id).max().unwrap_or(0) + 1;
     let entry = WarnEntry {
