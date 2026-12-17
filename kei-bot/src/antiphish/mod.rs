@@ -26,6 +26,8 @@ const MAX_STORED_HASHES: usize = 250;
 const MAX_RECENT_INCIDENTS: usize = 25;
 const MAX_TRACKED_MSGS_PER_USER: usize = 32;
 const MAX_TRACKED_USERS: usize = 512;
+pub const OFFENSE_WINDOW_SECS: u64 = 7 * 86_400; // 7 hari
+const DISCORD_MAX_TIMEOUT_SECS: u64 = 28 * 86_400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AntiPhishAction {
@@ -84,6 +86,8 @@ pub struct AntiPhishIncident {
     pub deleted_count: usize,
     pub channel_ids: Vec<u64>,
     pub learned_hash_ids: Vec<u64>,
+    pub candidate_hashes: Vec<u64>,
+    pub offense_count: usize,
     pub timestamp: u64,
 }
 
@@ -112,6 +116,7 @@ pub struct AntiPhishStore {
     pub next_incident_id: u64,
     pub hashes: Vec<PhishHashEntry>,
     pub incidents: Vec<AntiPhishIncident>,
+    pub user_offenses: HashMap<(u64, u64), Vec<u64>>,
 
     // Runtime-only tracking (cleared on restart)
     pub recent_user_images: HashMap<(u64, u64), Vec<TrackedImageMsg>>,
@@ -136,6 +141,7 @@ impl Default for AntiPhishStore {
             next_incident_id: 1,
             hashes: Vec::new(),
             incidents: Vec::new(),
+            user_offenses: HashMap::new(),
             recent_user_images: HashMap::new(),
             quarantined_users: HashMap::new(),
             vision_inflight: HashSet::new(),
@@ -318,6 +324,19 @@ pub fn load_store() -> AntiPhishStore {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_u64).collect())
                 .unwrap_or_default();
+            let candidate_hashes = item
+                .get("candidate_hashes")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().and_then(parse_hash_hex))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let offense_count = item
+                .get("offense_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as usize;
             let timestamp = item.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
             store.incidents.push(AntiPhishIncident {
                 id,
@@ -329,8 +348,33 @@ pub fn load_store() -> AntiPhishStore {
                 deleted_count,
                 channel_ids,
                 learned_hash_ids,
+                candidate_hashes,
+                offense_count,
                 timestamp,
             });
+        }
+    }
+
+    if let Some(off_obj) = val.get("user_offenses").and_then(Value::as_object) {
+        let now = now_unix_secs();
+        for (key_str, arr_val) in off_obj {
+            let Some((g_str, u_str)) = key_str.split_once(':') else {
+                continue;
+            };
+            let (Ok(gid), Ok(uid)) = (g_str.parse::<u64>(), u_str.parse::<u64>()) else {
+                continue;
+            };
+            let Some(arr) = arr_val.as_array() else {
+                continue;
+            };
+            let ts_list: Vec<u64> = arr
+                .iter()
+                .filter_map(Value::as_u64)
+                .filter(|&t| now.saturating_sub(t) <= OFFENSE_WINDOW_SECS)
+                .collect();
+            if !ts_list.is_empty() {
+                store.user_offenses.insert((gid, uid), ts_list);
+            }
         }
     }
 
@@ -382,10 +426,25 @@ impl AntiPhishStore {
                     "deleted_count": i.deleted_count,
                     "channel_ids": i.channel_ids.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
                     "learned_hash_ids": i.learned_hash_ids,
+                    "candidate_hashes": i.candidate_hashes.iter().map(|&h| format_hash_hex(h)).collect::<Vec<_>>(),
+                    "offense_count": i.offense_count,
                     "timestamp": i.timestamp
                 })
             })
             .collect();
+
+        let now = now_unix_secs();
+        let mut offenses_map = serde_json::Map::new();
+        for (&(gid, uid), ts_list) in &self.user_offenses {
+            let fresh: Vec<u64> = ts_list
+                .iter()
+                .copied()
+                .filter(|&t| now.saturating_sub(t) <= OFFENSE_WINDOW_SECS)
+                .collect();
+            if !fresh.is_empty() {
+                offenses_map.insert(format!("{gid}:{uid}"), json!(fresh));
+            }
+        }
 
         let whitelist_json: Vec<String> = self
             .whitelist_channels
@@ -404,7 +463,8 @@ impl AntiPhishStore {
             "whitelist_channels": whitelist_json,
             "blocked_total": self.blocked_total,
             "hashes": hashes_json,
-            "incidents": incidents_json
+            "incidents": incidents_json,
+            "user_offenses": offenses_map
         });
 
         atomic_write_file(ANTIPHISH_FILE, &data.to_string());
@@ -559,6 +619,79 @@ impl AntiPhishStore {
         self.quarantined_users.remove(&(guild_id, user_id));
     }
 
+    /// Computes escalated timeout duration for repeat offenders within 7 days:
+    /// Offense #1: base (e.g. 1h) | #2: 6x / min 6h | #3+: 24x / min 24h (capped at Discord's 28d max).
+    pub fn escalated_timeout_secs(base_secs: u64, offense_count: usize) -> u64 {
+        let base = base_secs.clamp(60, DISCORD_MAX_TIMEOUT_SECS);
+        match offense_count {
+            0 | 1 => base,
+            2 => base
+                .saturating_mul(6)
+                .clamp(6 * 3600, DISCORD_MAX_TIMEOUT_SECS),
+            _ => base
+                .saturating_mul(24)
+                .clamp(24 * 3600, DISCORD_MAX_TIMEOUT_SECS),
+        }
+    }
+
+    pub fn record_user_offense(&mut self, guild_id: u64, user_id: u64, now_unix: u64) -> usize {
+        let list = self.user_offenses.entry((guild_id, user_id)).or_default();
+        list.retain(|&t| now_unix.saturating_sub(t) <= OFFENSE_WINDOW_SECS);
+        list.push(now_unix);
+        if list.len() > 20 {
+            let drain = list.len() - 20;
+            list.drain(0..drain);
+        }
+        list.len()
+    }
+
+    pub fn pop_last_user_offense(&mut self, guild_id: u64, user_id: u64) {
+        if let Some(list) = self.user_offenses.get_mut(&(guild_id, user_id)) {
+            list.pop();
+            if list.is_empty() {
+                self.user_offenses.remove(&(guild_id, user_id));
+            }
+            self.save();
+        }
+    }
+
+    pub fn learn_incident_candidates(
+        &mut self,
+        incident_id: u64,
+        actor: &str,
+    ) -> Result<(usize, usize), String> {
+        let Some(pos) = self.incidents.iter().position(|i| i.id == incident_id) else {
+            return Err(format!("❌ Insiden `#{incident_id}` tidak ditemukan."));
+        };
+        let candidates = self.incidents[pos].candidate_hashes.clone();
+        if candidates.is_empty() {
+            return Err("⚪ Tidak ada kandidat dHash tersimpan pada insiden ini.".to_string());
+        }
+        let label = format!("Manual Approve #{incident_id}");
+        let mut added = 0usize;
+        let mut existing = 0usize;
+        let mut new_ids = Vec::new();
+        for h in candidates {
+            let (hid, inserted) = self.add_hash(h, &label, actor);
+            if inserted {
+                added += 1;
+                new_ids.push(hid);
+            } else {
+                existing += 1;
+            }
+        }
+        if let Some(inc) = self.incidents.iter_mut().find(|i| i.id == incident_id) {
+            for hid in new_ids {
+                if !inc.learned_hash_ids.contains(&hid) {
+                    inc.learned_hash_ids.push(hid);
+                }
+            }
+            inc.candidate_hashes.clear();
+        }
+        self.save();
+        Ok((added, existing))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_incident(
         &mut self,
@@ -570,6 +703,8 @@ impl AntiPhishStore {
         deleted_count: usize,
         channel_ids: Vec<u64>,
         learned_hash_ids: Vec<u64>,
+        candidate_hashes: Vec<u64>,
+        offense_count: usize,
     ) -> u64 {
         let id = self.next_incident_id;
         self.next_incident_id = self.next_incident_id.saturating_add(1);
@@ -586,6 +721,8 @@ impl AntiPhishStore {
                 deleted_count,
                 channel_ids,
                 learned_hash_ids,
+                candidate_hashes,
+                offense_count,
                 timestamp: now_unix_secs(),
             },
         );
@@ -657,5 +794,13 @@ mod tests {
         let matched = store.match_hash(variant);
         assert!(matched.is_some());
         assert_eq!(matched.unwrap().1, 4);
+    }
+
+    #[test]
+    fn escalates_timeout_for_repeat_offenders() {
+        assert_eq!(AntiPhishStore::escalated_timeout_secs(3600, 1), 3600);
+        assert_eq!(AntiPhishStore::escalated_timeout_secs(3600, 2), 21_600);
+        assert_eq!(AntiPhishStore::escalated_timeout_secs(3600, 3), 86_400);
+        assert_eq!(AntiPhishStore::escalated_timeout_secs(86_400, 2), 6 * 86_400);
     }
 }

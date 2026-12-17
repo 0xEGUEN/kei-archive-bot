@@ -12,7 +12,7 @@ use crate::{
     antiphish::{
         compute_dhash64,
         vision::{self, VISION_MIN_CONFIDENCE},
-        AntiPhishAction, TrackedImageMsg,
+        AntiPhishAction, AntiPhishStore, TrackedImageMsg,
     },
     discord::{
         ai::display_name_from_msg,
@@ -377,8 +377,10 @@ pub async fn inspect_guild_message(http: &Client, state: &Arc<AppState>, msg: &V
                     username,
                     spray_reason,
                     "Cross-Channel Spray".to_string(),
+                    content,
                     all_urls,
                     Vec::new(),
+                    false,
                 )
                 .await;
             });
@@ -487,8 +489,10 @@ async fn run_deep_image_scan(
                     username,
                     reason,
                     entry.label,
+                    content,
                     image_urls,
                     computed_hashes,
+                    true,
                 )
                 .await;
             } else {
@@ -569,8 +573,10 @@ async fn run_deep_image_scan(
                 username,
                 reason,
                 verdict.category,
+                content,
                 image_urls,
                 computed_hashes,
+                true,
             )
             .await;
         } else {
@@ -589,32 +595,49 @@ async fn execute_lockdown(
     user_id: u64,
     username: String,
     reason: String,
-    hash_label: String,
+    mut hash_label: String,
+    msg_text: String,
     image_urls: Vec<String>,
     mut precomputed_hashes: Vec<u64>,
+    auto_learn_confirmed: bool,
 ) {
-    let (action, timeout_secs, dm_notify, log_channel_id, recent_msgs) = {
+    let now_unix = now_unix_secs();
+    let (action, base_timeout_secs, dm_notify, ai_vision_enabled, log_channel_id, recent_msgs, offense_count) = {
         let Ok(mut store) = state.antiphish.write() else {
             return;
         };
         let msgs = store.drain_user_recent_msgs(guild_id, user_id);
+        let offense_num = store.record_user_offense(guild_id, user_id, now_unix);
         (
             store.action,
             store.timeout_secs,
             store.dm_notify,
+            store.ai_vision_enabled,
             store.log_channel_id,
             msgs,
+            offense_num,
         )
     };
 
-    let audit_reason = format!("Kei Anti-Phishing: {reason}");
+    let effective_timeout_secs = AntiPhishStore::escalated_timeout_secs(base_timeout_secs, offense_count);
+    let escalated = matches!(action, AntiPhishAction::Timeout) && effective_timeout_secs > base_timeout_secs;
+    let audit_reason = format!("Kei Anti-Phishing (Offense #{offense_count}): {reason}");
 
-    // STEP 1 (PRIORITY #1): LOCK DOWN ACCOUNT FIRST so hacked script cannot spray remaining channels!
+    // STEP 1 (PRIORITY #1): LOCK DOWN ACCOUNT FIRST so hacked script / troll cannot spray remaining channels!
     let action_result: String = match action {
         AntiPhishAction::Timeout => {
-            let until = unix_to_iso8601_utc(now_unix_secs().saturating_add(timeout_secs));
+            let until = unix_to_iso8601_utc(now_unix.saturating_add(effective_timeout_secs));
             match set_member_timeout(http, state, guild_id, user_id, Some(&until), &audit_reason).await {
-                Ok(()) => format!("⏳ Timeout ({})", format_duration_human(timeout_secs)),
+                Ok(()) => {
+                    if escalated {
+                        format!(
+                            "⏳ Timeout ({} • eskalasi pelanggaran #{offense_count})",
+                            format_duration_human(effective_timeout_secs)
+                        )
+                    } else {
+                        format!("⏳ Timeout ({})", format_duration_human(effective_timeout_secs))
+                    }
+                }
                 Err(err) => {
                     state.log_err(format!("[AntiPhish] Failed to timeout {user_id}: {err}"));
                     "⚠️ Gagal Timeout (cek izin Moderate Members / posisi Role Bot)".to_string()
@@ -664,8 +687,10 @@ async fn execute_lockdown(
     let delete_results = join_all(delete_futs).await;
     let deleted_count = delete_results.into_iter().filter(|&ok| ok).count();
 
-    // STEP 3: AUTO-LEARN dHash of all images (up to 4) so future waves are blocked in 2ms without AI!
+    // STEP 3: ANTI HASH-POISONING — compute candidate dHashes, and ONLY auto-learn into blacklist
+    // if confirmed phishing (dHash match or AI Vision >= 85%) so trolls spraying normal memes cannot poison DB!
     let extra_start = if precomputed_hashes.is_empty() { 0 } else { 2 };
+    let mut downloaded_for_verify = Vec::new();
     for url in image_urls.iter().skip(extra_start).take(4usize.saturating_sub(extra_start)) {
         if let Some(img) = vision::download_image_decoded(url).await {
             if let Some(h) = compute_dhash64(&img) {
@@ -673,18 +698,70 @@ async fn execute_lockdown(
                     precomputed_hashes.push(h);
                 }
             }
+            if !auto_learn_confirmed && downloaded_for_verify.len() < 2 {
+                downloaded_for_verify.push(img);
+            }
         }
     }
 
+    let mut should_auto_learn = auto_learn_confirmed;
+    let mut hash_status_note: String;
+
+    if auto_learn_confirmed {
+        hash_status_note = String::new();
+    } else if ai_vision_enabled && state.config.ai.api_key.is_some() && !downloaded_for_verify.is_empty() {
+        match vision::classify_images_with_vision(
+            http,
+            state,
+            &downloaded_for_verify,
+            &msg_text,
+            image_urls.len(),
+        )
+        .await
+        {
+            Some(verdict) if verdict.is_phishing && verdict.confidence >= VISION_MIN_CONFIDENCE => {
+                should_auto_learn = true;
+                hash_label = verdict.category.clone();
+                hash_status_note = format!(
+                    "terkonfirmasi AI {}% ({})",
+                    verdict.confidence, verdict.category
+                );
+            }
+            Some(_) => {
+                hash_status_note =
+                    "🛡️ Ditahan — AI menilai bukan phishing (anti hash-poisoning troll)".to_string();
+            }
+            None => {
+                hash_status_note = format!(
+                    "🛡️ 0 auto-learn ({} kandidat — klik 🧠 Simpan Hash jika scam)",
+                    precomputed_hashes.len()
+                );
+            }
+        }
+    } else {
+        hash_status_note = format!(
+            "🛡️ 0 auto-learn ({} kandidat — klik 🧠 Simpan Hash jika scam)",
+            precomputed_hashes.len()
+        );
+    }
+
     let mut learned_hash_ids = Vec::new();
+    let candidate_hashes = if should_auto_learn {
+        Vec::new()
+    } else {
+        precomputed_hashes.clone()
+    };
+
     let incident_id = {
         let Ok(mut store) = state.antiphish.write() else {
             return;
         };
-        for h in precomputed_hashes {
-            let (hid, inserted) = store.add_hash(h, &hash_label, "Auto-Learn");
-            if inserted {
-                learned_hash_ids.push(hid);
+        if should_auto_learn {
+            for h in precomputed_hashes {
+                let (hid, inserted) = store.add_hash(h, &hash_label, "Auto-Learn");
+                if inserted {
+                    learned_hash_ids.push(hid);
+                }
             }
         }
         store.record_incident(
@@ -696,16 +773,27 @@ async fn execute_lockdown(
             deleted_count,
             affected_channels.clone(),
             learned_hash_ids.clone(),
+            candidate_hashes.clone(),
+            offense_count,
         )
     };
 
+    if should_auto_learn {
+        hash_status_note = if hash_status_note.is_empty() {
+            format!("`+{}` dHash disimpan", learned_hash_ids.len())
+        } else {
+            format!("`+{}` dHash ({hash_status_note})", learned_hash_ids.len())
+        };
+    }
+
     state.log(format!(
-        "[AntiPhish] BLOCKED {username} ({user_id}) on guild {guild_id}: {reason} | action={action_result} | deleted={deleted_count} msg(s) across {} ch | learned={} hash(es).",
+        "[AntiPhish] BLOCKED {username} ({user_id}) [offense #{offense_count}] on guild {guild_id}: {reason} | action={action_result} | deleted={deleted_count} msg(s) across {} ch | learned={} candidate={}.",
         affected_channels.len(),
-        learned_hash_ids.len()
+        learned_hash_ids.len(),
+        candidate_hashes.len()
     ));
 
-    // STEP 4: DM Victim (best-effort)
+    // STEP 4: DM Victim / Troll (best-effort)
     if dm_notify && !matches!(action, AntiPhishAction::DeleteOnly) {
         let http_dm = http.clone();
         let st_dm = Arc::clone(state);
@@ -716,6 +804,11 @@ async fn execute_lockdown(
             .and_then(|m| m.get(&guild_id).cloned())
             .unwrap_or_else(|| "server Discord".to_string());
         let action_label = action_result.clone();
+        let repeat_note = if offense_count >= 2 {
+            format!("\n\n⚠️ **Catatan:** Ini pelanggaran ke-**{offense_count}** dalam 7 hari — durasi timeout dinaikkan otomatis.")
+        } else {
+            String::new()
+        };
         tokio::spawn(async move {
             if let Ok(dm_ch) = open_dm_channel(&http_dm, &st_dm, user_id).await {
                 let dm_payload = json!({
@@ -723,7 +816,7 @@ async fn execute_lockdown(
                         "title": "🛡️ Peringatan Keamanan Akun (Anti-Phishing)",
                         "color": 0xE67E22u32,
                         "description": format!(
-                            "Halo! Akunmu di **{guild_name}** baru saja terdeteksi mengirim spam gambar phishing secara otomatis (kemungkinan akunmu terkena hack / token grabber).\n\n**Tindakan otomatis:** {action_label}\n\n**Langkah pengamanan segera:**\n1. Segera **ganti password Discord** kamu.\n2. Aktifkan **2FA (Two-Factor Authentication)**.\n3. Cek *Authorized Apps* di pengaturan Discord dan cabut aplikasi mencurigakan.\n4. Hubungi Admin server jika akunmu sudah aman agar timeout bisa dilepas."
+                            "Halo! Akunmu di **{guild_name}** baru saja terdeteksi mengirim spam gambar phishing secara otomatis (kemungkinan akunmu terkena hack / token grabber).\n\n**Tindakan otomatis:** {action_label}{repeat_note}\n\n**Langkah pengamanan segera:**\n1. Segera **ganti password Discord** kamu.\n2. Aktifkan **2FA (Two-Factor Authentication)**.\n3. Cek *Authorized Apps* di pengaturan Discord dan cabut aplikasi mencurigakan.\n4. Hubungi Admin server jika akunmu sudah aman agar timeout bisa dilepas."
                         )
                     }]
                 });
@@ -732,7 +825,7 @@ async fn execute_lockdown(
         });
     }
 
-    // STEP 5: Post Admin Alert Embed with 1-Click Recovery Buttons
+    // STEP 5: Post Admin Alert Embed with 1-Click Recovery & Manual Learn Hash Buttons
     let alert_channel = log_channel_id.unwrap_or(trigger_channel_id);
     let ch_mentions: String = affected_channels
         .iter()
@@ -748,55 +841,82 @@ async fn execute_lockdown(
         ch_mentions
     };
 
+    let repeat_banner = if offense_count >= 2 {
+        format!(
+            "\n⚠️ **Pelanggaran ke-{offense_count} dalam 7 hari!** *(Kemungkinan troll/iseng berulang atau akun belum diamankan)*"
+        )
+    } else {
+        String::new()
+    };
+
+    let mut alert_buttons = vec![
+        json!({
+            "type": 2,
+            "style": 3,
+            "label": "🔓 Lepas Timeout",
+            "custom_id": format!("ap:untimeout:{user_id}")
+        }),
+        json!({
+            "type": 2,
+            "style": 2,
+            "label": "♻️ False Positive",
+            "custom_id": format!("ap:fp:{user_id}:{incident_id}")
+        }),
+    ];
+
+    if !candidate_hashes.is_empty() {
+        alert_buttons.push(json!({
+            "type": 2,
+            "style": 1,
+            "label": "🧠 Simpan Hash",
+            "custom_id": format!("ap:learn:{incident_id}")
+        }));
+    } else {
+        alert_buttons.push(json!({
+            "type": 2,
+            "style": 1,
+            "label": "🛡️ Panel Anti-Phish",
+            "custom_id": "ap:open"
+        }));
+    }
+
+    alert_buttons.push(json!({
+        "type": 2,
+        "style": 4,
+        "label": "👢 Kick",
+        "custom_id": format!("ap:kick:{user_id}")
+    }));
+    alert_buttons.push(json!({
+        "type": 2,
+        "style": 4,
+        "label": "🔨 Ban 1d",
+        "custom_id": format!("ap:ban:{user_id}")
+    }));
+
     let alert_payload = json!({
         "embeds": [{
             "author": bot_author(state, "ANTI-PHISHING SHIELD"),
-            "title": "🚨 Serangan Phishing Gambar Dihentikan!",
+            "title": if offense_count >= 2 {
+                format!("🚨 Pelanggaran Berulang (#{offense_count}) Dihentikan!")
+            } else {
+                "🚨 Serangan Phishing / Spam Gambar Dihentikan!".to_string()
+            },
             "color": 0xED4245u32,
-            "description": format!("Akun <@{user_id}> (`{username}` • `{user_id}`) ditahan otomatis agar tidak menyebar ke seluruh channel."),
+            "description": format!(
+                "Akun <@{user_id}> (`{username}` • `{user_id}`) ditahan otomatis agar tidak menyebar ke seluruh channel.{repeat_banner}"
+            ),
             "fields": [
                 { "name": "🔍 Pemicu Deteksi", "value": reason, "inline": false },
                 { "name": "⚡ Tindakan", "value": action_result, "inline": true },
                 { "name": "🧹 Pesan Dihapus", "value": format!("`{deleted_count}` pesan di {} channel", affected_channels.len()), "inline": true },
-                { "name": "🧠 Auto-Learn Hash", "value": format!("`+{}` dHash disimpan", learned_hash_ids.len()), "inline": true },
+                { "name": "🧠 Status dHash", "value": hash_status_note, "inline": true },
                 { "name": "📺 Channel Terdampak", "value": ch_summary, "inline": false }
             ],
-            "footer": { "text": format!("Incident #{incident_id} • Pakai tombol di bawah untuk pulihkan jika false positive atau akun korban sudah aman") }
+            "footer": { "text": format!("Incident #{incident_id} • Pelanggaran #{offense_count} (7 hari) • Klik 🧠 Simpan Hash jika benar gambar scam") }
         }],
         "components": [{
             "type": 1,
-            "components": [
-                {
-                    "type": 2,
-                    "style": 3,
-                    "label": "🔓 Lepas Timeout",
-                    "custom_id": format!("ap:untimeout:{user_id}")
-                },
-                {
-                    "type": 2,
-                    "style": 2,
-                    "label": "♻️ False Positive",
-                    "custom_id": format!("ap:fp:{user_id}:{incident_id}")
-                },
-                {
-                    "type": 2,
-                    "style": 4,
-                    "label": "👢 Kick",
-                    "custom_id": format!("ap:kick:{user_id}")
-                },
-                {
-                    "type": 2,
-                    "style": 4,
-                    "label": "🔨 Ban 1d",
-                    "custom_id": format!("ap:ban:{user_id}")
-                },
-                {
-                    "type": 2,
-                    "style": 1,
-                    "label": "🛡️ Panel Anti-Phish",
-                    "custom_id": "ap:open"
-                }
-            ]
+            "components": alert_buttons
         }]
     });
 

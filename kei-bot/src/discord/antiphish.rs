@@ -439,6 +439,7 @@ pub async fn handle_antiphish_component(
             .write()
             .map(|mut s| {
                 s.clear_quarantine(gid, uid);
+                s.pop_last_user_offense(gid, uid);
                 let hash_ids = s
                     .find_incident(inc_id)
                     .map(|i| i.learned_hash_ids)
@@ -453,17 +454,51 @@ pub async fn handle_antiphish_component(
             Err(_) => "Timeout sudah tidak aktif / gagal dilepas",
         };
         state.log(format!(
-            "[AntiPhish] False Positive #{inc_id} by {username}: removed {removed_hashes} hash(es), untimeout user {uid}."
+            "[AntiPhish] False Positive #{inc_id} by {username}: removed {removed_hashes} hash(es), rolled back offense, untimeout user {uid}."
         ));
         reply_ephemeral(
             http,
             id,
             token,
             &format!(
-                "♻️ **False Positive ditandai!** {untimeout_note} untuk <@{uid}> & menghapus `{removed_hashes}` hash dari insiden `#{inc_id}`."
+                "♻️ **False Positive ditandai!** {untimeout_note} untuk <@{uid}>, catatan pelanggaran di-rollback, & menghapus `{removed_hashes}` hash dari insiden `#{inc_id}`."
             ),
         )
         .await;
+        return;
+    }
+
+    if let Some(inc_str) = custom_id.strip_prefix("ap:learn:") {
+        if !user_can_handle_alert(state, interaction) {
+            reply_ephemeral(http, id, token, "🔒 Khusus Admin / Moderator.").await;
+            return;
+        }
+        let Ok(inc_id) = inc_str.parse::<u64>() else {
+            reply_ephemeral(http, id, token, "❌ ID insiden tidak valid.").await;
+            return;
+        };
+        let res = state
+            .antiphish
+            .write()
+            .map(|mut s| s.learn_incident_candidates(inc_id, username))
+            .unwrap_or_else(|_| Err("❌ Gagal mengakses database Anti-Phishing.".to_string()));
+        match res {
+            Ok((added, existing)) => {
+                state.log(format!(
+                    "[AntiPhish] Manual learn from incident #{inc_id} by {username}: +{added} new, {existing} existing."
+                ));
+                reply_ephemeral(
+                    http,
+                    id,
+                    token,
+                    &format!(
+                        "🧠 **Blacklist diperbarui!** Menyimpan `{added}` pola `dHash` baru dari insiden `#{inc_id}` (`{existing}` sudah ada). Gelombang spam gambar ini selanjutnya akan langsung dicegat di channel #1!"
+                    ),
+                )
+                .await;
+            }
+            Err(err) => reply_ephemeral(http, id, token, &err).await,
+        }
         return;
     }
 
