@@ -85,8 +85,9 @@ fn is_image_attachment(att: &Value) -> bool {
     false
 }
 
-fn extract_image_urls(msg: &Value) -> Vec<String> {
+fn extract_image_attachments(msg: &Value) -> (Vec<String>, Vec<u64>) {
     let mut urls = Vec::new();
+    let mut sizes = Vec::new();
     if let Some(atts) = msg.get("attachments").and_then(Value::as_array) {
         for att in atts {
             if !is_image_attachment(att) {
@@ -99,6 +100,11 @@ fn extract_image_urls(msg: &Value) -> Vec<String> {
             {
                 if u.starts_with("https://") && !urls.iter().any(|x| x == u) {
                     urls.push(u.to_string());
+                    if let Some(sz) = att.get("size").and_then(Value::as_u64) {
+                        if sz > 0 {
+                            sizes.push(sz);
+                        }
+                    }
                     if urls.len() >= 4 {
                         break;
                     }
@@ -106,7 +112,7 @@ fn extract_image_urls(msg: &Value) -> Vec<String> {
             }
         }
     }
-    urls
+    (urls, sizes)
 }
 
 fn strip_mentions_len(text: &str) -> usize {
@@ -169,10 +175,13 @@ pub fn is_suspicious_image_drop(image_count: usize, has_mass_mention: bool, cont
 }
 
 /// Checks if a user's recent image messages indicate a cross-channel hacked-account spray attack.
+/// Distinguishes identical file sprays (hacked scripts looping channels) from normal users posting different photos.
 pub fn detect_cross_channel_spray(recent: &[TrackedImageMsg], now: Instant) -> Option<String> {
     let mut multi_img_channels = HashSet::new();
     let mut mass_mention_channels = HashSet::new();
     let mut all_img_channels = HashSet::new();
+    let mut size_to_channels: std::collections::HashMap<u64, HashSet<u64>> =
+        std::collections::HashMap::new();
 
     for item in recent {
         let age = now.saturating_duration_since(item.at).as_secs();
@@ -184,23 +193,48 @@ pub fn detect_cross_channel_spray(recent: &[TrackedImageMsg], now: Instant) -> O
             if item.has_mass_mention {
                 mass_mention_channels.insert(item.channel_id);
             }
+            for &sz in &item.file_sizes {
+                if sz >= 4096 {
+                    size_to_channels
+                        .entry(sz)
+                        .or_default()
+                        .insert(item.channel_id);
+                }
+            }
         }
     }
 
-    if multi_img_channels.len() >= 2 {
+    // 1. Identical image bytes sent across >= 2 channels within 35s (signature of hacked spray scripts!)
+    let dup_channels = size_to_channels
+        .values()
+        .map(HashSet::len)
+        .max()
+        .unwrap_or(0);
+    if dup_channels >= 2 && (multi_img_channels.len() >= 2 || dup_channels >= 3 || !mass_mention_channels.is_empty()) {
         return Some(format!(
-            "Cross-Channel Multi-Image Spray ({} channel dalam {} detik — pola akun dibajak / scam 4 gambar)",
-            multi_img_channels.len(),
-            MULTI_IMAGE_SPRAY_WINDOW_SECS
+            "Cross-Channel Duplicate Image Spray (gambar identik disebar ke {dup_channels} channel dalam {GENERAL_IMAGE_SPRAY_WINDOW_SECS} detik)"
         ));
     }
+
+    // 2. Mass-mention (@everyone/@here) + images across >= 2 channels
     if mass_mention_channels.len() >= 2 {
         return Some(format!(
             "Cross-Channel Mass-Mention Image Spray ({} channel dengan @everyone/@here)",
             mass_mention_channels.len()
         ));
     }
-    if all_img_channels.len() >= 3 {
+
+    // 3. Even if hacker re-encodes every channel to different sizes: >= 3 channels of multi-image drops in 25s
+    if multi_img_channels.len() >= 3 {
+        return Some(format!(
+            "Cross-Channel Multi-Image Flood ({} channel dalam {} detik)",
+            multi_img_channels.len(),
+            MULTI_IMAGE_SPRAY_WINDOW_SECS
+        ));
+    }
+
+    // 4. Rapid image flood across >= 4 distinct channels within 35s
+    if all_img_channels.len() >= 4 {
         return Some(format!(
             "Cross-Channel Image Flood ({} channel berbeda dalam {} detik)",
             all_img_channels.len(),
@@ -281,7 +315,7 @@ pub async fn inspect_guild_message(http: &Client, state: &Arc<AppState>, msg: &V
         return false;
     }
 
-    let image_urls = extract_image_urls(msg);
+    let (image_urls, file_sizes) = extract_image_attachments(msg);
     if image_urls.is_empty() {
         return false;
     }
@@ -309,6 +343,7 @@ pub async fn inspect_guild_message(http: &Client, state: &Arc<AppState>, msg: &V
                 has_mass_mention,
                 at: now,
                 image_urls: image_urls.clone(),
+                file_sizes,
             },
         )
     };
@@ -797,10 +832,35 @@ mod tests {
             has_mass_mention: true,
             at: now,
             image_urls: vec![],
+            file_sizes: vec![84_112, 91_200, 62_304, 77_891],
         }];
         assert!(detect_cross_channel_spray(&one_ch, now).is_none());
 
-        let two_ch = vec![
+        // Normal user sending DIFFERENT photos to 2 channels must NOT trigger false positive!
+        let normal_two_ch = vec![
+            TrackedImageMsg {
+                channel_id: 100,
+                message_id: 1,
+                image_count: 2,
+                has_mass_mention: false,
+                at: now,
+                image_urls: vec![],
+                file_sizes: vec![120_000, 145_000],
+            },
+            TrackedImageMsg {
+                channel_id: 200,
+                message_id: 2,
+                image_count: 2,
+                has_mass_mention: false,
+                at: now,
+                image_urls: vec![],
+                file_sizes: vec![310_400, 285_900],
+            },
+        ];
+        assert!(detect_cross_channel_spray(&normal_two_ch, now).is_none());
+
+        // Hacked account spraying the SAME 4 MrBeast images across 2 channels MUST trigger immediately!
+        let hacked_two_ch = vec![
             TrackedImageMsg {
                 channel_id: 100,
                 message_id: 1,
@@ -808,6 +868,7 @@ mod tests {
                 has_mass_mention: false,
                 at: now,
                 image_urls: vec![],
+                file_sizes: vec![84_112, 91_200, 62_304, 77_891],
             },
             TrackedImageMsg {
                 channel_id: 200,
@@ -816,8 +877,9 @@ mod tests {
                 has_mass_mention: false,
                 at: now,
                 image_urls: vec![],
+                file_sizes: vec![84_112, 91_200, 62_304, 77_891],
             },
         ];
-        assert!(detect_cross_channel_spray(&two_ch, now).is_some());
+        assert!(detect_cross_channel_spray(&hacked_two_ch, now).is_some());
     }
 }

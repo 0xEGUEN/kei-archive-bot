@@ -95,6 +95,7 @@ pub struct TrackedImageMsg {
     pub has_mass_mention: bool,
     pub at: Instant,
     pub image_urls: Vec<String>,
+    pub file_sizes: Vec<u64>,
 }
 
 pub struct AntiPhishStore {
