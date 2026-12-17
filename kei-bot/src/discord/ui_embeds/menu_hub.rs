@@ -162,7 +162,7 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                 {
                     "name": "🛡️ Khusus Owner / Admin / Moderator",
                     "value": format!(
-                        "> `/admin` atau `@{bot_name} admin` — Buka Admin Panel (**Reset Cache, Filter Audio, Volume 100%, & History**)\n> `/setavatar` atau `@{bot_name} setavatar` — Ganti/reset foto profil bot *(khusus Owner)*\n> `/kick` • `/ban` • `/unban` • `/timeout` • `/untimeout` • `/warn` • `/warnings` • `/purge` — Moderasi member & hapus pesan\n> `/status <text> [type] [online]` — Ubah custom status bot *(Listening / Playing / Watching)*\n> `@{bot_name} resetcache` • `@{bot_name} resetfilter` • `@{bot_name} resetcmd`"
+                        "> `/admin` atau `@{bot_name} admin` — Buka Admin Panel (**Reset Cache, Filter Audio, Volume 100%, & History**)\n> `/setavatar` atau `@{bot_name} setavatar` — Ganti/reset foto profil bot *(khusus Owner)*\n> DM `send <channel_id> <pesan>` / `dm <user_id> <pesan>` — Kirim pesan ke channel atau DM user *(khusus Owner)*\n> `/kick` • `/ban` • `/unban` • `/timeout` • `/untimeout` • `/warn` • `/warnings` • `/purge` — Moderasi member & hapus pesan\n> `/status <text> [type] [online]` — Ubah custom status bot *(Listening / Playing / Watching)*\n> `@{bot_name} resetcache` • `@{bot_name} resetfilter` • `@{bot_name} resetcmd`"
                     ),
                     "inline": false
                 },

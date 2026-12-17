@@ -850,3 +850,119 @@ pub async fn send_channel_reply(
         }
     }
 }
+
+/// Sends a message to a specific Discord channel and returns a descriptive error on failure.
+pub async fn send_channel_message_checked(
+    http: &Client,
+    state: &AppState,
+    channel_id: u64,
+    payload: Value,
+) -> Result<(u64, u64), String> {
+    let url = format!("{DISCORD_API}/channels/{channel_id}/messages");
+    let resp = http
+        .post(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("❌ Gagal menghubungi Discord API: {e}"))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        let val = resp
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("❌ Respons Discord tidak valid: {e}"))?;
+        let ch = val
+            .get("channel_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(channel_id);
+        let mid = val
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        return Ok((ch, mid));
+    }
+
+    let raw_body = resp.text().await.unwrap_or_default();
+    let parsed: Option<Value> = serde_json::from_str(&raw_body).ok();
+    let api_msg = parsed
+        .as_ref()
+        .and_then(|v| v.get("message").and_then(Value::as_str))
+        .unwrap_or(&raw_body);
+    let api_code = parsed
+        .as_ref()
+        .and_then(|v| v.get("code").and_then(Value::as_u64));
+
+    Err(match (status.as_u16(), api_code) {
+        (_, Some(50007)) => {
+            "🔒 Tidak bisa mengirim DM ke user ini: DM mereka tertutup, memblokir bot, atau tidak satu server dengan bot.".to_string()
+        }
+        (403, _) => format!(
+            "🔒 Bot tidak punya akses atau izin **Send Messages** di channel `{channel_id}` ({api_msg})."
+        ),
+        (404, _) => format!(
+            "❌ Channel `{channel_id}` tidak ditemukan atau bot tidak berada di server tersebut."
+        ),
+        (400, _) => format!(
+            "❌ Channel `{channel_id}` menolak pesan (pastikan ID adalah text/thread channel): {api_msg}"
+        ),
+        (429, _) => "⏱️ Terkena rate limit Discord saat mengirim pesan. Coba lagi sebentar.".to_string(),
+        _ => format!("❌ Gagal mengirim pesan ke `{channel_id}` ({status}): {api_msg}"),
+    })
+}
+
+/// Opens (or retrieves) a DM channel with a Discord user by user ID.
+pub async fn open_dm_channel(
+    http: &Client,
+    state: &AppState,
+    user_id: u64,
+) -> Result<u64, String> {
+    let url = format!("{DISCORD_API}/users/@me/channels");
+    let resp = http
+        .post(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .json(&json!({ "recipient_id": user_id.to_string() }))
+        .send()
+        .await
+        .map_err(|e| format!("❌ Gagal menghubungi Discord API: {e}"))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        let val = resp
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("❌ Respons Discord tidak valid: {e}"))?;
+        let dm_ch_id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&id| id > 0)
+            .ok_or_else(|| {
+                "❌ Discord tidak mengembalikan ID DM channel yang valid.".to_string()
+            })?;
+        return Ok(dm_ch_id);
+    }
+
+    let raw_body = resp.text().await.unwrap_or_default();
+    let parsed: Option<Value> = serde_json::from_str(&raw_body).ok();
+    let api_msg = parsed
+        .as_ref()
+        .and_then(|v| v.get("message").and_then(Value::as_str))
+        .unwrap_or(&raw_body);
+    let api_code = parsed
+        .as_ref()
+        .and_then(|v| v.get("code").and_then(Value::as_u64));
+
+    Err(match (status.as_u16(), api_code) {
+        (403, _) | (_, Some(50007)) => format!(
+            "🔒 Tidak bisa membuka DM dengan <@{user_id}> (`{user_id}`): user menutup DM, memblokir bot, atau tidak satu server dengan bot."
+        ),
+        (404, _) => format!("❌ User `{user_id}` tidak ditemukan."),
+        (400, _) => format!("❌ User `{user_id}` tidak valid untuk dikirimi DM ({api_msg})."),
+        (429, _) => "⏱️ Terkena rate limit Discord saat membuka DM. Coba lagi sebentar.".to_string(),
+        _ => format!("❌ Gagal membuka DM ke `{user_id}` ({status}): {api_msg}"),
+    })
+}
