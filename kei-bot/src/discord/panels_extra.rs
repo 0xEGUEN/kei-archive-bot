@@ -13,23 +13,26 @@ use crate::{
 };
 
 pub fn build_progress_bar(pos_ms: u64, duration_secs: Option<u64>) -> String {
+    const WAVE: [char; 16] = [
+        '▂', '▄', '▆', '█', '▅', '▇', '▃', '▆', '█', '▄', '▇', '▅', '▃', '▆', '▄', '▂',
+    ];
     let pos_secs = pos_ms / 1000;
     let Some(dur) = duration_secs.filter(|&d| d > 0) else {
-        return format!("`{}` `▬▬▬▬▬▬▬▬▬▬` 🔴 `LIVE`", format_mm_ss(pos_secs));
+        return format!("`{}` `▂▄▆█▅▇▃▆█▄▇▅` 🔴 `LIVE`", format_mm_ss(pos_secs));
     };
     let clamped_pos = pos_secs.min(dur);
-    let slots: usize = 12;
+    let slots = WAVE.len();
     let ratio = (clamped_pos as f64 / dur as f64).clamp(0.0, 1.0);
     let pct = (ratio * 100.0).round() as u64;
     let marker = ((ratio * (slots - 1) as f64).round() as usize).min(slots - 1);
-    let mut bar = String::with_capacity(slots * 3);
-    for i in 0..slots {
+    let mut bar = String::with_capacity(slots * 4);
+    for (i, ch) in WAVE.iter().enumerate() {
         if i == marker {
             bar.push('🔘');
         } else if i < marker {
-            bar.push('━');
+            bar.push(*ch);
         } else {
-            bar.push('─');
+            bar.push('▁');
         }
     }
     format!(

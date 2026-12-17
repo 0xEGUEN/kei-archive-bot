@@ -106,6 +106,7 @@ pub struct SleepTimer {
 pub enum MusicCommand {
     Enqueue(Track),
     RemoveAt(usize),
+    JumpTo(usize),
     Back,
     Skip,
     Stop,

@@ -151,6 +151,16 @@ pub fn spawn_music_player(
                                 }
                                 sync_music_panel(&http, &state).await;
                             }
+                            Some(MusicCommand::JumpTo(idx)) => {
+                                if let Ok(mut q) = state.music_queue.write() {
+                                    if idx < q.len() {
+                                        if let Some(target) = q.remove(idx) {
+                                            state.log(format!("[Music] Jumping to queued track: {}", target.title));
+                                            q.push_front(target);
+                                        }
+                                    }
+                                }
+                            }
                             Some(MusicCommand::Back) => {
                                 if let Some(prev) = state.pop_history() {
                                     if let Ok(mut q) = state.music_queue.write() {
@@ -511,6 +521,29 @@ pub fn spawn_music_player(
                                     }
                                 }
                                 sync_music_panel(&http, &state).await;
+                            }
+                            Some(MusicCommand::JumpTo(idx)) => {
+                                let jumped = state
+                                    .music_queue
+                                    .write()
+                                    .ok()
+                                    .and_then(|mut q| {
+                                        if idx < q.len() {
+                                            q.remove(idx).map(|target| {
+                                                let title = target.title.clone();
+                                                q.push_front(target);
+                                                title
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                if let Some(title) = jumped {
+                                    state.log(format!("[Music] Jumping to queued track: {title}"));
+                                    skipped = true;
+                                    let _ = lavalink::stop_player(&http, &state, guild_id).await;
+                                    break;
+                                }
                             }
                             Some(MusicCommand::Skip) => {
                                 state.log("[Music] Skipping current track.");

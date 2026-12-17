@@ -10,6 +10,83 @@ use crate::{
     state::{format_track_duration, AppState},
 };
 
+pub fn clean_music_title(raw: &str) -> String {
+    const NOISE_GROUPS: &[&str] = &[
+        "(official music video)",
+        "(official video)",
+        "(official audio)",
+        "(official lyric video)",
+        "(official lyrics video)",
+        "(official visualizer)",
+        "(official mv)",
+        "(music video)",
+        "(lyric video)",
+        "(lyrics video)",
+        "(lyrics)",
+        "(lyric)",
+        "(audio)",
+        "(video)",
+        "(visualizer)",
+        "(hd)",
+        "(4k)",
+        "[official music video]",
+        "[official video]",
+        "[official audio]",
+        "[official lyric video]",
+        "[official mv]",
+        "[music video]",
+        "[lyric video]",
+        "[lyrics]",
+        "[audio]",
+        "[mv]",
+        "[hd]",
+        "[4k]",
+    ];
+    let mut out = raw.to_string();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let lower = out.to_ascii_lowercase();
+        for pat in NOISE_GROUPS {
+            if let Some(idx) = lower.find(pat) {
+                let end = idx + pat.len();
+                out.replace_range(idx..end, " ");
+                changed = true;
+                break;
+            }
+        }
+    }
+    let cleaned = out
+        .replace(['[', ']'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = cleaned.trim_matches(|c: char| c == '-' || c == '|' || c.is_whitespace());
+    if cleaned.is_empty() {
+        raw.replace(['[', ']'], "").trim().to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn source_badge_and_color(url: &str, paused: bool) -> (&'static str, u32) {
+    let low = url.to_ascii_lowercase();
+    let (badge, accent) = if low.contains("music.youtube.com") {
+        ("🟥 YT Music", 0xFF0033u32)
+    } else if low.contains("youtube.com") || low.contains("youtu.be") {
+        ("🔴 YouTube", 0xFF0033u32)
+    } else if low.contains("spotify.com") {
+        ("🟢 Spotify", 0x1DB954u32)
+    } else if low.contains("soundcloud.com") {
+        ("🟠 SoundCloud", 0xFF5500u32)
+    } else if low.contains("deezer.com") {
+        ("🟣 Deezer", 0xA238FFu32)
+    } else {
+        ("🎵 Stream", 0x5865F2u32)
+    };
+    (badge, if paused { 0xF1C40Fu32 } else { accent })
+}
+
 pub fn build_queue_embed(state: &AppState) -> Value {
     let now = state.current_track();
     let queue = state.queue_snapshot();
@@ -109,61 +186,85 @@ pub fn build_music_panel(state: &AppState) -> Value {
             };
             let dur = format_track_duration(t.duration_secs);
             let progress = build_progress_bar(state.current_position_ms(), t.duration_secs);
+            let clean_title = clean_music_title(&t.title);
+            let (source_badge, embed_color) = source_badge_and_color(&t.webpage_url, paused);
+
+            let mut tech_badges = vec![
+                "`🎧 OPUS • 48kHz`".to_string(),
+                format!("`{source_badge}`"),
+                format!("`🔊 {vol}%`"),
+            ];
+            if loop_mode != 0 {
+                tech_badges.push(format!("`🔁 {loop_label}`"));
+            }
+            if autoplay {
+                tech_badges.push("`♾️ AutoPlay`".to_string());
+            }
+            if filter != "off" {
+                tech_badges.push(format!("`🎛️ {filter_label}`"));
+            }
+
             let status_note = if paused { "⏸️ Dijeda • " } else { "" };
-            let filter_note = if filter == "off" {
-                String::new()
-            } else {
-                format!(" • Filter: {filter_label}")
-            };
             let footer_text = format!(
-                "{status_note}AutoPlay: {} • Antrean: {queue_len}{filter_note} • Node: {node_label}",
-                if autoplay { "On" } else { "Off" }
+                "{status_note}Durasi: {dur} • Antrean: {queue_len} lagu • Node: {node_label}"
             );
 
             let mut fields = vec![
-                json!({
-                    "name": "👤 Diminta oleh",
-                    "value": req_display,
-                    "inline": true
-                }),
                 json!({
                     "name": "🎤 Artis / Channel",
                     "value": format!("`{}`", t.author.replace('`', "'")),
                     "inline": true
                 }),
                 json!({
-                    "name": "🔊 Audio & Loop",
-                    "value": format!("`{vol}%` • `{loop_label}`"),
+                    "name": "👤 Diminta oleh",
+                    "value": req_display,
                     "inline": true
                 }),
             ];
 
-            if let Some(next) = queue.first() {
-                let next_dur = format_track_duration(next.duration_secs);
-                let more = if queue_len > 1 {
-                    format!(" *(+{} lainnya)*", queue_len - 1)
-                } else {
-                    String::new()
-                };
+            if queue.is_empty() {
                 fields.push(json!({
-                    "name": "⏭️ Berikutnya di Antrean",
-                    "value": format!("[{}]({}) `({next_dur})`{more}", next.title.replace(['[', ']'], ""), next.webpage_url),
+                    "name": "⏭️ Up Next",
+                    "value": "✨ *Antrean kosong — ketik `/play <judul>` atau aktifkan `♾️ AutoPlay`!*",
+                    "inline": false
+                }));
+            } else {
+                let mut lines: Vec<String> = queue
+                    .iter()
+                    .take(3)
+                    .enumerate()
+                    .map(|(i, nxt)| {
+                        let ndur = format_track_duration(nxt.duration_secs);
+                        let ntitle = clean_music_title(&nxt.title);
+                        let nreq = match nxt.requested_by_id {
+                            Some(uid) => format!("<@{uid}>"),
+                            None => nxt.requested_by.clone(),
+                        };
+                        format!(
+                            "`{}.` [{}]({}) `({ndur})` — {nreq}",
+                            i + 1,
+                            ntitle,
+                            nxt.webpage_url
+                        )
+                    })
+                    .collect();
+                if queue_len > 3 {
+                    lines.push(format!("*...dan {} lagu lainnya*", queue_len - 3));
+                }
+                fields.push(json!({
+                    "name": format!("⏭️ Up Next ({queue_len} antrean)"),
+                    "value": lines.join("\n"),
                     "inline": false
                 }));
             }
 
             let e = json!({
                 "author": author_obj,
-                "color": if paused { 0xF1C40Fu32 } else { 0x5865F2u32 },
+                "color": embed_color,
                 "description": format!(
-                    "### 💿 [{}]({})\n{progress}\n`⏱️ Durasi: {dur}`{}",
-                    t.title.replace(['[', ']'], ""),
+                    "### 💿 [{clean_title}]({})\n{progress}\n{}",
                     t.webpage_url,
-                    if filter == "off" {
-                        String::new()
-                    } else {
-                        format!("  •  `🎛️ {filter_label}`")
-                    }
+                    tech_badges.join(" ")
                 ),
                 "fields": fields,
                 "footer": { "text": footer_text }
@@ -193,124 +294,188 @@ pub fn build_music_panel(state: &AppState) -> Value {
     let loop_style = if loop_mode > 0 { 1 } else { 2 };
     let autoplay_style = if autoplay { 3 } else { 2 };
 
+    let filter_presets: [(&str, &str, &str); 8] = [
+        ("off", "Normal (Off)", "Suara standar tanpa efek"),
+        ("bassboost", "Bassboost", "Tambahan bass lebih dalam"),
+        ("nightcore", "Nightcore", "Tempo & pitch lebih cepat"),
+        ("slowed", "Slowed", "Tempo lebih lambat & santai"),
+        ("vaporwave", "Vaporwave", "Vibe retro chill"),
+        ("8d", "8D Audio", "Efek suara berputar 360°"),
+        ("karaoke", "Karaoke", "Kecilkan vokal lagu"),
+        ("tremolo", "Tremolo", "Efek getar ritmis"),
+    ];
+    let filter_options: Vec<Value> = filter_presets
+        .iter()
+        .map(|(val, label, desc)| {
+            json!({
+                "label": format!("🎛️ {label}"),
+                "value": val,
+                "description": desc,
+                "default": filter == *val
+            })
+        })
+        .collect();
+
+    let mut components = vec![
+        json!({
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "🔉 -10%",
+                    "custom_id": "mp:vol_down"
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "⏮️ Back",
+                    "custom_id": "mp:back",
+                    "disabled": !has_history && !has_music
+                },
+                {
+                    "type": 2,
+                    "style": if paused { 3 } else { 1 },
+                    "label": if paused { "▶️ Resume" } else { "⏸️ Pause" },
+                    "custom_id": "mp:pause",
+                    "disabled": !has_music
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "⏭️ Skip",
+                    "custom_id": "mp:skip",
+                    "disabled": !has_music
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "🔊 +10%",
+                    "custom_id": "mp:vol_up"
+                }
+            ]
+        }),
+        json!({
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "🔀 Shuffle",
+                    "custom_id": "mp:shuffle",
+                    "disabled": queue_len < 2
+                },
+                {
+                    "type": 2,
+                    "style": loop_style,
+                    "label": format!("🔁 Loop: {loop_label}"),
+                    "custom_id": "mp:loop"
+                },
+                {
+                    "type": 2,
+                    "style": 4,
+                    "label": "⏹️ Stop",
+                    "custom_id": "mp:stop",
+                    "disabled": !has_music && queue_len == 0
+                },
+                {
+                    "type": 2,
+                    "style": autoplay_style,
+                    "label": if autoplay { "♾️ AutoPlay: On" } else { "♾️ AutoPlay" },
+                    "custom_id": "mp:autoplay"
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": format!("📜 Antrean ({queue_len})"),
+                    "custom_id": "mp:queue"
+                }
+            ]
+        }),
+        json!({
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "⏪ -15s",
+                    "custom_id": "mp:seek_back",
+                    "disabled": !has_music
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "⏩ +15s",
+                    "custom_id": "mp:seek_fwd",
+                    "disabled": !has_music
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "🎤 Lirik",
+                    "custom_id": "mp:lyrics",
+                    "disabled": !has_music
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "❤️ Simpan",
+                    "custom_id": "pl:save_modal",
+                    "disabled": !has_music && queue_len == 0
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "📖 Menu",
+                    "custom_id": "menu:page:0"
+                }
+            ]
+        }),
+        json!({
+            "type": 1,
+            "components": [{
+                "type": 3,
+                "custom_id": "mp:filter",
+                "placeholder": format!("🎛️ Quick Filter / Equalizer: {filter_label}"),
+                "options": filter_options
+            }]
+        }),
+    ];
+
+    if !queue.is_empty() {
+        let jump_options: Vec<Value> = queue
+            .iter()
+            .take(25)
+            .enumerate()
+            .map(|(idx, nxt)| {
+                let ntitle = clean_music_title(&nxt.title);
+                let ndur = format_track_duration(nxt.duration_secs);
+                let label: String = format!("{}. {ntitle}", idx + 1).chars().take(100).collect();
+                let desc: String = format!("{ndur} • {} — oleh {}", nxt.author, nxt.requested_by)
+                    .chars()
+                    .take(100)
+                    .collect();
+                json!({
+                    "label": label,
+                    "value": idx.to_string(),
+                    "description": desc
+                })
+            })
+            .collect();
+        components.push(json!({
+            "type": 1,
+            "components": [{
+                "type": 3,
+                "custom_id": "mp:jump",
+                "placeholder": format!("⏭️ Loncat ke lagu di antrean ({queue_len} lagu)..."),
+                "options": jump_options
+            }]
+        }));
+    }
+
     json!({
         "embeds": [embed],
-        "components": [
-            {
-                "type": 1,
-                "components": [
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "🔉 -10%",
-                        "custom_id": "mp:vol_down"
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "⏮️ Back",
-                        "custom_id": "mp:back",
-                        "disabled": !has_history && !has_music
-                    },
-                    {
-                        "type": 2,
-                        "style": if paused { 3 } else { 1 },
-                        "label": if paused { "▶️ Resume" } else { "⏸️ Pause" },
-                        "custom_id": "mp:pause",
-                        "disabled": !has_music
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "⏭️ Skip",
-                        "custom_id": "mp:skip",
-                        "disabled": !has_music
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "🔊 +10%",
-                        "custom_id": "mp:vol_up"
-                    }
-                ]
-            },
-            {
-                "type": 1,
-                "components": [
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "🔀 Shuffle",
-                        "custom_id": "mp:shuffle",
-                        "disabled": queue_len < 2
-                    },
-                    {
-                        "type": 2,
-                        "style": loop_style,
-                        "label": format!("🔁 Loop: {loop_label}"),
-                        "custom_id": "mp:loop"
-                    },
-                    {
-                        "type": 2,
-                        "style": 4,
-                        "label": "⏹️ Stop",
-                        "custom_id": "mp:stop",
-                        "disabled": !has_music && queue_len == 0
-                    },
-                    {
-                        "type": 2,
-                        "style": autoplay_style,
-                        "label": if autoplay { "♾️ AutoPlay: On" } else { "♾️ AutoPlay" },
-                        "custom_id": "mp:autoplay"
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": format!("📜 Antrean ({queue_len})"),
-                        "custom_id": "mp:queue"
-                    }
-                ]
-            },
-            {
-                "type": 1,
-                "components": [
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "⏪ -15s",
-                        "custom_id": "mp:seek_back",
-                        "disabled": !has_music
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "⏩ +15s",
-                        "custom_id": "mp:seek_fwd",
-                        "disabled": !has_music
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "🎤 Lirik",
-                        "custom_id": "mp:lyrics",
-                        "disabled": !has_music
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "💾 Simpan",
-                        "custom_id": "pl:save_modal",
-                        "disabled": !has_music && queue_len == 0
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "📖 Menu",
-                        "custom_id": "menu:page:0"
-                    }
-                ]
-            }
-        ]
+        "components": components
     })
 }
 
@@ -332,5 +497,22 @@ pub async fn sync_music_panel(http: &Client, state: &Arc<AppState>) {
         if matches!(resp.status().as_u16(), 403 | 404) {
             state.set_music_panel_target(0, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_music_title;
+
+    #[test]
+    fn cleans_noisy_video_tags_safely() {
+        assert_eq!(
+            clean_music_title("Stromae - papaoutai (Official Video)"),
+            "Stromae - papaoutai"
+        );
+        assert_eq!(
+            clean_music_title("Yorushika [MV] - Say It (Official Audio) [4K]"),
+            "Yorushika - Say It"
+        );
     }
 }

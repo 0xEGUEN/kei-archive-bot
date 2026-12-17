@@ -438,6 +438,23 @@ async fn handle_music_panel_component(
             state.send_music(MusicCommand::ToggleAutoplay);
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
+        "mp:filter" => {
+            if let Some(preset) = interaction.pointer("/data/values/0").and_then(Value::as_str) {
+                let norm = state.set_audio_filter(preset);
+                state.send_music(MusicCommand::SetFilter(norm));
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+        }
+        "mp:jump" => {
+            if let Some(idx) = interaction
+                .pointer("/data/values/0")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                state.send_music(MusicCommand::JumpTo(idx));
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
         "mp:refresh" => {}
         _ => return,
     }
