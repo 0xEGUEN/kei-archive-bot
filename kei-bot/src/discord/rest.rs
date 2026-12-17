@@ -6,7 +6,7 @@ use std::{
 use reqwest::Client;
 use serde_json::{json, Value};
 
-use crate::state::{AppState, BotCommand, VoiceChannelEntry};
+use crate::state::{AppState, BotCommand, TextChannelEntry, VoiceChannelEntry};
 
 pub const DISCORD_API: &str = "https://discord.com/api/v10";
 
@@ -655,6 +655,65 @@ pub async fn refresh_guild_voice_channels(http: &Client, state: &Arc<AppState>, 
     };
 
     store_voice_channels_from_slice(state, guild_id, &items);
+    store_text_channels_from_slice(state, guild_id, &items);
+}
+
+pub fn store_text_channels_from_slice(state: &AppState, guild_id: u64, items: &[Value]) {
+    let mut channels: Vec<(i64, TextChannelEntry)> = items
+        .iter()
+        .filter_map(|item| {
+            let kind = item.get("type").and_then(Value::as_u64)? as u8;
+            if kind != 0 && kind != 5 {
+                return None;
+            }
+            let id = item.get("id").and_then(Value::as_str)?.parse::<u64>().ok()?;
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("channel")
+                .to_string();
+            let pos = item.get("position").and_then(Value::as_i64).unwrap_or(0);
+            Some((
+                pos,
+                TextChannelEntry {
+                    guild_id,
+                    id,
+                    name,
+                },
+            ))
+        })
+        .collect();
+
+    channels.sort_by_key(|(pos, _)| *pos);
+    let list: Vec<TextChannelEntry> = channels.into_iter().map(|(_, c)| c).collect();
+
+    if let Ok(mut guard) = state.text_channels.write() {
+        guard.insert(guild_id, list);
+    }
+}
+
+pub async fn fetch_channel_guild_id(
+    http: &Client,
+    state: &AppState,
+    channel_id: u64,
+) -> Option<u64> {
+    if let Some(gid) = state.find_text_channel_guild(channel_id) {
+        return Some(gid);
+    }
+    let url = format!("{DISCORD_API}/channels/{channel_id}");
+    let resp = http
+        .get(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    val.get("guild_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
 }
 
 pub fn store_voice_channels_from_slice(state: &AppState, guild_id: u64, items: &[Value]) {
@@ -965,4 +1024,23 @@ pub async fn open_dm_channel(
         (429, _) => "⏱️ Terkena rate limit Discord saat membuka DM. Coba lagi sebentar.".to_string(),
         _ => format!("❌ Gagal membuka DM ke `{user_id}` ({status}): {api_msg}"),
     })
+}
+
+/// Splits long text into Discord-safe chunks and sends them sequentially to `channel_id`.
+pub async fn send_chunked_text_checked(
+    http: &Client,
+    state: &AppState,
+    channel_id: u64,
+    text: &str,
+) -> Result<usize, String> {
+    let chunks = crate::ai::split_discord_chunks(text, 1950);
+    let total = chunks.len();
+    for chunk in chunks {
+        let payload = json!({
+            "content": chunk,
+            "allowed_mentions": { "parse": ["users"] }
+        });
+        send_channel_message_checked(http, state, channel_id, payload).await?;
+    }
+    Ok(total)
 }

@@ -139,6 +139,13 @@ pub struct VoiceChannelEntry {
 }
 
 #[derive(Clone, Debug)]
+pub struct TextChannelEntry {
+    pub guild_id: u64,
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
 pub enum VoiceStatus {
     Idle,
     Connecting,
@@ -168,6 +175,7 @@ pub struct AppState {
     pub gateway_ping_ms: AtomicU64,
     pub voice_status: RwLock<VoiceStatus>,
     pub voice_channels: RwLock<HashMap<u64, Vec<VoiceChannelEntry>>>,
+    pub text_channels: RwLock<HashMap<u64, Vec<TextChannelEntry>>>,
     pub guild_names: RwLock<HashMap<u64, String>>,
     pub guild_owners: RwLock<HashMap<u64, u64>>,
     pub guild_roles: RwLock<HashMap<u64, HashMap<u64, u64>>>,
@@ -293,6 +301,7 @@ impl AppState {
             gateway_ping_ms: AtomicU64::new(0),
             voice_status: RwLock::new(initial_status),
             voice_channels: RwLock::new(HashMap::new()),
+            text_channels: RwLock::new(HashMap::new()),
             guild_names: RwLock::new(HashMap::new()),
             guild_owners: RwLock::new(HashMap::new()),
             guild_roles: RwLock::new(HashMap::new()),
@@ -607,6 +616,69 @@ impl AppState {
         out
     }
 
+    pub fn known_all_guild_members_flat(&self) -> Vec<(u64, String)> {
+        let Ok(guilds) = self.guild_members.read() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for members in guilds.values() {
+            for (&uid, aliases) in members {
+                for alias in aliases {
+                    out.push((uid, alias.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_member_matches<'a>(
+        members_iter: impl Iterator<Item = (&'a u64, &'a Vec<String>)>,
+        tokens: &[String],
+        limit: usize,
+    ) -> Vec<(u64, Vec<String>)> {
+        if tokens.is_empty() {
+            return members_iter
+                .take(limit)
+                .map(|(&uid, aliases)| (uid, aliases.clone()))
+                .collect();
+        }
+
+        let mut scored: Vec<(u8, u64, Vec<String>)> = Vec::new();
+        for (&uid, aliases) in members_iter {
+            let mut best = 0u8;
+            for alias in aliases {
+                let low = alias.to_ascii_lowercase();
+                for tok in tokens {
+                    if low == *tok {
+                        best = best.max(10);
+                    } else if low.split_whitespace().any(|w| w == tok || w.starts_with(tok)) {
+                        best = best.max(6);
+                    } else if tok.chars().count() >= 3 && low.contains(tok) {
+                        best = best.max(3);
+                    }
+                }
+            }
+            if best > 0 {
+                if let Some(existing) = scored.iter_mut().find(|(_, eid, _)| *eid == uid) {
+                    existing.0 = existing.0.max(best);
+                    for a in aliases {
+                        if !existing.2.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                            existing.2.push(a.clone());
+                        }
+                    }
+                } else {
+                    scored.push((best, uid, aliases.clone()));
+                }
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, uid, aliases)| (uid, aliases))
+            .collect()
+    }
+
     pub fn find_matching_guild_members(
         &self,
         guild_id: u64,
@@ -620,39 +692,19 @@ impl AppState {
         let Some(members) = guilds.get(&guild_id) else {
             return Vec::new();
         };
-        if tokens.is_empty() {
-            return members
-                .iter()
-                .take(limit)
-                .map(|(&uid, aliases)| (uid, aliases.clone()))
-                .collect();
-        }
+        Self::collect_member_matches(members.iter(), &tokens, limit)
+    }
 
-        let mut scored: Vec<(u8, u64, Vec<String>)> = Vec::new();
-        for (&uid, aliases) in members {
-            let mut best = 0u8;
-            for alias in aliases {
-                let low = alias.to_ascii_lowercase();
-                for tok in &tokens {
-                    if low == *tok {
-                        best = best.max(10);
-                    } else if low.split_whitespace().any(|w| w == tok || w.starts_with(tok)) {
-                        best = best.max(6);
-                    } else if tok.chars().count() >= 3 && low.contains(tok) {
-                        best = best.max(3);
-                    }
-                }
-            }
-            if best > 0 {
-                scored.push((best, uid, aliases.clone()));
-            }
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        scored
-            .into_iter()
-            .take(limit)
-            .map(|(_, uid, aliases)| (uid, aliases))
-            .collect()
+    pub fn find_matching_guild_members_all(
+        &self,
+        prompt: &str,
+        limit: usize,
+    ) -> Vec<(u64, Vec<String>)> {
+        let tokens = extract_member_query_tokens(prompt);
+        let Ok(guilds) = self.guild_members.read() else {
+            return Vec::new();
+        };
+        Self::collect_member_matches(guilds.values().flat_map(|m| m.iter()), &tokens, limit)
     }
 
     pub fn ai_usage_snapshot(&self) -> AiUsageStats {
@@ -903,6 +955,34 @@ impl AppState {
 
     pub fn find_voice_channel_guild(&self, channel_id: u64) -> Option<u64> {
         let map = self.voice_channels.read().ok()?;
+        for (gid, list) in map.iter() {
+            if list.iter().any(|c| c.id == channel_id) {
+                return Some(*gid);
+            }
+        }
+        None
+    }
+
+    pub fn all_text_channels(&self) -> Vec<(String, TextChannelEntry)> {
+        let names = self.guild_names.read().ok();
+        let Ok(map) = self.text_channels.read() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (gid, list) in map.iter() {
+            let gname = names
+                .as_ref()
+                .and_then(|m| m.get(gid).cloned())
+                .unwrap_or_else(|| gid.to_string());
+            for ch in list {
+                out.push((gname.clone(), ch.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn find_text_channel_guild(&self, channel_id: u64) -> Option<u64> {
+        let map = self.text_channels.read().ok()?;
         for (gid, list) in map.iter() {
             if list.iter().any(|c| c.id == channel_id) {
                 return Some(*gid);

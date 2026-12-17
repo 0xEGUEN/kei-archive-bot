@@ -128,6 +128,7 @@ async fn run_deferred_ai_reply(
         can_control_voice,
         can_manage_messages,
         allow_actions,
+        is_bot_owner: is_owner,
     };
     match ai::chat(http, state, ch_u64, &action_ctx, prompt, &media, false).await {
         Ok(reply) => {

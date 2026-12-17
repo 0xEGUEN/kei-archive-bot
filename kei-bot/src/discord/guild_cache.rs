@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::{discord::rest::store_voice_channels_from_slice, state::AppState};
+use crate::{
+    discord::rest::{store_text_channels_from_slice, store_voice_channels_from_slice},
+    state::AppState,
+};
 
 pub fn cache_user_profile(
     state: &AppState,
@@ -95,6 +98,7 @@ pub fn ingest_guild_create(state: &AppState, d: &Value) -> Option<(u64, Vec<u64>
     let mut active_text_channels: Vec<(u64, u64)> = Vec::new();
     if let Some(channels) = d.get("channels").and_then(Value::as_array) {
         store_voice_channels_from_slice(state, guild_id, channels);
+        store_text_channels_from_slice(state, guild_id, channels);
         for ch in channels {
             let kind = ch.get("type").and_then(Value::as_u64).unwrap_or(255);
             if kind != 0 && kind != 5 {
@@ -216,6 +220,9 @@ pub fn ingest_guild_delete(state: &AppState, d: &Value) {
     }
     if let Ok(mut channels) = state.voice_channels.write() {
         channels.remove(&guild_id);
+    }
+    if let Ok(mut text_ch) = state.text_channels.write() {
+        text_ch.remove(&guild_id);
     }
     if let Ok(mut user_vc) = state.user_voice_channels.write() {
         user_vc.retain(|&(g, _), _| g != guild_id);

@@ -173,6 +173,7 @@ async fn send_ai_channel_chat(
         can_control_voice,
         can_manage_messages,
         allow_actions,
+        is_bot_owner: is_owner,
     };
     match ai::chat(http, state, channel_id_u64, &action_ctx, prompt, media, true).await {
         Ok(reply) => {

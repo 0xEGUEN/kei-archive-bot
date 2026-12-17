@@ -517,11 +517,36 @@ fn build_system_prompt(
         ));
     }
 
-    if let Some(gid) = ctx.guild_id {
-        let matched = state.find_matching_guild_members(gid, user_prompt, 12);
+    let matched = if let Some(gid) = ctx.guild_id {
+        let mut list = state.find_matching_guild_members(gid, user_prompt, 12);
+        if ctx.is_bot_owner && list.len() < 12 {
+            for (uid, aliases) in state.find_matching_guild_members_all(user_prompt, 12) {
+                if !list.iter().any(|(existing, _)| *existing == uid) {
+                    list.push((uid, aliases));
+                    if list.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+        list
+    } else if ctx.is_bot_owner {
+        state.find_matching_guild_members_all(user_prompt, 12)
+    } else {
+        Vec::new()
+    };
+    if !matched.is_empty() {
         let mut guild_tags = Vec::new();
         for (uid, aliases) in matched {
-            if ctx.user_id == Some(uid) || seen_ids.contains(&uid) {
+            if seen_ids.contains(&uid) {
+                continue;
+            }
+            if ctx.user_id == Some(uid)
+                && (!ctx.is_bot_owner
+                    || aliases
+                        .iter()
+                        .all(|a| a.eq_ignore_ascii_case(&ctx.username)))
+            {
                 continue;
             }
             seen_ids.push(uid);
@@ -544,7 +569,7 @@ fn build_system_prompt(
             .to_string(),
     );
     extras.push(ai_actions::build_media_actions_prompt_block());
-    extras.push(ai_actions::build_message_actions_prompt_block(ctx));
+    extras.push(ai_actions::build_message_actions_prompt_block(state, ctx));
     if ctx.allow_actions {
         extras.push(ai_actions::build_actions_prompt_block(state, ctx.guild_id));
     } else {
@@ -827,7 +852,9 @@ pub async fn chat(
         .ok_or_else(|| "❌ AI tidak mengembalikan jawaban teks.".to_string())?;
 
     let mut known_users = state.known_ai_users(channel_id);
-    if let Some(gid) = ctx.guild_id {
+    if ctx.is_bot_owner {
+        known_users.extend(state.known_all_guild_members_flat());
+    } else if let Some(gid) = ctx.guild_id {
         known_users.extend(state.known_guild_members_flat(gid));
     }
     let (clean_text, parsed_actions) = ai_actions::extract_actions(&raw_reply);

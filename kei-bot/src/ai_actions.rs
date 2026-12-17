@@ -9,7 +9,8 @@ use crate::{
         media_cmd::build_media_card,
         rest::{
             bulk_delete_messages, delete_discord_message, ensure_voice_for_play,
-            fetch_recent_messages,
+            fetch_channel_guild_id, fetch_recent_messages, open_dm_channel,
+            send_chunked_text_checked,
         },
     },
     media_search::{self, CachedMediaSearch},
@@ -34,6 +35,7 @@ pub struct AiActionContext {
     pub can_control_voice: bool,
     pub can_manage_messages: bool,
     pub allow_actions: bool,
+    pub is_bot_owner: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +66,8 @@ pub enum AiAction {
     Image { query: String, pinterest: bool },
     DeleteReply,
     Purge(u8),
+    SendChannel { target: String, content: String },
+    SendDm { target: String, content: String },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -81,7 +85,7 @@ Aturan media: HANYA pakai tag ini jika user minta dikirimkan GIF, stiker reaksi,
         .to_string()
 }
 
-pub fn build_message_actions_prompt_block(ctx: &AiActionContext) -> String {
+pub fn build_message_actions_prompt_block(state: &AppState, ctx: &AiActionContext) -> String {
     let mut block = "Kamu juga BISA menghapus pesan di Discord dengan menaruh tag aksi di AKHIR jawabanmu:\n\
 - [[ACTION:delete_reply]] (hapus pesan yang sedang di-reply user, atau kalau tidak me-reply pesan apa pun, hapus pesan terakhir bot sendiri di channel ini)"
         .to_string();
@@ -93,6 +97,42 @@ pub fn build_message_actions_prompt_block(ctx: &AiActionContext) -> String {
     block.push_str(
         "\nAturan hapus pesan: Kalau user me-reply pesan atau meminta 'hapus pesannya', 'delete ini', 'hapus pesanmu', atau 'bersihin N pesan', LANGSUNG jalankan tag [[ACTION:delete_reply]] atau [[ACTION:purge|N]] dan jawab singkat (misal 'Oke, kuhapus.')—JANGAN bilang kamu tidak bisa menghapus pesan dari Discord.",
     );
+
+    let can_send_channel =
+        ctx.is_bot_owner || (ctx.allow_actions && ctx.can_manage_messages && ctx.guild_id.is_some());
+    if can_send_channel || ctx.is_bot_owner {
+        block.push_str("\n\nKamu juga BISA langsung mengirim pesan ke channel lain atau DM user:");
+        if can_send_channel {
+            block.push_str(
+                "\n- [[ACTION:send_channel|channel_id atau #nama_channel|isi pesan]] (kirim pesan langsung ke channel Discord tujuan)",
+            );
+            let channels: Vec<String> = state
+                .all_text_channels()
+                .into_iter()
+                .filter(|(_, ch)| ctx.is_bot_owner || Some(ch.guild_id) == ctx.guild_id)
+                .take(15)
+                .map(|(gname, ch)| {
+                    if ctx.is_bot_owner {
+                        format!("#{} ({} / {})", ch.name, ch.id, gname)
+                    } else {
+                        format!("#{} ({})", ch.name, ch.id)
+                    }
+                })
+                .collect();
+            if !channels.is_empty() {
+                block.push_str(&format!("\nText channel tersedia: {}.", channels.join(", ")));
+            }
+        }
+        if ctx.is_bot_owner {
+            block.push_str(
+                "\n- [[ACTION:send_dm|user_id, <@user_id>, atau username|isi pesan]] (buka DM dan kirim pesan langsung ke user tersebut)",
+            );
+        }
+        block.push_str(
+            "\nAturan kirim pesan: Jika user yang berwenang menyuruhmu mengirim pesan ke channel lain atau DM ke seseorang (misal 'kirim ini ke channel ...', 'kirim ini ke DM @nama ...'), LANGSUNG jalankan tag [[ACTION:send_channel|...]] atau [[ACTION:send_dm|...]] dengan isi pesan lengkap yang diminta—JANGAN bilang kamu tidak punya aksi/akses kirim ke channel lain atau DM.",
+        );
+    }
+
     block
 }
 
@@ -330,8 +370,30 @@ fn parse_single_action(raw: &str) -> Option<AiAction> {
             let count = digits.parse::<u8>().unwrap_or(5).clamp(1, 50);
             Some(AiAction::Purge(count))
         }
+        "send_channel" | "say_channel" | "kirim_channel" | "channel_send" | "send_to" => {
+            let (target, content) = split_target_and_content(trimmed)?;
+            Some(AiAction::SendChannel { target, content })
+        }
+        "send_dm" | "dm" | "dm_user" | "kirim_dm" | "senddm" => {
+            let (target, content) = split_target_and_content(trimmed)?;
+            Some(AiAction::SendDm { target, content })
+        }
         _ => None,
     }
+}
+
+fn split_target_and_content(trimmed_action: &str) -> Option<(String, String)> {
+    let rest = trimmed_action.split_once('|').map(|(_, r)| r.trim())?;
+    let (target_raw, content_raw) = rest.split_once('|')?;
+    let target = target_raw.trim();
+    let content = content_raw.trim();
+    if target.is_empty() || content.is_empty() {
+        return None;
+    }
+    Some((
+        target.chars().take(180).collect(),
+        content.chars().take(4000).collect(),
+    ))
 }
 
 pub fn extract_actions(reply: &str) -> (String, Vec<AiAction>) {
@@ -366,6 +428,125 @@ pub fn extract_actions(reply: &str) -> (String, Vec<AiAction>) {
 
     let trimmed = cleaned.trim().to_string();
     (trimmed, actions)
+}
+
+fn resolve_text_channel_target(
+    state: &AppState,
+    guild_id: Option<u64>,
+    is_owner: bool,
+    raw: &str,
+) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    let from_url = trimmed
+        .split("discord.com/channels/")
+        .nth(1)
+        .and_then(|rest| rest.split('/').nth(1))
+        .map(|s| s.split(['?', '#', ' ']).next().unwrap_or(s));
+    let candidate = from_url.unwrap_or(trimmed);
+    let stripped = candidate
+        .trim()
+        .trim_start_matches("<#")
+        .trim_end_matches('>')
+        .trim_start_matches('#')
+        .trim();
+
+    if let Ok(cid) = stripped.parse::<u64>() {
+        if cid > 0 {
+            return Ok(cid);
+        }
+    }
+
+    let needle = stripped.to_ascii_lowercase();
+    if needle.is_empty() {
+        return Err("⚠️ Target channel kosong.".to_string());
+    }
+    let all = state.all_text_channels();
+    let filtered: Vec<_> = all
+        .into_iter()
+        .filter(|(_, ch)| is_owner || Some(ch.guild_id) == guild_id)
+        .collect();
+    if let Some((_, ch)) = filtered
+        .iter()
+        .find(|(_, ch)| ch.name.eq_ignore_ascii_case(stripped))
+    {
+        return Ok(ch.id);
+    }
+    if let Some((_, ch)) = filtered
+        .iter()
+        .find(|(_, ch)| ch.name.to_ascii_lowercase().contains(&needle))
+    {
+        return Ok(ch.id);
+    }
+
+    Err(format!(
+        "⚠️ Channel `{stripped}` tidak ditemukan. Coba sertakan ID channel atau `<#CHANNEL_ID>`."
+    ))
+}
+
+fn resolve_dm_user_target(state: &AppState, channel_id: u64, raw: &str) -> Result<u64, String> {
+    let stripped = raw
+        .trim()
+        .trim_start_matches("<@!")
+        .trim_start_matches("<@")
+        .trim_end_matches('>')
+        .trim_start_matches('@')
+        .trim();
+
+    if let Ok(uid) = stripped.parse::<u64>() {
+        if uid > 0 {
+            return Ok(uid);
+        }
+    }
+    if stripped.is_empty() {
+        return Err("⚠️ Target user untuk DM kosong.".to_string());
+    }
+
+    let matches = state.find_matching_guild_members_all(stripped, 6);
+    let exact: Vec<u64> = matches
+        .iter()
+        .filter(|(_, aliases)| aliases.iter().any(|a| a.eq_ignore_ascii_case(stripped)))
+        .map(|(uid, _)| *uid)
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if exact.len() > 1 {
+        let opts: Vec<String> = exact.iter().take(4).map(|u| format!("<@{u}> (`{u}`)")).collect();
+        return Err(format!(
+            "⚠️ Ada lebih dari satu user bernama `{stripped}`: {}. Sebutkan ID usernya.",
+            opts.join(", ")
+        ));
+    }
+
+    let known = state.known_ai_users(channel_id);
+    let mut known_exact = Vec::new();
+    for (uid, name) in known {
+        if name.eq_ignore_ascii_case(stripped) && !known_exact.contains(&uid) {
+            known_exact.push(uid);
+        }
+    }
+    if known_exact.len() == 1 {
+        return Ok(known_exact[0]);
+    }
+
+    if matches.len() == 1 {
+        return Ok(matches[0].0);
+    }
+    if !matches.is_empty() {
+        let opts: Vec<String> = matches
+            .iter()
+            .take(4)
+            .map(|(u, a)| format!("{} (`{u}`)", a.first().map(String::as_str).unwrap_or("User")))
+            .collect();
+        return Err(format!(
+            "⚠️ User `{stripped}` ambigu ({}). Sebutkan username lengkap atau User ID.",
+            opts.join(", ")
+        ));
+    }
+
+    Err(format!(
+        "⚠️ User `{stripped}` tidak ditemukan di cache server. Coba pakai User ID langsung."
+    ))
 }
 
 fn resolve_voice_channel_target(
@@ -977,6 +1158,84 @@ pub async fn execute_actions(
                     Err(err) => results.push(err),
                 }
             }
+            AiAction::SendChannel { target, content } => {
+                if !ctx.is_bot_owner && !(ctx.guild_id.is_some() && ctx.can_manage_messages) {
+                    results.push(
+                        "🔒 Kamu butuh izin **Manage Messages / Admin** (atau Owner Bot) untuk mengirim pesan ke channel lain."
+                            .to_string(),
+                    );
+                    continue;
+                }
+                let target_cid = match resolve_text_channel_target(
+                    state,
+                    ctx.guild_id,
+                    ctx.is_bot_owner,
+                    &target,
+                ) {
+                    Ok(cid) => cid,
+                    Err(err) => {
+                        results.push(err);
+                        continue;
+                    }
+                };
+                if !ctx.is_bot_owner {
+                    let target_gid = fetch_channel_guild_id(http, state, target_cid).await;
+                    if target_gid != ctx.guild_id {
+                        results.push(
+                            "🔒 Kamu hanya bisa mengirim pesan ke channel di server ini."
+                                .to_string(),
+                        );
+                        continue;
+                    }
+                }
+                match send_chunked_text_checked(http, state, target_cid, &content).await {
+                    Ok(total_chunks) => {
+                        state.log(format!(
+                            "[AI Action] Sent {total_chunks} message(s) to ch={target_cid} by {}",
+                            ctx.username
+                        ));
+                        results.push(format!(
+                            "✅ Pesan terkirim ke <#{target_cid}> (`{target_cid}`)."
+                        ));
+                    }
+                    Err(err) => results.push(err),
+                }
+            }
+            AiAction::SendDm { target, content } => {
+                if !ctx.is_bot_owner {
+                    results.push(
+                        "🔒 Hanya **Owner Bot** yang bisa menyuruh bot mengirim DM ke user lain."
+                            .to_string(),
+                    );
+                    continue;
+                }
+                let target_uid = match resolve_dm_user_target(state, ctx.channel_id, &target) {
+                    Ok(uid) => uid,
+                    Err(err) => {
+                        results.push(err);
+                        continue;
+                    }
+                };
+                let dm_ch_id = match open_dm_channel(http, state, target_uid).await {
+                    Ok(cid) => cid,
+                    Err(err) => {
+                        results.push(err);
+                        continue;
+                    }
+                };
+                match send_chunked_text_checked(http, state, dm_ch_id, &content).await {
+                    Ok(total_chunks) => {
+                        state.log(format!(
+                            "[AI Action] Sent {total_chunks} DM(s) to user={target_uid} by {}",
+                            ctx.username
+                        ));
+                        results.push(format!(
+                            "✅ DM terkirim ke <@{target_uid}> (`{target_uid}`)."
+                        ));
+                    }
+                    Err(err) => results.push(err),
+                }
+            }
         }
     }
 
@@ -1052,6 +1311,26 @@ mod tests {
         assert_eq!(
             actions,
             vec![AiAction::DeleteReply, AiAction::Purge(12), AiAction::Purge(5)]
+        );
+    }
+
+    #[test]
+    fn parses_send_channel_and_send_dm_actions() {
+        let raw = "Siap kukirim! [[ACTION:send_channel|123456789012345678|Halo | semua]] [[ACTION:send_dm|@eguen_21|hai]]";
+        let (clean, actions) = extract_actions(raw);
+        assert_eq!(clean, "Siap kukirim!");
+        assert_eq!(
+            actions,
+            vec![
+                AiAction::SendChannel {
+                    target: "123456789012345678".to_string(),
+                    content: "Halo | semua".to_string(),
+                },
+                AiAction::SendDm {
+                    target: "@eguen_21".to_string(),
+                    content: "hai".to_string(),
+                },
+            ]
         );
     }
 }

@@ -4,13 +4,12 @@ use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::{
-    ai::split_discord_chunks,
     discord::{
         admin::handle_owner_avatar_message,
         ai::{display_name_from_msg, handle_ai_dm_message, handle_ai_mention},
         media_cmd::handle_media_mention,
         panels_extra::{build_info_panel, build_settings_panel},
-        rest::{open_dm_channel, send_channel_message_checked, send_channel_reply},
+        rest::{open_dm_channel, send_channel_reply, send_chunked_text_checked},
         ui_embeds::build_menu_hub,
     },
     state::AppState,
@@ -52,7 +51,15 @@ fn parse_dm_send_command(cleaned: &str) -> Option<(DmSendTarget, &str)> {
             (cmd1, true, after_cmd1)
         }
     } else if matches!(cmd1.as_str(), "send" | "say" | "kirim") {
-        (cmd1, false, after_cmd1)
+        if let Some((cmd2_raw, after_cmd2)) = split_first_token(after_cmd1) {
+            if cmd2_raw.eq_ignore_ascii_case("dm") {
+                ("dm".to_string(), true, after_cmd2)
+            } else {
+                (cmd1, false, after_cmd1)
+            }
+        } else {
+            (cmd1, false, after_cmd1)
+        }
     } else {
         return None;
     };
@@ -63,7 +70,17 @@ fn parse_dm_send_command(cleaned: &str) -> Option<(DmSendTarget, &str)> {
     };
 
     let token = raw_target.trim();
-    let target = if let Some(inner) = token.strip_prefix("<#").and_then(|s| s.strip_suffix('>')) {
+    let target = if let Some(cid_str) = token
+        .split("discord.com/channels/")
+        .nth(1)
+        .and_then(|rest| rest.split('/').nth(1))
+        .map(|s| s.split(['?', '#']).next().unwrap_or(s))
+    {
+        if cmd == "dm" {
+            return None;
+        }
+        DmSendTarget::Channel(parse_snowflake_id(cid_str)?)
+    } else if let Some(inner) = token.strip_prefix("<#").and_then(|s| s.strip_suffix('>')) {
         if cmd == "dm" {
             return None;
         }
@@ -86,22 +103,6 @@ fn parse_dm_send_command(cleaned: &str) -> Option<(DmSendTarget, &str)> {
     };
 
     Some((target, body))
-}
-
-async fn send_chunked_to_channel(
-    http: &Client,
-    state: &AppState,
-    target_channel_id: u64,
-    chunks: &[String],
-) -> Result<(), String> {
-    for chunk in chunks {
-        let payload = json!({
-            "content": chunk,
-            "allowed_mentions": { "parse": ["users"] }
-        });
-        send_channel_message_checked(http, state, target_channel_id, payload).await?;
-    }
-    Ok(())
 }
 
 async fn handle_owner_dm_send_command(
@@ -152,16 +153,16 @@ async fn handle_owner_dm_send_command(
         return true;
     };
 
-    let chunks = split_discord_chunks(&text, 1950);
-    let total_chunks = chunks.len();
-
     let resolved_ack = match target {
         DmSendTarget::Channel(cid) => {
-            if let Err(err) = send_chunked_to_channel(http, state, cid, &chunks).await {
-                send_channel_reply(http, state, dm_channel_id, None, json!({ "content": err }))
-                    .await;
-                return true;
-            }
+            let total_chunks = match send_chunked_text_checked(http, state, cid, &text).await {
+                Ok(n) => n,
+                Err(err) => {
+                    send_channel_reply(http, state, dm_channel_id, None, json!({ "content": err }))
+                        .await;
+                    return true;
+                }
+            };
             state.log(format!(
                 "[Owner DM] {author_name} sent {total_chunks} message(s) to ch={cid}"
             ));
@@ -186,11 +187,14 @@ async fn handle_owner_dm_send_command(
                     return true;
                 }
             };
-            if let Err(err) = send_chunked_to_channel(http, state, dm_ch, &chunks).await {
-                send_channel_reply(http, state, dm_channel_id, None, json!({ "content": err }))
-                    .await;
-                return true;
-            }
+            let total_chunks = match send_chunked_text_checked(http, state, dm_ch, &text).await {
+                Ok(n) => n,
+                Err(err) => {
+                    send_channel_reply(http, state, dm_channel_id, None, json!({ "content": err }))
+                        .await;
+                    return true;
+                }
+            };
             state.log(format!(
                 "[Owner DM] {author_name} sent {total_chunks} DM(s) to user={uid}"
             ));
@@ -201,8 +205,8 @@ async fn handle_owner_dm_send_command(
             }
         }
         DmSendTarget::ChannelOrUser(id) => {
-            match send_chunked_to_channel(http, state, id, &chunks).await {
-                Ok(()) => {
+            match send_chunked_text_checked(http, state, id, &text).await {
+                Ok(total_chunks) => {
                     state.log(format!(
                         "[Owner DM] {author_name} sent {total_chunks} message(s) to ch={id}"
                     ));
@@ -229,17 +233,21 @@ async fn handle_owner_dm_send_command(
                             return true;
                         }
                     };
-                    if let Err(err) = send_chunked_to_channel(http, state, dm_ch, &chunks).await {
-                        send_channel_reply(
-                            http,
-                            state,
-                            dm_channel_id,
-                            None,
-                            json!({ "content": err }),
-                        )
-                        .await;
-                        return true;
-                    }
+                    let total_chunks =
+                        match send_chunked_text_checked(http, state, dm_ch, &text).await {
+                            Ok(n) => n,
+                            Err(err) => {
+                                send_channel_reply(
+                                    http,
+                                    state,
+                                    dm_channel_id,
+                                    None,
+                                    json!({ "content": err }),
+                                )
+                                .await;
+                                return true;
+                            }
+                        };
                     state.log(format!(
                         "[Owner DM] {author_name} sent {total_chunks} DM(s) to user={id}"
                     ));
@@ -417,6 +425,16 @@ mod tests {
         assert_eq!(
             parse_dm_send_command("DM send 785832797327065108 hai"),
             Some((DmSendTarget::ChannelOrUser(785832797327065108), "hai"))
+        );
+        assert_eq!(
+            parse_dm_send_command("send dm 785832797327065108 hai"),
+            Some((DmSendTarget::User(785832797327065108), "hai"))
+        );
+        assert_eq!(
+            parse_dm_send_command(
+                "send https://discord.com/channels/111111111111111111/222222222222222222 Halo"
+            ),
+            Some((DmSendTarget::Channel(222222222222222222), "Halo"))
         );
     }
 
