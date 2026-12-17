@@ -13,6 +13,8 @@ use crate::{
             display_name_from_msg, handle_ai_freeform_mention, handle_ai_mention,
             handle_ai_non_mention, ingest_message_users,
         },
+        antiphish::handle_antiphish_mention,
+        games::{handle_game_channel_message, handle_game_mention},
         media_cmd::handle_media_mention,
         panels_extra::{build_info_panel, build_playlist_panel, build_settings_panel},
         rest::{send_channel_reply, user_can_control_message, verify_voice_channel},
@@ -77,6 +79,17 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
                 .is_some_and(|v| !v.is_null()));
 
     if !is_direct_mention {
+        if let Some(gid_u64) = msg
+            .get("guild_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            if handle_game_channel_message(&http, &state, &msg, gid_u64, channel_id_u64, content)
+                .await
+            {
+                return;
+            }
+        }
         handle_ai_non_mention(
             &http,
             &state,
@@ -134,6 +147,22 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         return;
     }
 
+    // 0c. `@Bot game` / `@Bot trivia` / `@Bot bom` / `@Bot tebakkata` / `@Bot tebaklagu` / `@Bot lb`
+    if handle_game_mention(
+        &http,
+        &state,
+        guild_id,
+        channel_id,
+        channel_id_u64,
+        message_id,
+        author_id,
+        &cleaned_lower,
+    )
+    .await
+    {
+        return;
+    }
+
     // 1-2. `@Bot play/search/lyrics/seek/timer/skip/back/stop/pause/queue/np`
     if music_cmd::handle_music_mention(
         &http,
@@ -175,6 +204,21 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
         message_id,
         &msg,
         &author_name,
+        &cleaned_lower,
+    )
+    .await
+    {
+        return;
+    }
+    if handle_antiphish_mention(
+        &http,
+        &state,
+        guild_id,
+        channel_id,
+        message_id,
+        &msg,
+        &author_name,
+        &cleaned,
         &cleaned_lower,
     )
     .await

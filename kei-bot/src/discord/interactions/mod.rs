@@ -16,6 +16,8 @@ use crate::{
             handle_ai_ask_slash, handle_ai_component, handle_ai_menu_slash,
             handle_ai_reset_slash, handle_ai_voice_slash,
         },
+        antiphish::{handle_antiphish_component, handle_antiphish_slash},
+        games::{handle_game_component, handle_game_slash},
         media_cmd::{handle_media_component, handle_media_slash},
         moderation::{handle_mod_component, handle_mod_slash, is_mod_slash_command},
         rest::{send_interaction_callback, user_can_control_interaction},
@@ -113,6 +115,8 @@ async fn handle_slash_command(
             slash_system::handle_system_slash(http, state, interaction, id, token, name).await;
         }
         "admin" => handle_admin_slash(http, state, interaction, id, token).await,
+        "antiphish" => handle_antiphish_slash(http, state, interaction, id, token, &username).await,
+        "game" => handle_game_slash(http, state, interaction, id, token, guild_id, user_id).await,
         "setavatar" => handle_setavatar_slash(http, state, interaction, id, token, user_id, &username).await,
         "ai" => handle_ai_menu_slash(http, state, interaction, id, token).await,
         "ask" => {
@@ -159,6 +163,8 @@ async fn handle_component(
         || custom_id.starts_with("timer:")
         || custom_id.starts_with("set:")
         || custom_id.starts_with("admin:")
+        || custom_id.starts_with("ap:")
+        || custom_id.starts_with("gm:")
         || custom_id.starts_with("ai:")
         || custom_id.starts_with("mod:")
         || custom_id.starts_with("media:")
@@ -190,6 +196,20 @@ async fn handle_component(
     if custom_id.starts_with("admin:") {
         handle_admin_component(
             http, state, interaction, id, token, guild_id, &username, custom_id,
+        )
+        .await;
+        return;
+    }
+    if custom_id.starts_with("ap:") {
+        handle_antiphish_component(
+            http, state, interaction, id, token, guild_id, &username, custom_id,
+        )
+        .await;
+        return;
+    }
+    if custom_id.starts_with("gm:") {
+        handle_game_component(
+            http, state, interaction, id, token, guild_id, user_id, &username, custom_id,
         )
         .await;
         return;

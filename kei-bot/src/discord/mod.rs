@@ -1,5 +1,7 @@
 pub mod admin;
 pub mod ai;
+pub mod antiphish;
+pub mod games;
 pub mod gateway;
 pub mod guild_cache;
 pub mod interactions;

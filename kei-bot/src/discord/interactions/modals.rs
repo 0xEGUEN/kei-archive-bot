@@ -8,6 +8,7 @@ use crate::{
     config::LavalinkNodeConfig,
     discord::{
         ai::handle_ai_modal,
+        games::handle_game_modal,
         panels_extra::build_playlist_panel,
         rest::{
             edit_original_interaction, send_interaction_callback, user_can_control_interaction,
@@ -60,6 +61,18 @@ pub(super) async fn handle_modal_submit(
     if custom_id == "ai:ask_submit" {
         let prompt = extract_modal_field(interaction, "prompt");
         handle_ai_modal(http, state, interaction, id, token, user_id, &username, &prompt).await;
+        return;
+    }
+    if custom_id.starts_with("gm:bomb_submit:") {
+        let val = extract_modal_field(interaction, "number");
+        handle_game_modal(http, state, interaction, id, token, user_id, &username, custom_id, &val)
+            .await;
+        return;
+    }
+    if custom_id.starts_with("gm:scramble_submit:") {
+        let val = extract_modal_field(interaction, "answer");
+        handle_game_modal(http, state, interaction, id, token, user_id, &username, custom_id, &val)
+            .await;
         return;
     }
     if custom_id == "pl:save_submit" {

@@ -594,6 +594,13 @@ pub async fn run_gateway_session(
                                         let st_c = Arc::clone(&state);
                                         let msg_val = d.clone();
                                         tokio::spawn(async move {
+                                            if crate::antiphish::scanner::inspect_guild_message(
+                                                &http_c, &st_c, &msg_val,
+                                            )
+                                            .await
+                                            {
+                                                return;
+                                            }
                                             handle_mention_message(http_c, st_c, msg_val).await;
                                         });
                                     }

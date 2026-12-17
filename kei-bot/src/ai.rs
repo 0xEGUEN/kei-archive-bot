@@ -586,7 +586,7 @@ fn build_system_prompt(
     prompt
 }
 
-async fn send_chat_completion_req(
+pub(crate) async fn send_chat_completion_req(
     http: &Client,
     state: &AppState,
     api_key: &str,

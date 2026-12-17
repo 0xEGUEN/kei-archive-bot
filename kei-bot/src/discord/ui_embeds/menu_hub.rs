@@ -162,7 +162,14 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                 {
                     "name": "🛡️ Khusus Owner / Admin / Moderator",
                     "value": format!(
-                        "> `/admin` atau `@{bot_name} admin` — Buka Admin Panel (**Reset Cache, Filter Audio, Volume 100%, & History**)\n> `/setavatar` atau `@{bot_name} setavatar` — Ganti/reset foto profil bot *(khusus Owner)*\n> Di DM bot: `send <channel_id> <pesan>` atau `dm <user_id> <pesan>` — Kirim pesan ke channel atau DM user *(khusus Owner)*\n> `/kick` • `/ban` • `/unban` • `/timeout` • `/untimeout` • `/warn` • `/warnings` • `/purge` — Moderasi member & hapus pesan\n> `/status <text> [type] [online]` — Ubah custom status bot *(Listening / Playing / Watching)*\n> `@{bot_name} resetcache` • `@{bot_name} resetfilter` • `@{bot_name} resetcmd`"
+                        "> `/admin` atau `@{bot_name} admin` — Buka Admin Panel (**Reset Cache, Filter Audio, Volume 100%, & History**)\n> `/antiphish` atau `@{bot_name} blacklistimg` — **Anti-Phishing Gambar** *(anti-MrBeast & anti-hack spray lintas channel)*\n> `/setavatar` atau `@{bot_name} setavatar` — Ganti/reset foto profil bot *(khusus Owner)*\n> Di DM bot: `send <channel_id> <pesan>` atau `dm <user_id> <pesan>` — Kirim pesan ke channel atau DM user *(khusus Owner)*\n> `/kick` • `/ban` • `/unban` • `/timeout` • `/untimeout` • `/warn` • `/warnings` • `/purge` — Moderasi member & hapus pesan\n> `/status <text> [type] [online]` — Ubah custom status bot *(Listening / Playing / Watching)*\n> `@{bot_name} resetcache` • `@{bot_name} resetfilter` • `@{bot_name} resetcmd`"
+                    ),
+                    "inline": false
+                },
+                {
+                    "name": "🎮 Game Party & Otak (`/game`)",
+                    "value": format!(
+                        "> `/game` atau `@{bot_name} game` — **Game Center Hub** + **🏆 Leaderboard Server**\n> **❓ Trivia** *(40+ soal & AI tak terbatas)* • **💣 Bom Angka (1–100)** • **🔤 Tebak Kata Acak** • **🎵 Tebak Lagu (VC)**\n> Shortcut: `@{bot_name} trivia` • `bom` • `tebakkata` • `tebaklagu` • `lb`"
                     ),
                     "inline": false
                 },
@@ -292,6 +299,29 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                         "style": 2,
                         "label": "📊 Info",
                         "custom_id": "info:refresh"
+                    }
+                ]
+            },
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 3,
+                        "label": "🎮 Game Party",
+                        "custom_id": "gm:hub"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🏆 Leaderboard",
+                        "custom_id": "gm:lb"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🛡️ Anti-Phish",
+                        "custom_id": "ap:refresh"
                     }
                 ]
             }

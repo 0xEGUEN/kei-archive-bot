@@ -362,6 +362,7 @@ async function refreshStatus() {
       (maint.audio_filter_label || "Normal (Off)") + " • " + (maint.volume ?? vol) + "%";
 
 
+    renderAntiPhishStatus(s.antiphish || {});
     renderAiStatus(s.ai || {});
 
     latestLogs = s.logs || [];

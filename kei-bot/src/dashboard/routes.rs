@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::{
     config::{parse_activity_type, LavalinkNodeConfig, PresenceConfig},
-    dashboard::{admin_actions, ai_actions},
+    dashboard::{admin_actions, ai_actions, antiphish_actions},
     discord::slash_commands::reset_and_resync_commands,
     music::{self, lavalink},
     state::{
@@ -197,6 +197,7 @@ pub fn build_status_json(state: &AppState) -> Value {
             "dm_enabled": state.is_dm_enabled()
         },
         "maintenance": admin_actions::build_maintenance_json(state),
+        "antiphish": antiphish_actions::build_antiphish_json(state),
         "ai": ai_actions::build_ai_json(state),
         "presence": {
             "online_status": presence.online_status,
@@ -218,6 +219,9 @@ pub fn handle_action(
 ) -> Result<String, String> {
     let action = req_json.get("action").and_then(Value::as_str).unwrap_or("");
     if let Some(res) = admin_actions::handle_action(state, action) {
+        return res;
+    }
+    if let Some(res) = antiphish_actions::handle_action(state, action, req_json) {
         return res;
     }
     if let Some(res) = ai_actions::handle_action(state, http, action, req_json) {

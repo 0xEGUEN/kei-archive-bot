@@ -122,6 +122,69 @@ function renderAiStatus(ai) {
     }
 }
 
+// --- Anti-Phishing Config ---
+let apConfigInitialized = false;
+let lastApSignature = "";
+function saveAntiPhishConfig() {
+  sendAction("antiphish_config", {
+    action_mode: document.getElementById("apActionMode").value,
+    timeout_secs: parseInt(document.getElementById("apTimeoutSecs").value, 10) || 3600,
+    log_channel_id: document.getElementById("apLogChannelInput").value.trim(),
+    whitelist_channels: document.getElementById("apWhitelistInput").value.trim()
+  });
+}
+
+function renderAntiPhishStatus(ap) {
+  const badge = document.getElementById("apStatusBadge");
+  if (!badge) return;
+  const enabled = ap.enabled !== false;
+  badge.textContent = enabled ? "🟢 Aktif" : "🔴 Nonaktif";
+  badge.classList.toggle("live", enabled);
+
+  document.getElementById("apBlockedTotal").textContent = (ap.blocked_total ?? 0) + " insiden";
+  document.getElementById("apHashCount").textContent = (ap.hash_count ?? 0) + " pola";
+  document.getElementById("apActionLabel").textContent = ap.action_label || "Timeout (1 jam)";
+
+  const btnToggle = document.getElementById("btnApToggle");
+  btnToggle.textContent = enabled ? "🛡️ Proteksi: ON" : "🛡️ Proteksi: OFF";
+  btnToggle.className = "sm " + (enabled ? "success" : "danger");
+
+  const aiOn = ap.ai_vision_enabled !== false;
+  const btnAi = document.getElementById("btnApAiToggle");
+  btnAi.textContent = !ap.has_ai_key
+    ? "🤖 AI Vision: No Key"
+    : (aiOn ? "🤖 AI Vision: ON" : "🤖 AI Vision: OFF");
+  btnAi.className = "sm " + (ap.has_ai_key && aiOn ? "success" : "");
+
+  const strict = !!ap.strict_scan;
+  const btnStrict = document.getElementById("btnApStrictToggle");
+  btnStrict.textContent = strict ? "🔍 Mode: Ketat" : "🔍 Mode: Hemat";
+  btnStrict.className = "sm " + (strict ? "primary" : "");
+
+  const dmOn = ap.dm_notify !== false;
+  const btnDm = document.getElementById("btnApDmToggle");
+  btnDm.textContent = dmOn ? "💬 DM Korban: ON" : "💬 DM Korban: OFF";
+  btnDm.className = "sm " + (dmOn ? "success" : "");
+
+  const btnClear = document.getElementById("btnApClearHashes");
+  if (btnClear) btnClear.disabled = !(ap.hash_count > 0);
+
+  const wlJoined = (ap.whitelist_channels || []).join(", ");
+  const sig = (ap.action || "timeout") + "|" + (ap.timeout_secs || 3600) + "|" + (ap.log_channel_id || "") + "|" + wlJoined;
+  const focusId = document.activeElement ? document.activeElement.id : "";
+  const editingAp = focusId === "apActionMode" || focusId === "apTimeoutSecs" || focusId === "apLogChannelInput" || focusId === "apWhitelistInput";
+  if ((!apConfigInitialized || sig !== lastApSignature) && !editingAp) {
+    apConfigInitialized = true;
+    lastApSignature = sig;
+    document.getElementById("apActionMode").value = ap.action || "timeout";
+    const tSel = document.getElementById("apTimeoutSecs");
+    const tVal = String(ap.timeout_secs || 3600);
+    if ([...tSel.options].some(o => o.value === tVal)) tSel.value = tVal;
+    document.getElementById("apLogChannelInput").value = ap.log_channel_id || "";
+    document.getElementById("apWhitelistInput").value = wlJoined;
+  }
+}
+
 // --- Logs ---
 let latestLogs = [];
 let lastRenderedLogs = "";

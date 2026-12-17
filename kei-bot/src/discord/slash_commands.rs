@@ -455,6 +455,62 @@ pub fn guild_commands_schema() -> Value {
             ]
         },
         {
+            "name": "game",
+            "description": "Main Game Party & Otak bareng 1 channel (Trivia, Bom Angka, Tebak Kata, Tebak Lagu)",
+            "type": 1,
+            "options": [
+                {
+                    "name": "pilih",
+                    "description": "Langsung buka game tertentu (kosongkan untuk Game Hub)",
+                    "type": 3,
+                    "required": false,
+                    "choices": [
+                        { "name": "🎮 Game Hub (Semua Menu)", "value": "hub" },
+                        { "name": "❓ Kuis Trivia Pilihan Ganda", "value": "trivia" },
+                        { "name": "🤖 Kuis Trivia AI (Soal Baru)", "value": "trivia_ai" },
+                        { "name": "💣 Bom Angka (1-100)", "value": "bomb" },
+                        { "name": "🔤 Tebak Kata Acak", "value": "scramble" },
+                        { "name": "🎵 Tebak Lagu (Music Quiz)", "value": "music" },
+                        { "name": "🏆 Leaderboard Server", "value": "leaderboard" }
+                    ]
+                }
+            ]
+        },
+        {
+            "name": "antiphish",
+            "description": "[Admin/Owner] Panel Anti-Phishing Gambar (Anti-MrBeast / Hacked Spray)",
+            "type": 1,
+            "default_member_permissions": "8",
+            "options": [
+                {
+                    "name": "log_channel",
+                    "description": "Set channel log alert khusus Anti-Phishing",
+                    "type": 7,
+                    "channel_types": [0, 5],
+                    "required": false
+                },
+                {
+                    "name": "whitelist_channel",
+                    "description": "Tambah / hapus channel dari daftar whitelist Anti-Phishing",
+                    "type": 7,
+                    "channel_types": [0, 5],
+                    "required": false
+                },
+                {
+                    "name": "sample_image",
+                    "description": "Upload sampel gambar scam (misal MrBeast) untuk langsung masuk blacklist dHash",
+                    "type": 11,
+                    "required": false
+                },
+                {
+                    "name": "label",
+                    "description": "Label nama sampel scam (contoh: MrBeast Crypto Casino)",
+                    "type": 3,
+                    "required": false
+                }
+            ]
+        },
+        {
             "name": "node",
             "description": "Cek status server audio Lavalink & pindah/tambah node",
             "type": 1
@@ -530,7 +586,7 @@ pub async fn register_guild_commands(
     match put_json_with_retry(http, &state.config.token, &url, &body).await {
         Ok(resp) if resp.status().is_success() => {
             state.log(format!(
-                "[Discord UI] Synced all 32 slash commands on guild {guild_id}."
+                "[Discord UI] Synced all 34 slash commands on guild {guild_id}."
             ));
         }
         Ok(resp) => {

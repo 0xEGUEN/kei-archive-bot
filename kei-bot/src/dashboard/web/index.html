@@ -416,10 +416,59 @@
         </div>
 
         <div class="card">
+          <h2>
+            <span>🛡️ Anti-Phishing Gambar (Anti-MrBeast / Hacked Spray)</span>
+            <span class="nav-badge" id="apStatusBadge">Memuat...</span>
+          </h2>
+          <div style="font-size:0.84rem;color:var(--muted);margin-bottom:12px;">
+            Proteksi 3 lapis: blokir instan spray gambar lintas channel (&lt;5ms), cocokkan pola <code>dHash</code> 64-bit, &amp; verifikasi varian baru via AI Vision. Saat terdeteksi, bot <strong>Timeout akun korban duluan</strong> lalu sapu bersih seluruh channel terdampak.
+          </div>
+          <div class="stats" style="margin-bottom:12px;">
+            <div class="stat">
+              <div class="stat-label">Total Diblokir</div>
+              <div class="stat-value" id="apBlockedTotal">0 insiden</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">Database dHash</div>
+              <div class="stat-value" id="apHashCount">0 pola</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">Aksi Otomatis</div>
+              <div class="stat-value" id="apActionLabel">Timeout (1 jam)</div>
+            </div>
+          </div>
+          <div class="channel-row" style="margin-top:0;">
+            <select id="apActionMode" style="flex:0 1 175px;">
+              <option value="timeout">⏳ Timeout Member</option>
+              <option value="kick">👢 Kick Member</option>
+              <option value="ban">🔨 Ban + Hapus 1 Hari</option>
+              <option value="delete_only">🗑️ Hapus Pesan Saja</option>
+            </select>
+            <select id="apTimeoutSecs" style="flex:0 1 155px;">
+              <option value="600">Timeout 10 Menit</option>
+              <option value="3600" selected>Timeout 1 Jam</option>
+              <option value="21600">Timeout 6 Jam</option>
+              <option value="86400">Timeout 24 Jam</option>
+              <option value="604800">Timeout 7 Hari</option>
+            </select>
+            <input type="text" id="apLogChannelInput" placeholder="Log Alert Channel ID (opsional)" />
+            <input type="text" id="apWhitelistInput" placeholder="Whitelist Channel IDs (pisah koma)" />
+          </div>
+          <div class="btn-row" style="margin-top:10px;">
+            <button class="sm" id="btnApToggle" onclick="sendAction('antiphish_toggle')">🛡️ Proteksi: ON</button>
+            <button class="sm" id="btnApAiToggle" onclick="sendAction('antiphish_toggle_ai')">🤖 AI Vision: ON</button>
+            <button class="sm" id="btnApStrictToggle" onclick="sendAction('antiphish_toggle_strict')">🔍 Mode: Hemat</button>
+            <button class="sm" id="btnApDmToggle" onclick="sendAction('antiphish_toggle_dm')">💬 DM Korban: ON</button>
+            <button class="primary sm" onclick="saveAntiPhishConfig()">💾 Simpan Anti-Phish</button>
+            <button class="danger sm" id="btnApClearHashes" onclick="sendAction('antiphish_clear_hashes')">🗑️ Clear Hash</button>
+          </div>
+        </div>
+
+        <div class="card">
           <h2>🔄 Maintenance Slash Commands &amp; Invite</h2>
           <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
             <div style="font-size:0.85rem;color:var(--muted);max-width:600px;">
-              Bersihkan global slash command lama dan daftarkan ulang seluruh 32 slash command secara atomik ke semua server agar tidak bentrok setelah update.
+              Bersihkan global slash command lama dan daftarkan ulang seluruh 34 slash command secara atomik ke semua server agar tidak bentrok setelah update.
             </div>
             <button class="primary" onclick="sendAction('reset_commands')">🔄 Reset &amp; Sync Commands</button>
           </div>
