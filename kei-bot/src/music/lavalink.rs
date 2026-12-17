@@ -402,6 +402,7 @@ async fn run_node_session(
     .map_err(|e| format!("WebSocket connect error: {e}"))?;
 
     let mut last_activity = std::time::Instant::now();
+    let mut last_voice_recover: Option<std::time::Instant> = None;
     let mut switch_check = tokio::time::interval(Duration::from_millis(500));
 
     loop {
@@ -493,10 +494,6 @@ async fn run_node_session(
                                 if ev_gid.is_some() && ev_gid != state.guild_id() {
                                     continue;
                                 }
-                                let ev_encoded = val
-                                    .pointer("/track/encoded")
-                                    .and_then(Value::as_str)
-                                    .map(String::from);
                                 let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                                 match ev_type {
                                     "TrackStartEvent" => {
@@ -505,9 +502,7 @@ async fn run_node_session(
                                             .and_then(Value::as_str)
                                             .unwrap_or("unknown");
                                         state.log(format!("[Lavalink] Track started: {title}"));
-                                        let _ = event_tx.send(LavalinkEvent::TrackStart {
-                                            encoded: ev_encoded,
-                                        });
+                                        let _ = event_tx.send(LavalinkEvent::TrackStart);
                                     }
                                     "TrackEndEvent" => {
                                         let reason = val
@@ -516,10 +511,7 @@ async fn run_node_session(
                                             .unwrap_or("finished")
                                             .to_string();
                                         state.log(format!("[Lavalink] Track ended (reason={reason})."));
-                                        let _ = event_tx.send(LavalinkEvent::TrackEnd {
-                                            reason,
-                                            encoded: ev_encoded,
-                                        });
+                                        let _ = event_tx.send(LavalinkEvent::TrackEnd { reason });
                                     }
                                     "TrackExceptionEvent" => {
                                         let raw_msg = val
@@ -534,7 +526,6 @@ async fn run_node_session(
                                         state.log_err(format!("[Lavalink] Track exception: {short_msg}"));
                                         let _ = event_tx.send(LavalinkEvent::TrackException {
                                             message: short_msg,
-                                            encoded: ev_encoded,
                                         });
                                     }
                                     "TrackStuckEvent" => {
@@ -545,9 +536,7 @@ async fn run_node_session(
                                         state.log_err(format!(
                                             "[Lavalink] Track stuck (threshold={thresh}ms), skipping/recovering..."
                                         ));
-                                        let _ = event_tx.send(LavalinkEvent::TrackStuck {
-                                            encoded: ev_encoded,
-                                        });
+                                        let _ = event_tx.send(LavalinkEvent::TrackStuck);
                                     }
                                     "WebSocketClosedEvent" => {
                                         let code = val.get("code").and_then(Value::as_u64).unwrap_or(0);
@@ -571,8 +560,20 @@ async fn run_node_session(
                                                 "Node voice worker error (code {code}: {reason}), switching to next node..."
                                             ));
                                         }
-                                        // Do NOT call JoinOrReconnect here — Discord Gateway VOICE_STATE_UPDATE
-                                        // already handles actual kicks/disconnects without causing leave/rejoin loops.
+                                        if code != 4014
+                                            && !state.is_paused()
+                                            && state.target().is_some()
+                                            && last_voice_recover
+                                                .map(|t| t.elapsed() >= Duration::from_secs(4))
+                                                .unwrap_or(true)
+                                        {
+                                            last_voice_recover = Some(std::time::Instant::now());
+                                            state.log(format!(
+                                                "[Lavalink] Memulihkan koneksi voice setelah socket closed ({code})..."
+                                            ));
+                                            state.send_cmd(BotCommand::JoinOrReconnect);
+                                            let _ = event_tx.send(LavalinkEvent::VoiceLost);
+                                        }
                                     }
                                     _ => {}
                                 }

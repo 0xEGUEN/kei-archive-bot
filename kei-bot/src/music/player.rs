@@ -51,11 +51,20 @@ pub fn spawn_music_player(
                 break;
             }
 
-            let next_track = state
+            let has_queued = state
                 .music_queue
-                .write()
-                .ok()
-                .and_then(|mut q| q.pop_front());
+                .read()
+                .map(|q| !q.is_empty())
+                .unwrap_or(false);
+            let next_track = if state.is_paused() && has_queued {
+                None
+            } else {
+                state
+                    .music_queue
+                    .write()
+                    .ok()
+                    .and_then(|mut q| q.pop_front())
+            };
 
             let Some(mut track) = next_track else {
                 // AutoPlay: queue empty + autoplay enabled + we have a previous track
@@ -117,6 +126,9 @@ pub fn spawn_music_player(
                         if *shutdown_rx.borrow() {
                             break;
                         }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)), if has_queued => {
+                        // Recheck queue once pending unpause/SetTarget completes
                     }
                     _ = lavalink_event_rx.recv() => {
                         // Drain idle events
@@ -231,6 +243,10 @@ pub fn spawn_music_player(
             // Lazy-resolve tracks without an encoded payload (e.g. Spotify embed fallback or saved playlists)
             if track.encoded.is_none() {
                 if let Some(ref lq) = track.lazy_query.clone() {
+                    if let Ok(mut np) = state.now_playing.write() {
+                        *np = Some(track.clone());
+                    }
+                    sync_music_panel(&http, &state).await;
                     state.log(format!("[Music] Resolving track: {}", track.title));
                     match crate::music::resolve_input(
                         &http,
@@ -296,9 +312,10 @@ pub fn spawn_music_player(
                 }
             }
 
-            // Wait briefly for target guild_id and voice credentials to reach Lavalink (never leave/rejoin!)
+            // Wait briefly for target guild_id and voice credentials to reach Lavalink
+            let was_already_connected = state.is_lavalink_voice_connected();
             let mut guild_id_opt = state.guild_id();
-            for _ in 0..12 {
+            for _ in 0..24 {
                 if state.is_paused() || *shutdown_rx.borrow() {
                     break;
                 }
@@ -314,6 +331,23 @@ pub fn spawn_music_player(
 
             if state.is_paused() || *shutdown_rx.borrow() {
                 continue;
+            }
+
+            if !state.is_lavalink_voice_connected() && state.target().is_some() {
+                state.log_err(format!(
+                    "[Music] Voice Lavalink belum siap untuk '{}', menyambung ulang...",
+                    track.title
+                ));
+                if let Ok(mut q) = state.music_queue.write() {
+                    q.push_front(track);
+                }
+                state.send_cmd(BotCommand::JoinOrReconnect);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+
+            if !was_already_connected && state.is_lavalink_voice_connected() {
+                tokio::time::sleep(Duration::from_millis(450)).await;
             }
 
             let Some(guild_id) = guild_id_opt else {
@@ -350,7 +384,12 @@ pub fn spawn_music_player(
             let mut went_back = false;
             let mut track_failed = false;
             let mut node_disconnected = false;
+            let mut track_started = false;
             let mut exception_seen_at: Option<tokio::time::Instant> = None;
+            let mut active_playback_elapsed = Duration::ZERO;
+            let mut active_since: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
+            let mut watchdog_tick = tokio::time::interval(Duration::from_secs(1));
+            watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 let exception_timeout = async {
@@ -371,19 +410,53 @@ pub fn spawn_music_player(
                     _ = exception_timeout => {
                         break;
                     }
+                    _ = watchdog_tick.tick() => {
+                        let cur_pos_ms = state.current_position_ms();
+                        if cur_pos_ms > 0 {
+                            track_started = true;
+                        }
+                        if !state.is_music_paused() {
+                            let active_now = active_playback_elapsed
+                                + active_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                            if !track_started && active_now >= Duration::from_secs(12) {
+                                state.log_err(format!(
+                                    "[Music] Watchdog: '{}' tidak kunjung mulai dalam 12s, mencoba fallback/lanjut antrean...",
+                                    track.title
+                                ));
+                                track_failed = true;
+                                let _ = lavalink::stop_player(&http, &state, guild_id).await;
+                                break;
+                            }
+                            if let Some(dur_secs) = track.duration_secs {
+                                if dur_secs > 0 {
+                                    let dur_ms = dur_secs.saturating_mul(1000);
+                                    if cur_pos_ms >= dur_ms.saturating_add(4000)
+                                        || active_now >= Duration::from_secs(dur_secs.saturating_add(15))
+                                    {
+                                        state.log(format!(
+                                            "[Music] Watchdog: '{}' selesai melewati durasi tanpa TrackEndEvent, lanjut antrean...",
+                                            track.title
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ev = lavalink_event_rx.recv() => {
                         match ev {
-                            Some(LavalinkEvent::TrackStart { encoded: ev_enc }) => {
-                                if ev_enc.as_deref().is_some_and(|e| e != encoded) {
-                                    continue;
-                                }
+                            Some(LavalinkEvent::TrackStart) => {
+                                track_started = true;
+                                active_playback_elapsed = Duration::ZERO;
+                                active_since = if state.is_music_paused() {
+                                    None
+                                } else {
+                                    Some(tokio::time::Instant::now())
+                                };
                                 state.set_track_position(0);
                                 sync_music_panel(&http, &state).await;
                             }
-                            Some(LavalinkEvent::TrackEnd { reason, encoded: ev_enc }) => {
-                                if ev_enc.as_deref().is_some_and(|e| e != encoded) {
-                                    continue;
-                                }
+                            Some(LavalinkEvent::TrackEnd { reason }) => {
                                 if reason == "replaced" {
                                     // Replaced by a new track call, ignore
                                     continue;
@@ -397,21 +470,20 @@ pub fn spawn_music_player(
                                 }
                                 break;
                             }
-                            Some(LavalinkEvent::TrackException { message, encoded: ev_enc }) => {
-                                if ev_enc.as_deref().is_some_and(|e| e != encoded) {
-                                    continue;
-                                }
+                            Some(LavalinkEvent::TrackException { message }) => {
                                 track_failed = true;
                                 state.log_err(format!("[Music] Track error: {message}"));
                                 // Wait briefly for paired TrackEndEvent so it doesn't abort the next track
                                 exception_seen_at = Some(tokio::time::Instant::now());
                             }
-                            Some(LavalinkEvent::TrackStuck { encoded: ev_enc }) => {
-                                if ev_enc.as_deref().is_some_and(|e| e != encoded) {
-                                    continue;
-                                }
+                            Some(LavalinkEvent::TrackStuck) => {
                                 track_failed = true;
                                 let _ = lavalink::stop_player(&http, &state, guild_id).await;
+                                break;
+                            }
+                            Some(LavalinkEvent::VoiceLost) => {
+                                node_disconnected = true;
+                                state.log_err("[Music] Koneksi voice terputus di tengah lagu, menyambung ulang...");
                                 break;
                             }
                             Some(LavalinkEvent::NodeDisconnected) => {
@@ -481,6 +553,13 @@ pub fn spawn_music_player(
                                 let now_paused = !state.music_paused.load(Ordering::Relaxed);
                                 state.music_paused.store(now_paused, Ordering::Relaxed);
                                 state.set_track_position(frozen_pos);
+                                if now_paused {
+                                    if let Some(started) = active_since.take() {
+                                        active_playback_elapsed += started.elapsed();
+                                    }
+                                } else if active_since.is_none() {
+                                    active_since = Some(tokio::time::Instant::now());
+                                }
                                 let _ = lavalink::set_paused(&http, &state, guild_id, now_paused).await;
                                 state.log(format!(
                                     "[Music] {}.",
@@ -523,6 +602,12 @@ pub fn spawn_music_player(
                                 let clamped = target_ms.min(max_ms.saturating_sub(500));
                                 if lavalink::seek_player(&http, &state, guild_id, clamped).await.is_ok() {
                                     state.set_track_position(clamped);
+                                    active_playback_elapsed = Duration::from_millis(clamped);
+                                    active_since = if state.is_music_paused() {
+                                        None
+                                    } else {
+                                        Some(tokio::time::Instant::now())
+                                    };
                                     state.log(format!("[Music] Seeked to {}s.", clamped / 1000));
                                     sync_music_panel(&http, &state).await;
                                 }
@@ -539,6 +624,12 @@ pub fn spawn_music_player(
                                     as u64;
                                 if lavalink::seek_player(&http, &state, guild_id, next).await.is_ok() {
                                     state.set_track_position(next);
+                                    active_playback_elapsed = Duration::from_millis(next);
+                                    active_since = if state.is_music_paused() {
+                                        None
+                                    } else {
+                                        Some(tokio::time::Instant::now())
+                                    };
                                     state.log(format!("[Music] Seeked to {}s.", next / 1000));
                                     sync_music_panel(&http, &state).await;
                                 }

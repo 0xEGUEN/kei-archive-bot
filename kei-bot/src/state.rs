@@ -42,10 +42,11 @@ pub struct LavalinkSession {
 
 #[derive(Clone, Debug)]
 pub enum LavalinkEvent {
-    TrackStart { encoded: Option<String> },
-    TrackEnd { reason: String, encoded: Option<String> },
-    TrackException { message: String, encoded: Option<String> },
-    TrackStuck { encoded: Option<String> },
+    TrackStart,
+    TrackEnd { reason: String },
+    TrackException { message: String },
+    TrackStuck,
+    VoiceLost,
     NodeDisconnected,
 }
 
