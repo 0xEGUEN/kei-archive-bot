@@ -57,7 +57,7 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
             "🏠 Ringkasan & Navigasi",
             0x5865F2u32,
             format!(
-                "`{dots}`  **Halaman 1 / 5**\n> Selamat datang di **{bot_name}**! Pilih halaman lewat **dropdown**, tombol **Prev / Next**, atau buka panel langsung di bawah."
+                "`{dots}`  **Halaman 1 / 5**\n> Selamat datang di **{bot_name}**! Pilih halaman atau langsung buka panel fitur lewat tombol-tombol di bawah."
             ),
             json!([
                 { "name": "📡 Status Voice", "value": status_short, "inline": true },
@@ -183,11 +183,6 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
         ),
     };
 
-    let prev_page = page.saturating_sub(1);
-    let next_page = (page + 1).min(MENU_HUB_TOTAL_PAGES - 1);
-    let is_first = page == 0;
-    let is_last = page + 1 >= MENU_HUB_TOTAL_PAGES;
-
     let mut embed = json!({
         "author": author_obj,
         "title": title,
@@ -202,97 +197,33 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
         embed["thumbnail"] = json!({ "url": icon });
     }
 
-    let page_options = json!([
-        {
-            "label": "1. Ringkasan & Status Bot",
-            "value": "0",
-            "description": "Status voice, channel aktif, ping, uptime & daftar isi",
-            "emoji": { "name": "🏠" },
-            "default": page == 0
-        },
-        {
-            "label": "2. Voice 24/7, Leave & Sleep Timer",
-            "value": "1",
-            "description": "/voice, /leave, /timer & shortcut join/dc",
-            "emoji": { "name": "🎧" },
-            "default": page == 1
-        },
-        {
-            "label": "3. Music, Search, Seek & Lyrics",
-            "value": "2",
-            "description": "/play, /search, /seek, /lyrics, queue & Music Panel",
-            "emoji": { "name": "🎵" },
-            "default": page == 2
-        },
-        {
-            "label": "4. Saved Playlists & Lavalink Nodes",
-            "value": "3",
-            "description": "/playlist permanen & manajemen node audio /node",
-            "emoji": { "name": "💾" },
-            "default": page == 3
-        },
-        {
-            "label": "5. Settings, Info, Admin & Web Panel",
-            "value": "4",
-            "description": "/settings, /info, /status & Web Dashboard multi-halaman",
-            "emoji": { "name": "⚙️" },
-            "default": page == 4
-        }
-    ]);
+    let page_tabs: [(&str, usize); MENU_HUB_TOTAL_PAGES] = [
+        ("🏠 1. Home", 0),
+        ("🎧 2. Voice", 1),
+        ("🎵 3. Music", 2),
+        ("💾 4. Playlist", 3),
+        ("⚙️ 5. System", 4),
+    ];
+    let page_buttons: Vec<Value> = page_tabs
+        .iter()
+        .map(|(label, idx)| {
+            let active = page == *idx;
+            json!({
+                "type": 2,
+                "style": if active { 1 } else { 2 },
+                "label": label,
+                "custom_id": format!("menu:page:{idx}"),
+                "disabled": active
+            })
+        })
+        .collect();
 
     json!({
         "embeds": [embed],
         "components": [
             {
                 "type": 1,
-                "components": [
-                    {
-                        "type": 3,
-                        "custom_id": "menu:jump",
-                        "placeholder": "📑 Lompat langsung ke halaman menu...",
-                        "options": page_options
-                    }
-                ]
-            },
-            {
-                "type": 1,
-                "components": [
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "⏮️",
-                        "custom_id": "menu:first:0",
-                        "disabled": is_first
-                    },
-                    {
-                        "type": 2,
-                        "style": 1,
-                        "label": "◀️ Prev",
-                        "custom_id": format!("menu:prev:{prev_page}"),
-                        "disabled": is_first
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": format!("📄 {}/{}", page + 1, MENU_HUB_TOTAL_PAGES),
-                        "custom_id": "menu:noop",
-                        "disabled": true
-                    },
-                    {
-                        "type": 2,
-                        "style": 1,
-                        "label": "Next ▶️",
-                        "custom_id": format!("menu:next:{next_page}"),
-                        "disabled": is_last
-                    },
-                    {
-                        "type": 2,
-                        "style": 2,
-                        "label": "⏭️",
-                        "custom_id": format!("menu:last:{}", MENU_HUB_TOTAL_PAGES - 1),
-                        "disabled": is_last
-                    }
-                ]
+                "components": page_buttons
             },
             {
                 "type": 1,
@@ -320,6 +251,41 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                         "style": 2,
                         "label": "⏱️ Timer",
                         "custom_id": "timer:refresh"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🌐 Node",
+                        "custom_id": "node:refresh"
+                    }
+                ]
+            },
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🤖 AI Chat",
+                        "custom_id": "ai:refresh"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🗣️ Voice AI",
+                        "custom_id": "ai:voice_panel"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "⚙️ Settings",
+                        "custom_id": "set:refresh"
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "🛡️ Admin",
+                        "custom_id": "admin:refresh"
                     },
                     {
                         "type": 2,

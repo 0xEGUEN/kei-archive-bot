@@ -282,6 +282,12 @@ pub fn build_ai_voice_panel(state: &AppState, notice: Option<&str>) -> Value {
                     "style": 2,
                     "label": "🎧 Voice",
                     "custom_id": "voice:refresh"
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "📖 Menu",
+                    "custom_id": "menu:page:0"
                 }
             ]
         }]
