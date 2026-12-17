@@ -20,6 +20,7 @@ use crate::{
 enum DmSendTarget {
     Channel(u64),
     User(u64),
+    ChannelOrUser(u64),
 }
 
 fn parse_snowflake_id(raw: &str) -> Option<u64> {
@@ -29,15 +30,33 @@ fn parse_snowflake_id(raw: &str) -> Option<u64> {
     raw.parse::<u64>().ok().filter(|&id| id > 0)
 }
 
-fn parse_dm_send_command(cleaned: &str) -> Option<(DmSendTarget, &str)> {
-    let trimmed = cleaned.trim();
-    let ws1 = trimmed.find(char::is_whitespace)?;
-    let cmd = trimmed[..ws1].to_ascii_lowercase();
-    if !matches!(cmd.as_str(), "send" | "say" | "kirim" | "dm") {
-        return None;
-    }
+fn split_first_token(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim();
+    let ws = trimmed.find(char::is_whitespace)?;
+    Some((&trimmed[..ws], trimmed[ws..].trim_start()))
+}
 
-    let after_cmd = trimmed[ws1..].trim_start();
+fn parse_dm_send_command(cleaned: &str) -> Option<(DmSendTarget, &str)> {
+    let (cmd1_raw, after_cmd1) = split_first_token(cleaned)?;
+    let cmd1 = cmd1_raw.to_ascii_lowercase();
+
+    let (cmd, has_dm_prefix, after_cmd) = if cmd1 == "dm" {
+        if let Some((cmd2_raw, after_cmd2)) = split_first_token(after_cmd1) {
+            let cmd2 = cmd2_raw.to_ascii_lowercase();
+            if matches!(cmd2.as_str(), "send" | "say" | "kirim") {
+                (cmd2, true, after_cmd2)
+            } else {
+                (cmd1, true, after_cmd1)
+            }
+        } else {
+            (cmd1, true, after_cmd1)
+        }
+    } else if matches!(cmd1.as_str(), "send" | "say" | "kirim") {
+        (cmd1, false, after_cmd1)
+    } else {
+        return None;
+    };
+
     let (raw_target, body) = match after_cmd.find(char::is_whitespace) {
         Some(ws2) => (&after_cmd[..ws2], after_cmd[ws2..].trim()),
         None => (after_cmd, ""),
@@ -59,12 +78,30 @@ fn parse_dm_send_command(cleaned: &str) -> Option<(DmSendTarget, &str)> {
         let id = parse_snowflake_id(token)?;
         if cmd == "dm" {
             DmSendTarget::User(id)
+        } else if has_dm_prefix {
+            DmSendTarget::ChannelOrUser(id)
         } else {
             DmSendTarget::Channel(id)
         }
     };
 
     Some((target, body))
+}
+
+async fn send_chunked_to_channel(
+    http: &Client,
+    state: &AppState,
+    target_channel_id: u64,
+    chunks: &[String],
+) -> Result<(), String> {
+    for chunk in chunks {
+        let payload = json!({
+            "content": chunk,
+            "allowed_mentions": { "parse": ["users"] }
+        });
+        send_channel_message_checked(http, state, target_channel_id, payload).await?;
+    }
+    Ok(())
 }
 
 async fn handle_owner_dm_send_command(
@@ -115,34 +152,16 @@ async fn handle_owner_dm_send_command(
         return true;
     };
 
-    let target_channel_id = match target {
-        DmSendTarget::Channel(cid) => cid,
-        DmSendTarget::User(uid) => match open_dm_channel(http, state, uid).await {
-            Ok(cid) => cid,
-            Err(err) => {
+    let chunks = split_discord_chunks(&text, 1950);
+    let total_chunks = chunks.len();
+
+    let resolved_ack = match target {
+        DmSendTarget::Channel(cid) => {
+            if let Err(err) = send_chunked_to_channel(http, state, cid, &chunks).await {
                 send_channel_reply(http, state, dm_channel_id, None, json!({ "content": err }))
                     .await;
                 return true;
             }
-        },
-    };
-
-    let chunks = split_discord_chunks(&text, 1950);
-    let total_chunks = chunks.len();
-    for chunk in chunks {
-        let payload = json!({
-            "content": chunk,
-            "allowed_mentions": { "parse": ["users"] }
-        });
-        if let Err(err) = send_channel_message_checked(http, state, target_channel_id, payload).await
-        {
-            send_channel_reply(http, state, dm_channel_id, None, json!({ "content": err })).await;
-            return true;
-        }
-    }
-
-    let ack = match target {
-        DmSendTarget::Channel(cid) => {
             state.log(format!(
                 "[Owner DM] {author_name} sent {total_chunks} message(s) to ch={cid}"
             ));
@@ -153,6 +172,25 @@ async fn handle_owner_dm_send_command(
             }
         }
         DmSendTarget::User(uid) => {
+            let dm_ch = match open_dm_channel(http, state, uid).await {
+                Ok(cid) => cid,
+                Err(err) => {
+                    send_channel_reply(
+                        http,
+                        state,
+                        dm_channel_id,
+                        None,
+                        json!({ "content": err }),
+                    )
+                    .await;
+                    return true;
+                }
+            };
+            if let Err(err) = send_chunked_to_channel(http, state, dm_ch, &chunks).await {
+                send_channel_reply(http, state, dm_channel_id, None, json!({ "content": err }))
+                    .await;
+                return true;
+            }
             state.log(format!(
                 "[Owner DM] {author_name} sent {total_chunks} DM(s) to user={uid}"
             ));
@@ -162,8 +200,78 @@ async fn handle_owner_dm_send_command(
                 format!("✅ DM terkirim ke <@{uid}> (`{uid}`).")
             }
         }
+        DmSendTarget::ChannelOrUser(id) => {
+            match send_chunked_to_channel(http, state, id, &chunks).await {
+                Ok(()) => {
+                    state.log(format!(
+                        "[Owner DM] {author_name} sent {total_chunks} message(s) to ch={id}"
+                    ));
+                    if total_chunks > 1 {
+                        format!("✅ Pesan terkirim ke <#{id}> (`{id}`, {total_chunks} bagian).")
+                    } else {
+                        format!("✅ Pesan terkirim ke <#{id}> (`{id}`).")
+                    }
+                }
+                Err(ch_err) if ch_err.starts_with("❌ Channel ") => {
+                    let dm_ch = match open_dm_channel(http, state, id).await {
+                        Ok(cid) => cid,
+                        Err(_) => {
+                            send_channel_reply(
+                                http,
+                                state,
+                                dm_channel_id,
+                                None,
+                                json!({
+                                    "content": format!("❌ ID `{id}` tidak ditemukan sebagai channel maupun user yang bisa di-DM.")
+                                }),
+                            )
+                            .await;
+                            return true;
+                        }
+                    };
+                    if let Err(err) = send_chunked_to_channel(http, state, dm_ch, &chunks).await {
+                        send_channel_reply(
+                            http,
+                            state,
+                            dm_channel_id,
+                            None,
+                            json!({ "content": err }),
+                        )
+                        .await;
+                        return true;
+                    }
+                    state.log(format!(
+                        "[Owner DM] {author_name} sent {total_chunks} DM(s) to user={id}"
+                    ));
+                    if total_chunks > 1 {
+                        format!("✅ DM terkirim ke <@{id}> (`{id}`, {total_chunks} bagian).")
+                    } else {
+                        format!("✅ DM terkirim ke <@{id}> (`{id}`).")
+                    }
+                }
+                Err(err) => {
+                    send_channel_reply(
+                        http,
+                        state,
+                        dm_channel_id,
+                        None,
+                        json!({ "content": err }),
+                    )
+                    .await;
+                    return true;
+                }
+            }
+        }
     };
-    send_channel_reply(http, state, dm_channel_id, None, json!({ "content": ack })).await;
+
+    send_channel_reply(
+        http,
+        state,
+        dm_channel_id,
+        None,
+        json!({ "content": resolved_ack }),
+    )
+    .await;
     true
 }
 
@@ -305,6 +413,10 @@ mod tests {
         assert_eq!(
             parse_dm_send_command("send <@!987654321098765432> Halo"),
             Some((DmSendTarget::User(987654321098765432), "Halo"))
+        );
+        assert_eq!(
+            parse_dm_send_command("DM send 785832797327065108 hai"),
+            Some((DmSendTarget::ChannelOrUser(785832797327065108), "hai"))
         );
     }
 

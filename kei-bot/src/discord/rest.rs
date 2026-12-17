@@ -904,7 +904,7 @@ pub async fn send_channel_message_checked(
             "🔒 Bot tidak punya akses atau izin **Send Messages** di channel `{channel_id}` ({api_msg})."
         ),
         (404, _) => format!(
-            "❌ Channel `{channel_id}` tidak ditemukan atau bot tidak berada di server tersebut."
+            "❌ Channel `{channel_id}` tidak ditemukan atau bot tidak berada di server tersebut (jika itu User ID, gunakan `dm {channel_id} <pesan>`)."
         ),
         (400, _) => format!(
             "❌ Channel `{channel_id}` menolak pesan (pastikan ID adalah text/thread channel): {api_msg}"
