@@ -1,3 +1,4 @@
+pub mod card;
 pub mod lavalink;
 pub mod lyrics;
 pub mod player;

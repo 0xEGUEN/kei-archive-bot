@@ -607,7 +607,7 @@ fn extract_og_image_from_html(html: &str) -> Option<String> {
     None
 }
 
-async fn is_safe_resolved_https_url(url: &str) -> bool {
+pub async fn is_safe_resolved_https_url(url: &str) -> bool {
     let Some(authority) = extract_https_host(url) else {
         return false;
     };

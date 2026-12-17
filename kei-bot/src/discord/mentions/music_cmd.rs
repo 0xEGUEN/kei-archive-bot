@@ -6,8 +6,13 @@ use serde_json::{json, Value};
 use crate::{
     discord::{
         panels_extra::{build_lyrics_panel, build_search_panel, build_timer_panel},
-        rest::{ensure_voice_for_play, send_channel_reply, user_can_control_message},
-        ui_embeds::{build_music_panel, build_queue_embed},
+        rest::{
+            ensure_voice_for_play, send_channel_reply, send_channel_reply_with_file,
+            user_can_control_message,
+        },
+        ui_embeds::{
+            build_music_panel, build_music_panel_with_card_ref, build_queue_embed, track_card_key,
+        },
     },
     music,
     state::{
@@ -75,17 +80,36 @@ pub(super) async fn handle_music_mention(
                     )
                     .await;
                 } else {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    if let Some((ch, mid)) = send_channel_reply(
-                        http,
-                        state,
-                        channel_id,
-                        message_id,
-                        build_music_panel(state),
-                    )
-                    .await
-                    {
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    let sent = if let Some(png) = music::card::build_or_get_music_card_png(state).await {
+                        send_channel_reply_with_file(
+                            http,
+                            state,
+                            channel_id,
+                            message_id,
+                            build_music_panel_with_card_ref(state),
+                            "card.png",
+                            png,
+                        )
+                        .await
+                        .map(|ids| (ids, true))
+                    } else {
+                        None
+                    };
+                    let (ch, mid, uploaded) = match sent {
+                        Some(((c, m), u)) => (c, m, u),
+                        None => match send_channel_reply(http, state, channel_id, message_id, build_music_panel(state)).await {
+                            Some((c, m)) => (c, m, false),
+                            None => (0, 0, false),
+                        },
+                    };
+                    if ch != 0 && mid != 0 {
                         state.set_music_panel_target(ch, mid);
+                        if uploaded {
+                            if let Some(t) = state.current_track() {
+                                state.set_music_panel_card_uploaded(mid, Some(track_card_key(&t)));
+                            }
+                        }
                     }
                 }
             }
@@ -111,17 +135,36 @@ pub(super) async fn handle_music_mention(
                     )
                     .await;
                 } else {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    if let Some((ch, mid)) = send_channel_reply(
-                        http,
-                        state,
-                        channel_id,
-                        message_id,
-                        build_music_panel(state),
-                    )
-                    .await
-                    {
+                    tokio::time::sleep(Duration::from_millis(260)).await;
+                    let sent = if let Some(png) = music::card::build_or_get_music_card_png(state).await {
+                        send_channel_reply_with_file(
+                            http,
+                            state,
+                            channel_id,
+                            message_id,
+                            build_music_panel_with_card_ref(state),
+                            "card.png",
+                            png,
+                        )
+                        .await
+                        .map(|ids| (ids, true))
+                    } else {
+                        None
+                    };
+                    let (ch, mid, uploaded) = match sent {
+                        Some(((c, m), u)) => (c, m, u),
+                        None => match send_channel_reply(http, state, channel_id, message_id, build_music_panel(state)).await {
+                            Some((c, m)) => (c, m, false),
+                            None => (0, 0, false),
+                        },
+                    };
+                    if ch != 0 && mid != 0 {
                         state.set_music_panel_target(ch, mid);
+                        if uploaded {
+                            if let Some(t) = state.current_track() {
+                                state.set_music_panel_card_uploaded(mid, Some(track_card_key(&t)));
+                            }
+                        }
                     }
                 }
             }
@@ -350,10 +393,35 @@ pub(super) async fn handle_music_mention(
             true
         }
         "np" | "music" => {
-            if let Some((ch, mid)) =
-                send_channel_reply(http, state, channel_id, message_id, build_music_panel(state)).await
-            {
+            let sent = if let Some(png) = music::card::build_or_get_music_card_png(state).await {
+                send_channel_reply_with_file(
+                    http,
+                    state,
+                    channel_id,
+                    message_id,
+                    build_music_panel_with_card_ref(state),
+                    "card.png",
+                    png,
+                )
+                .await
+                .map(|ids| (ids, true))
+            } else {
+                None
+            };
+            let (ch, mid, uploaded) = match sent {
+                Some(((c, m), u)) => (c, m, u),
+                None => match send_channel_reply(http, state, channel_id, message_id, build_music_panel(state)).await {
+                    Some((c, m)) => (c, m, false),
+                    None => (0, 0, false),
+                },
+            };
+            if ch != 0 && mid != 0 {
                 state.set_music_panel_target(ch, mid);
+                if uploaded {
+                    if let Some(t) = state.current_track() {
+                        state.set_music_panel_card_uploaded(mid, Some(track_card_key(&t)));
+                    }
+                }
             }
             true
         }

@@ -33,6 +33,12 @@ pub enum BotCommand {
 }
 
 #[derive(Clone, Debug)]
+pub struct CachedMusicCard {
+    pub cache_key: String,
+    pub png_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub struct LavalinkSession {
     pub name: String,
     pub base_url: String,
@@ -203,6 +209,8 @@ pub struct AppState {
     pub playlists: RwLock<Vec<SavedPlaylist>>,
     pub music_panel_channel_id: AtomicU64,
     pub music_panel_message_id: AtomicU64,
+    pub music_card_cache: RwLock<Option<CachedMusicCard>>,
+    pub music_panel_card_track: RwLock<Option<(u64, String)>>,
     pub lavalink: RwLock<Option<LavalinkSession>>,
     pub lavalink_voice_connected: AtomicBool,
     pub lavalink_force_switch: AtomicBool,
@@ -329,6 +337,8 @@ impl AppState {
             playlists: RwLock::new(loaded_playlists),
             music_panel_channel_id: AtomicU64::new(0),
             music_panel_message_id: AtomicU64::new(0),
+            music_card_cache: RwLock::new(None),
+            music_panel_card_track: RwLock::new(None),
             lavalink: RwLock::new(None),
             lavalink_voice_connected: AtomicBool::new(false),
             lavalink_force_switch: AtomicBool::new(false),
@@ -893,6 +903,25 @@ impl AppState {
             .store(channel_id, Ordering::Relaxed);
         self.music_panel_message_id
             .store(message_id, Ordering::Relaxed);
+        if channel_id == 0 || message_id == 0 {
+            if let Ok(mut g) = self.music_panel_card_track.write() {
+                *g = None;
+            }
+        }
+    }
+
+    pub fn set_music_panel_card_uploaded(&self, message_id: u64, track_key: Option<String>) {
+        if let Ok(mut g) = self.music_panel_card_track.write() {
+            *g = track_key.map(|k| (message_id, k));
+        }
+    }
+
+    pub fn music_panel_has_card_for(&self, message_id: u64, track_key: &str) -> bool {
+        self.music_panel_card_track
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(mid, k)| *mid == message_id && k == track_key))
+            .unwrap_or(false)
     }
 
     pub fn music_panel_target(&self) -> Option<(u64, u64)> {

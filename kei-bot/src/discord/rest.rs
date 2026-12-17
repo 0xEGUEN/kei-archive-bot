@@ -3,7 +3,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use reqwest::Client;
+use reqwest::{multipart, Client};
 use serde_json::{json, Value};
 
 use crate::state::{AppState, BotCommand, TextChannelEntry, VoiceChannelEntry};
@@ -856,6 +856,124 @@ pub async fn send_interaction_followup(
     let ch_id = val.get("channel_id")?.as_str()?.parse::<u64>().ok()?;
     let msg_id = val.get("id")?.as_str()?.parse::<u64>().ok()?;
     Some((ch_id, msg_id))
+}
+
+fn build_multipart_payload(
+    mut payload: Value,
+    filename: &str,
+    file_bytes: Vec<u8>,
+) -> Result<multipart::Form, String> {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "attachments".to_string(),
+            json!([{ "id": 0, "filename": filename }]),
+        );
+    }
+    let part = multipart::Part::bytes(file_bytes)
+        .file_name(filename.to_string())
+        .mime_str("image/png")
+        .map_err(|e| format!("Multipart mime error: {e}"))?;
+    Ok(multipart::Form::new()
+        .text("payload_json", payload.to_string())
+        .part("files[0]", part))
+}
+
+pub async fn edit_original_interaction_with_file(
+    http: &Client,
+    app_id: u64,
+    interaction_token: &str,
+    payload: Value,
+    filename: &str,
+    file_bytes: Vec<u8>,
+) -> Option<(u64, u64)> {
+    let url = format!("{DISCORD_API}/webhooks/{app_id}/{interaction_token}/messages/@original");
+    let form = build_multipart_payload(payload, filename, file_bytes).ok()?;
+    let resp = http.patch(&url).multipart(form).send().await.ok()?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        eprintln!("[Discord UI] edit_original_interaction_with_file failed ({status}): {body}");
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let ch_id = val.get("channel_id")?.as_str()?.parse::<u64>().ok()?;
+    let msg_id = val.get("id")?.as_str()?.parse::<u64>().ok()?;
+    Some((ch_id, msg_id))
+}
+
+pub async fn send_channel_reply_with_file(
+    http: &Client,
+    state: &AppState,
+    channel_id: &str,
+    message_id: Option<&str>,
+    mut payload: Value,
+    filename: &str,
+    file_bytes: Vec<u8>,
+) -> Option<(u64, u64)> {
+    if let (Some(mid), Some(obj)) = (message_id, payload.as_object_mut()) {
+        obj.insert(
+            "message_reference".to_string(),
+            json!({
+                "message_id": mid,
+                "fail_if_not_exists": false
+            }),
+        );
+        if !obj.contains_key("allowed_mentions") {
+            obj.insert(
+                "allowed_mentions".to_string(),
+                json!({ "replied_user": false }),
+            );
+        }
+    }
+    let url = format!("{DISCORD_API}/channels/{channel_id}/messages");
+    let form = build_multipart_payload(payload, filename, file_bytes).ok()?;
+    let resp = http
+        .post(&url)
+        .header("Authorization", format!("Bot {}", state.config.token))
+        .multipart(form)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        state.log_err(format!(
+            "[Discord UI] Failed to send reply with file ({status}): {text}"
+        ));
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let ch = val.get("channel_id")?.as_str()?.parse::<u64>().ok()?;
+    let mid = val.get("id")?.as_str()?.parse::<u64>().ok()?;
+    Some((ch, mid))
+}
+
+pub async fn patch_channel_message_with_file(
+    http: &Client,
+    state: &AppState,
+    channel_id: u64,
+    message_id: u64,
+    payload: Value,
+    filename: &str,
+    file_bytes: Vec<u8>,
+) -> Result<(), u16> {
+    let url = format!("{DISCORD_API}/channels/{channel_id}/messages/{message_id}");
+    let form = build_multipart_payload(payload, filename, file_bytes).map_err(|_| 400u16)?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(8),
+        http.patch(&url)
+            .header("Authorization", format!("Bot {}", state.config.token))
+            .multipart(form)
+            .send(),
+    )
+    .await
+    .map_err(|_| 408u16)?
+    .map_err(|_| 500u16)?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(resp.status().as_u16())
+    }
 }
 
 pub async fn send_channel_reply(

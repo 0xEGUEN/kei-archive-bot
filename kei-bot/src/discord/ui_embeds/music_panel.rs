@@ -6,8 +6,12 @@ use serde_json::{json, Value};
 use super::bot_author;
 use crate::{
     admin_tools::format_filter_label,
-    discord::{panels_extra::build_progress_bar, rest::DISCORD_API},
-    state::{format_track_duration, AppState},
+    discord::{
+        panels_extra::build_progress_bar,
+        rest::{patch_channel_message_with_file, DISCORD_API},
+    },
+    music,
+    state::{format_track_duration, AppState, Track},
 };
 
 pub fn clean_music_title(raw: &str) -> String {
@@ -151,7 +155,23 @@ pub fn build_queue_embed(state: &AppState) -> Value {
     })
 }
 
+pub fn track_card_key(t: &Track) -> String {
+    format!("{}|{}", t.webpage_url, t.title)
+}
+
 pub fn build_music_panel(state: &AppState) -> Value {
+    let has_card = match (state.music_panel_target(), state.current_track()) {
+        (Some((_, mid)), Some(t)) => state.music_panel_has_card_for(mid, &track_card_key(&t)),
+        _ => false,
+    };
+    build_music_panel_inner(state, has_card)
+}
+
+pub fn build_music_panel_with_card_ref(state: &AppState) -> Value {
+    build_music_panel_inner(state, state.current_track().is_some())
+}
+
+fn build_music_panel_inner(state: &AppState, with_card_image: bool) -> Value {
     let now = state.current_track();
     let queue = state.queue_snapshot();
     let queue_len = queue.len();
@@ -287,7 +307,9 @@ pub fn build_music_panel(state: &AppState) -> Value {
         }
     };
 
-    if let Some(url) = thumb {
+    if with_card_image && has_music {
+        embed["image"] = json!({ "url": "attachment://card.png" });
+    } else if let Some(url) = thumb {
         embed["thumbnail"] = json!({ "url": url });
     }
 
@@ -479,12 +501,20 @@ pub fn build_music_panel(state: &AppState) -> Value {
     })
 }
 
-pub async fn sync_music_panel(http: &Client, state: &Arc<AppState>) {
-    let Some((ch_id, msg_id)) = state.music_panel_target() else {
-        return;
-    };
+async fn sync_music_panel_json_only(
+    http: &Client,
+    state: &Arc<AppState>,
+    ch_id: u64,
+    msg_id: u64,
+) {
     let url = format!("{DISCORD_API}/channels/{ch_id}/messages/{msg_id}");
-    let payload = build_music_panel(state);
+    let mut payload = build_music_panel(state);
+    if state.current_track().is_none() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("attachments".to_string(), json!([]));
+        }
+        state.set_music_panel_card_uploaded(msg_id, None);
+    }
     if let Ok(Ok(resp)) = tokio::time::timeout(
         std::time::Duration::from_secs(4),
         http.patch(&url)
@@ -497,6 +527,45 @@ pub async fn sync_music_panel(http: &Client, state: &Arc<AppState>) {
         if matches!(resp.status().as_u16(), 403 | 404) {
             state.set_music_panel_target(0, 0);
         }
+    }
+}
+
+pub async fn sync_music_panel(http: &Client, state: &Arc<AppState>) {
+    let Some((ch_id, msg_id)) = state.music_panel_target() else {
+        return;
+    };
+    if let Some(t) = state.current_track() {
+        let key = track_card_key(&t);
+        if !state.music_panel_has_card_for(msg_id, &key) {
+            sync_music_panel_with_card(http, state).await;
+            return;
+        }
+    }
+    sync_music_panel_json_only(http, state, ch_id, msg_id).await;
+}
+
+pub async fn sync_music_panel_with_card(http: &Client, state: &Arc<AppState>) {
+    let Some((ch_id, msg_id)) = state.music_panel_target() else {
+        return;
+    };
+    let Some(t) = state.current_track() else {
+        sync_music_panel_json_only(http, state, ch_id, msg_id).await;
+        return;
+    };
+    let Some(png_bytes) = music::card::build_or_get_music_card_png(state).await else {
+        sync_music_panel_json_only(http, state, ch_id, msg_id).await;
+        return;
+    };
+
+    let payload = build_music_panel_with_card_ref(state);
+    match patch_channel_message_with_file(http, state, ch_id, msg_id, payload, "card.png", png_bytes).await {
+        Ok(()) => {
+            state.set_music_panel_card_uploaded(msg_id, Some(track_card_key(&t)));
+        }
+        Err(403 | 404) => {
+            state.set_music_panel_target(0, 0);
+        }
+        Err(_) => {}
     }
 }
 

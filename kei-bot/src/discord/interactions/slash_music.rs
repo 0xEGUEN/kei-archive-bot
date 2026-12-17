@@ -8,10 +8,13 @@ use crate::{
     discord::{
         panels_extra::{build_lyrics_panel, build_playlist_panel, build_search_panel, build_timer_panel},
         rest::{
-            edit_original_interaction, ensure_voice_for_play, send_interaction_callback,
-            user_can_control_interaction,
+            edit_original_interaction, edit_original_interaction_with_file, ensure_voice_for_play,
+            send_interaction_callback, user_can_control_interaction,
         },
-        ui_embeds::{build_leave_reply, build_music_panel, build_queue_embed, build_voice_panel},
+        ui_embeds::{
+            build_leave_reply, build_music_panel, build_music_panel_with_card_ref,
+            build_queue_embed, build_voice_panel, track_card_key,
+        },
     },
     music,
     state::{
@@ -207,16 +210,37 @@ async fn handle_play_slash(
                 )
                 .await;
             } else {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                if let Some((ch_id, msg_id)) = edit_original_interaction(
-                    http,
-                    app_id,
-                    token,
-                    build_music_panel(state),
-                )
-                .await
-                {
-                    state.set_music_panel_target(ch_id, msg_id);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let sent = if let Some(png) = music::card::build_or_get_music_card_png(state).await {
+                    edit_original_interaction_with_file(
+                        http,
+                        app_id,
+                        token,
+                        build_music_panel_with_card_ref(state),
+                        "card.png",
+                        png,
+                    )
+                    .await
+                    .map(|ids| (ids, true))
+                } else {
+                    None
+                };
+                let (ids, uploaded) = match sent {
+                    Some(v) => v,
+                    None => (
+                        edit_original_interaction(http, app_id, token, build_music_panel(state))
+                            .await
+                            .unwrap_or((0, 0)),
+                        false,
+                    ),
+                };
+                if ids.0 != 0 && ids.1 != 0 {
+                    state.set_music_panel_target(ids.0, ids.1);
+                    if uploaded {
+                        if let Some(t) = state.current_track() {
+                            state.set_music_panel_card_uploaded(ids.1, Some(track_card_key(&t)));
+                        }
+                    }
                 }
             }
         }
@@ -241,16 +265,37 @@ async fn handle_play_slash(
                 )
                 .await;
             } else {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if let Some((ch_id, msg_id)) = edit_original_interaction(
-                    http,
-                    app_id,
-                    token,
-                    build_music_panel(state),
-                )
-                .await
-                {
-                    state.set_music_panel_target(ch_id, msg_id);
+                tokio::time::sleep(Duration::from_millis(280)).await;
+                let sent = if let Some(png) = music::card::build_or_get_music_card_png(state).await {
+                    edit_original_interaction_with_file(
+                        http,
+                        app_id,
+                        token,
+                        build_music_panel_with_card_ref(state),
+                        "card.png",
+                        png,
+                    )
+                    .await
+                    .map(|ids| (ids, true))
+                } else {
+                    None
+                };
+                let (ids, uploaded) = match sent {
+                    Some(v) => v,
+                    None => (
+                        edit_original_interaction(http, app_id, token, build_music_panel(state))
+                            .await
+                            .unwrap_or((0, 0)),
+                        false,
+                    ),
+                };
+                if ids.0 != 0 && ids.1 != 0 {
+                    state.set_music_panel_target(ids.0, ids.1);
+                    if uploaded {
+                        if let Some(t) = state.current_track() {
+                            state.set_music_panel_card_uploaded(ids.1, Some(track_card_key(&t)));
+                        }
+                    }
                 }
             }
         }

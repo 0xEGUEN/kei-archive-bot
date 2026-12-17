@@ -11,7 +11,9 @@ use crate::{
             edit_original_interaction, ensure_voice_for_play, send_interaction_callback,
             user_can_control_interaction,
         },
-        ui_embeds::{build_music_panel, build_queue_embed, build_voice_panel},
+        ui_embeds::{
+            build_music_panel, build_queue_embed, build_voice_panel, sync_music_panel_with_card,
+        },
     },
     music,
     state::{format_track_duration, AppState, BotCommand, MusicCommand, SleepTimerAction},
@@ -226,7 +228,13 @@ async fn handle_search_pick(
         }
         tokio::time::sleep(Duration::from_millis(220)).await;
         let payload = json!({ "type": 7, "data": build_music_panel(state) });
-        let _ = send_interaction_callback(http, id, token, payload).await;
+        if send_interaction_callback(http, id, token, payload).await.is_ok() {
+            let http_c = http.clone();
+            let st_c = Arc::clone(state);
+            tokio::spawn(async move {
+                sync_music_panel_with_card(&http_c, &st_c).await;
+            });
+        }
     }
 }
 
@@ -462,5 +470,23 @@ async fn handle_music_panel_component(
     let payload = json!({ "type": 7, "data": build_music_panel(state) });
     if let Err(err) = send_interaction_callback(http, id, token, payload).await {
         state.log_err(format!("[Discord UI] {err}"));
+    } else if !is_ephemeral
+        && matches!(
+            custom_id,
+            "mp:pause"
+                | "mp:filter"
+                | "mp:seek_back"
+                | "mp:seek_fwd"
+                | "mp:vol_down"
+                | "mp:vol_up"
+                | "mp:autoplay"
+                | "mp:refresh"
+        )
+    {
+        let http_c = http.clone();
+        let st_c = Arc::clone(state);
+        tokio::spawn(async move {
+            sync_music_panel_with_card(&http_c, &st_c).await;
+        });
     }
 }

@@ -8,7 +8,7 @@ use reqwest::Client;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    discord::ui_embeds::sync_music_panel,
+    discord::ui_embeds::{sync_music_panel, sync_music_panel_with_card},
     music::{lavalink, ResolvedInput},
     state::{AppState, BotCommand, LavalinkEvent, MusicCommand, Track},
 };
@@ -387,7 +387,13 @@ pub fn spawn_music_player(
                 continue;
             }
             autoplay_failures = 0;
-            sync_music_panel(&http, &state).await;
+            {
+                let http_c = http.clone();
+                let st_c = Arc::clone(&state);
+                tokio::spawn(async move {
+                    sync_music_panel_with_card(&http_c, &st_c).await;
+                });
+            }
 
             let mut stopped = false;
             let mut skipped = false;
