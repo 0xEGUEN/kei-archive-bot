@@ -16,15 +16,16 @@ function switchChannel() {
   sendAction("channel", guildId ? { guild_id: guildId, channel_id: val } : { channel_id: val });
 }
 
-function playMusic() {
+async function playMusic() {
   const input = document.getElementById("musicInput");
   const query = input.value.trim();
   if (!query) {
     setToast("Masukkan judul lagu atau link YouTube / Spotify.", "err");
     return;
   }
-  input.value = "";
-  sendAction("play", { query });
+  if (await sendAction("play", { query })) {
+    input.value = "";
+  }
 }
 
 // --- Seek Bar & Mini-Player Live Tick ---
@@ -91,15 +92,16 @@ function setVolumeQuick(val) {
 function setFilter(preset) { sendAction("music_filter", { filter: preset }); }
 
 // --- Playlists ---
-function savePlaylist() {
+async function savePlaylist() {
   const inp = document.getElementById("playlistNameInput");
   const name = inp.value.trim();
   if (!name) {
     setToast("Masukkan nama playlist terlebih dahulu.", "err");
     return;
   }
-  inp.value = "";
-  sendAction("playlist_save", { name });
+  if (await sendAction("playlist_save", { name })) {
+    inp.value = "";
+  }
 }
 
 // --- Sleep Timer ---

@@ -179,7 +179,13 @@ function renderAntiPhishStatus(ap) {
     document.getElementById("apActionMode").value = ap.action || "timeout";
     const tSel = document.getElementById("apTimeoutSecs");
     const tVal = String(ap.timeout_secs || 3600);
-    if ([...tSel.options].some(o => o.value === tVal)) tSel.value = tVal;
+    if (![...tSel.options].some(o => o.value === tVal)) {
+      const opt = document.createElement("option");
+      opt.value = tVal;
+      opt.textContent = "Custom (" + tVal + " detik)";
+      tSel.appendChild(opt);
+    }
+    tSel.value = tVal;
     document.getElementById("apLogChannelInput").value = ap.log_channel_id || "";
     document.getElementById("apWhitelistInput").value = wlJoined;
   }

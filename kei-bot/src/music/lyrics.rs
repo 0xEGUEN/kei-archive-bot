@@ -41,11 +41,14 @@ fn clean_song_query(raw: &str) -> String {
         "Lyrics",
         "Lyric Video",
         "Subtitles",
-        "HD",
-        "4K",
     ] {
         s = s.replace(noise, " ");
     }
+    s = s
+        .split_whitespace()
+        .filter(|w| !matches!(w.to_ascii_uppercase().as_str(), "HD" | "4K" | "MV"))
+        .collect::<Vec<_>>()
+        .join(" ");
     let cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.len() >= 2 {
         cleaned

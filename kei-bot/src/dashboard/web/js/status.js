@@ -13,12 +13,23 @@ async function refreshStatus() {
     const headers = {};
     if (savedPassword) headers["X-Dashboard-Password"] = savedPassword;
     const res = await fetch("/api/status", { headers });
+    if (res.status === 429) {
+      document.getElementById("authBar").className = "auth-bar visible";
+      document.getElementById("statusText").textContent = "Rate limit (429) — tunggu 1 menit";
+      document.getElementById("statusDot").className = "dot paused";
+      return;
+    }
     if (!res.ok) return;
     const s = await res.json();
     if (mySeq < latestAppliedSeq) return;
     latestAppliedSeq = mySeq;
 
     if (s.auth_required && s.authenticated === false) {
+      if (savedPassword) {
+        savedPassword = "";
+        localStorage.removeItem("kei_web_pw");
+        setToast("Password dashboard salah, silakan masukkan ulang.", "err");
+      }
       document.getElementById("authBar").className = "auth-bar visible";
       document.getElementById("statusText").textContent = "Terkunci (WEB_PASSWORD)";
       document.getElementById("statusDot").className = "dot paused";

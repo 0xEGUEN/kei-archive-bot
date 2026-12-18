@@ -77,7 +77,8 @@ pub(super) async fn handle_modal_submit(
     }
     if custom_id == "pl:save_submit" {
         let name = extract_modal_field(interaction, "name");
-        if state.get_playlist_by_name(&name).is_some()
+        let clean_name = crate::music::playlists::sanitize_playlist_name(&name);
+        if state.get_playlist_by_name(&clean_name).is_some()
             && !user_can_control_interaction(state, interaction)
         {
             reply_ephemeral(

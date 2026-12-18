@@ -271,9 +271,13 @@ fn build_music_panel_inner(state: &AppState, with_card_image: bool) -> Value {
                 if queue_len > 3 {
                     lines.push(format!("*...dan {} lagu lainnya*", queue_len - 3));
                 }
+                let mut up_next_val = lines.join("\n");
+                if up_next_val.chars().count() > 1020 {
+                    up_next_val = up_next_val.chars().take(1017).collect::<String>() + "...";
+                }
                 fields.push(json!({
                     "name": format!("⏭️ Up Next ({queue_len} antrean)"),
-                    "value": lines.join("\n"),
+                    "value": up_next_val,
                     "inline": false
                 }));
             }
@@ -552,15 +556,23 @@ pub async fn sync_music_panel_with_card(http: &Client, state: &Arc<AppState>) {
         sync_music_panel_json_only(http, state, ch_id, msg_id).await;
         return;
     };
+    let expected_key = track_card_key(&t);
     let Some(png_bytes) = music::card::build_or_get_music_card_png(state).await else {
         sync_music_panel_json_only(http, state, ch_id, msg_id).await;
         return;
     };
+    // Re-check that the active track did not change while rendering the card
+    let still_same_track = state
+        .current_track()
+        .is_some_and(|cur| track_card_key(&cur) == expected_key);
+    if !still_same_track {
+        return;
+    }
 
     let payload = build_music_panel_with_card_ref(state);
     match patch_channel_message_with_file(http, state, ch_id, msg_id, payload, "card.png", png_bytes).await {
         Ok(()) => {
-            state.set_music_panel_card_uploaded(msg_id, Some(track_card_key(&t)));
+            state.set_music_panel_card_uploaded(msg_id, Some(expected_key));
         }
         Err(403 | 404) => {
             state.set_music_panel_target(0, 0);

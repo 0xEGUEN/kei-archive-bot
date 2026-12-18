@@ -39,7 +39,11 @@ pub fn spawn_background_timers(
                         && !state.is_music_paused()
                         && !state.is_paused()
                     {
-                        sync_music_panel(&http, &state).await;
+                        let http_c = http.clone();
+                        let st_c = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            sync_music_panel(&http_c, &st_c).await;
+                        });
                     }
 
                     // 1. Sleep Timer check

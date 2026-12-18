@@ -13,7 +13,7 @@ use crate::{
         },
         ui_embeds::{
             build_leave_reply, build_music_panel, build_music_panel_with_card_ref,
-            build_queue_embed, build_voice_panel, track_card_key,
+            build_queue_embed, build_voice_panel, sync_music_panel_with_card, track_card_key,
         },
     },
     music,
@@ -240,6 +240,13 @@ async fn handle_play_slash(
                         if let Some(t) = state.current_track() {
                             state.set_music_panel_card_uploaded(ids.1, Some(track_card_key(&t)));
                         }
+                    } else {
+                        let http_c = http.clone();
+                        let st_c = Arc::clone(state);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(450)).await;
+                            sync_music_panel_with_card(&http_c, &st_c).await;
+                        });
                     }
                 }
             }
@@ -295,6 +302,13 @@ async fn handle_play_slash(
                         if let Some(t) = state.current_track() {
                             state.set_music_panel_card_uploaded(ids.1, Some(track_card_key(&t)));
                         }
+                    } else {
+                        let http_c = http.clone();
+                        let st_c = Arc::clone(state);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(450)).await;
+                            sync_music_panel_with_card(&http_c, &st_c).await;
+                        });
                     }
                 }
             }
@@ -452,7 +466,8 @@ async fn handle_playlist_slash(
     }
     match action.as_str() {
         "save" => {
-            if state.get_playlist_by_name(&pl_name).is_some()
+            let clean_name = crate::music::playlists::sanitize_playlist_name(&pl_name);
+            if state.get_playlist_by_name(&clean_name).is_some()
                 && !user_can_control_interaction(state, interaction)
             {
                 reply_ephemeral(

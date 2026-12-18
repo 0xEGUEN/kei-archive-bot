@@ -263,8 +263,8 @@ fn parse_single_action(raw: &str) -> Option<AiAction> {
         }
         "volume" | "vol" => {
             let digits: String = arg1.chars().filter(|c| c.is_ascii_digit()).collect();
-            let v = digits.parse::<u16>().ok()?;
-            Some(AiAction::Volume(v.clamp(10, 150)))
+            let v = digits.parse::<u32>().ok()?.clamp(10, 150) as u16;
+            Some(AiAction::Volume(v))
         }
         "filter" | "eq" => {
             let preset = if arg1.is_empty() { "off" } else { arg1 };
@@ -358,16 +358,16 @@ fn parse_single_action(raw: &str) -> Option<AiAction> {
         }
         "delete" | "delete_reply" | "delete_msg" | "hapus" | "unsend" => {
             let digits: String = arg1.chars().filter(|c| c.is_ascii_digit()).collect();
-            if let Ok(n) = digits.parse::<u8>() {
+            if let Ok(n) = digits.parse::<u32>() {
                 if n > 1 {
-                    return Some(AiAction::Purge(n.clamp(1, 50)));
+                    return Some(AiAction::Purge(n.clamp(1, 50) as u8));
                 }
             }
             Some(AiAction::DeleteReply)
         }
         "purge" | "clear" | "bulk_delete" | "hapus_banyak" => {
             let digits: String = arg1.chars().filter(|c| c.is_ascii_digit()).collect();
-            let count = digits.parse::<u8>().unwrap_or(5).clamp(1, 50);
+            let count = digits.parse::<u32>().unwrap_or(5).clamp(1, 50) as u8;
             Some(AiAction::Purge(count))
         }
         "send_channel" | "say_channel" | "kirim_channel" | "channel_send" | "send_to" => {
@@ -411,7 +411,10 @@ pub fn extract_actions(reply: &str) -> (String, Vec<AiAction>) {
         };
         let inner = after_open[..close_idx].trim();
         let prefix_len = "action:".len();
-        if inner.len() >= prefix_len && inner[..prefix_len].eq_ignore_ascii_case("action:") {
+        if inner
+            .get(..prefix_len)
+            .is_some_and(|p| p.eq_ignore_ascii_case("action:"))
+        {
             let payload = &inner[prefix_len..];
             if actions.len() < MAX_ACTIONS_PER_REPLY {
                 if let Some(act) = parse_single_action(payload) {
@@ -1332,5 +1335,13 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn preserves_multibyte_utf8_double_brackets_without_panic() {
+        let raw = "Mantap [[🔥🔥]] dan [[café☕]] serta [[action:volume|999999]]";
+        let (clean, actions) = extract_actions(raw);
+        assert_eq!(clean, "Mantap [[🔥🔥]] dan [[café☕]] serta");
+        assert_eq!(actions, vec![AiAction::Volume(150)]);
     }
 }

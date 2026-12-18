@@ -81,12 +81,14 @@ async function sendAction(action, extra = {}) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       setToast(data.error || ("Gagal (" + res.status + ")"), "err");
-      return;
+      return false;
     }
     setToast(data.message || "Perintah berhasil dikirim.", "ok");
     setTimeout(refreshStatus, 250);
+    return true;
   } catch (e) {
     setToast("Gagal terhubung ke server: " + e.message, "err");
+    return false;
   }
 }
 

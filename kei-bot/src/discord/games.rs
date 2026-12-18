@@ -1076,27 +1076,25 @@ pub async fn handle_game_component(
                                 GameKind::Trivia,
                                 TRIVIA_BASE_POINTS,
                             );
-                            let round_snap = store
-                                .get_session_mut(ch_id)
-                                .and_then(|s| match &mut s.game {
-                                    ActiveGame::Trivia(r) => {
-                                        r.solved_by = Some((uid, username.to_string(), earned, streak));
-                                        Some(r.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap();
-                            TrResult::Won(round_snap)
+                            match store.get_session_mut(ch_id).and_then(|s| match &mut s.game {
+                                ActiveGame::Trivia(r) => {
+                                    r.solved_by = Some((uid, username.to_string(), earned, streak));
+                                    Some(r.clone())
+                                }
+                                _ => None,
+                            }) {
+                                Some(round_snap) => TrResult::Won(round_snap),
+                                None => TrResult::Expired,
+                            }
                         } else {
                             store.record_loss(gid, uid, username);
-                            let round_snap = store
-                                .get_session(ch_id)
-                                .and_then(|s| match &s.game {
-                                    ActiveGame::Trivia(r) => Some(r.clone()),
-                                    _ => None,
-                                })
-                                .unwrap();
-                            TrResult::Wrong(round_snap)
+                            match store.get_session(ch_id).and_then(|s| match &s.game {
+                                ActiveGame::Trivia(r) => Some(r.clone()),
+                                _ => None,
+                            }) {
+                                Some(round_snap) => TrResult::Wrong(round_snap),
+                                None => TrResult::Expired,
+                            }
                         }
                     }
                 }
@@ -1111,10 +1109,10 @@ pub async fn handle_game_component(
                 reply_ephemeral(http, id, token, "⚠️ Kamu sudah mencoba menjawab soal ini — tunggu pemain lain atau klik **Menyerah**!").await;
             }
             TrResult::Wrong(r) => {
+                reply_ephemeral(http, id, token, "❌ Jawabanmu kurang tepat! Coba lagi di soal berikutnya ya.").await;
                 if let Some(mid) = msg_id {
                     patch_game_message(http, state, ch_id, mid, build_trivia_panel(state, sid, &r, false)).await;
                 }
-                reply_ephemeral(http, id, token, "❌ Jawabanmu kurang tepat! Coba lagi di soal berikutnya ya.").await;
             }
             TrResult::Won(r) => {
                 let _ = send_interaction_callback(
@@ -1192,27 +1190,25 @@ pub async fn handle_game_component(
                                 GameKind::MusicQuiz,
                                 MUSIC_QUIZ_BASE_POINTS,
                             );
-                            let snap = store
-                                .get_session_mut(ch_id)
-                                .and_then(|s| match &mut s.game {
-                                    ActiveGame::MusicQuiz(r) => {
-                                        r.solved_by = Some((uid, username.to_string(), earned, streak));
-                                        Some(r.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap();
-                            MqResult::Won(snap)
+                            match store.get_session_mut(ch_id).and_then(|s| match &mut s.game {
+                                ActiveGame::MusicQuiz(r) => {
+                                    r.solved_by = Some((uid, username.to_string(), earned, streak));
+                                    Some(r.clone())
+                                }
+                                _ => None,
+                            }) {
+                                Some(snap) => MqResult::Won(snap),
+                                None => MqResult::Expired,
+                            }
                         } else {
                             store.record_loss(gid, uid, username);
-                            let snap = store
-                                .get_session(ch_id)
-                                .and_then(|s| match &s.game {
-                                    ActiveGame::MusicQuiz(r) => Some(r.clone()),
-                                    _ => None,
-                                })
-                                .unwrap();
-                            MqResult::Wrong(snap)
+                            match store.get_session(ch_id).and_then(|s| match &s.game {
+                                ActiveGame::MusicQuiz(r) => Some(r.clone()),
+                                _ => None,
+                            }) {
+                                Some(snap) => MqResult::Wrong(snap),
+                                None => MqResult::Expired,
+                            }
                         }
                     }
                 }
@@ -1227,10 +1223,10 @@ pub async fn handle_game_component(
                 reply_ephemeral(http, id, token, "⚠️ Kamu sudah menebak di ronde lagu ini — tunggu pemain lain atau klik **Reveal**!").await;
             }
             MqResult::Wrong(r) => {
+                reply_ephemeral(http, id, token, "❌ Salah judul! Dengarkan lagi buat lagu berikutnya.").await;
                 if let Some(mid) = msg_id {
                     patch_game_message(http, state, ch_id, mid, build_music_quiz_panel(state, sid, &r, false)).await;
                 }
-                reply_ephemeral(http, id, token, "❌ Salah judul! Dengarkan lagi buat lagu berikutnya.").await;
             }
             MqResult::Won(r) => {
                 let _ = send_interaction_callback(
@@ -1247,10 +1243,27 @@ pub async fn handle_game_component(
 
     // Stop music quiz playback
     if let Some(sid_str) = custom_id.strip_prefix("gm:mq_stop:") {
-        let _ = sid_str;
+        let Ok(sid) = sid_str.parse::<u64>() else {
+            return;
+        };
+        let is_active_mq = state
+            .games
+            .read()
+            .map(|store| {
+                store
+                    .get_session(ch_id)
+                    .is_some_and(|s| s.id == sid && matches!(s.game, ActiveGame::MusicQuiz(_)))
+            })
+            .unwrap_or(false);
+        if !is_active_mq {
+            reply_ephemeral(http, id, token, "⏹️ Sesi Tebak Lagu ini sudah selesai atau tidak aktif.").await;
+            return;
+        }
         state.send_music(MusicCommand::Stop);
         if let Ok(mut store) = state.games.write() {
-            store.remove_session(ch_id);
+            if store.get_session(ch_id).is_some_and(|s| s.id == sid) {
+                store.remove_session(ch_id);
+            }
         }
         let _ = send_interaction_callback(
             http,
@@ -1389,7 +1402,16 @@ pub async fn handle_game_component(
             return;
         };
         let removed = state.games.write().ok().and_then(|mut g| {
-            if g.get_session(ch_id).is_some_and(|s| s.id == sid) {
+            let can_reveal = g.get_session(ch_id).is_some_and(|s| {
+                s.id == sid
+                    && match &s.game {
+                        ActiveGame::Trivia(r) => r.solved_by.is_none(),
+                        ActiveGame::Scramble(r) => r.solved_by.is_none(),
+                        ActiveGame::MusicQuiz(r) => r.solved_by.is_none(),
+                        ActiveGame::Bomb(r) => r.exploded_by.is_none(),
+                    }
+            });
+            if can_reveal {
                 g.remove_session(ch_id)
             } else {
                 None
@@ -1541,10 +1563,13 @@ fn apply_bomb_guess_and_score(
             Err("⏱️ Ronde Bom Angka ini sudah meledak.".to_string())
         }
         BombGuessOutcome::Safe { .. } => {
-            let snap = match &store.get_session(channel_id).unwrap().game {
-                ActiveGame::Bomb(r) => r.clone(),
-                _ => unreachable!(),
-            };
+            let snap = store
+                .get_session(channel_id)
+                .and_then(|s| match &s.game {
+                    ActiveGame::Bomb(r) => Some(r.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| "⏱️ Sesi Bom Angka kedaluwarsa.".to_string())?;
             Ok((snap, outcome))
         }
         BombGuessOutcome::Exploded { .. } => {
@@ -1567,10 +1592,13 @@ fn apply_bomb_guess_and_score(
                     }
                 }
             }
-            let snap = match &store.get_session(channel_id).unwrap().game {
-                ActiveGame::Bomb(r) => r.clone(),
-                _ => unreachable!(),
-            };
+            let snap = store
+                .get_session(channel_id)
+                .and_then(|s| match &s.game {
+                    ActiveGame::Bomb(r) => Some(r.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| "⏱️ Sesi Bom Angka kedaluwarsa.".to_string())?;
             Ok((snap, outcome))
         }
     }
@@ -1614,9 +1642,6 @@ pub async fn handle_game_modal(
 
         match apply_bomb_guess_and_score(state, gid, ch_id, sid, uid, username, guess) {
             Ok((round, outcome)) => {
-                if let Some(mid) = panel_msg_id {
-                    patch_game_message(http, state, ch_id, mid, build_bomb_panel(state, sid, &round)).await;
-                }
                 let msg = match outcome {
                     BombGuessOutcome::Exploded { secret } => {
                         format!("💥 **DUARRR!!** Kamu kena bom di angka **`{secret}`**!")
@@ -1628,6 +1653,9 @@ pub async fn handle_game_modal(
                     ),
                 };
                 reply_ephemeral(http, id, token, &msg).await;
+                if let Some(mid) = panel_msg_id {
+                    patch_game_message(http, state, ch_id, mid, build_bomb_panel(state, sid, &round)).await;
+                }
             }
             Err(err) => reply_ephemeral(http, id, token, &err).await,
         }
@@ -1710,6 +1738,13 @@ pub async fn handle_game_modal(
                 .await;
             }
             ScrambleModalOutcome::Won(panel_msg_id, round) => {
+                reply_ephemeral(
+                    http,
+                    id,
+                    token,
+                    &format!("🎉 **BENAR!** Katanya adalah **`{}`**!", round.word),
+                )
+                .await;
                 if let Some(mid) = panel_msg_id {
                     patch_game_message(
                         http,
@@ -1720,13 +1755,6 @@ pub async fn handle_game_modal(
                     )
                     .await;
                 }
-                reply_ephemeral(
-                    http,
-                    id,
-                    token,
-                    &format!("🎉 **BENAR!** Katanya adalah **`{}`**!", round.word),
-                )
-                .await;
             }
         }
     }

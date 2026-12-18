@@ -110,6 +110,14 @@ pub async fn start_music_quiz_round(
     state: &Arc<AppState>,
 ) -> Result<MusicQuizRound, String> {
     if state.target().is_none() {
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if state.target().is_some() {
+                break;
+            }
+        }
+    }
+    if state.target().is_none() {
         return Err(
             "Masuk ke **Voice Channel** dulu (atau pilih channel lewat `/voice`) agar bot bisa memutar cuplikan lagu!"
                 .to_string(),
@@ -210,8 +218,17 @@ pub async fn start_music_quiz_round(
     if duration_secs.is_some_and(|d| d >= 90) {
         let st_seek = Arc::clone(state);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(650)).await;
-            st_seek.send_music(MusicCommand::Seek(30_000));
+            for _ in 0..25 {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                if st_seek
+                    .current_track()
+                    .is_some_and(|t| t.requested_by == "Music Quiz")
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    st_seek.send_music(MusicCommand::Seek(30_000));
+                    break;
+                }
+            }
         });
     }
 

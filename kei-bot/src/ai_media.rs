@@ -44,6 +44,11 @@ fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
 
 /// Validates that a hostname/IP string is not obviously local, private, or link-local.
 pub fn is_safe_public_host(raw_host: &str) -> bool {
+    if raw_host.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw_host.contains(['\\', '/', '?', '#', '@'])
+    {
+        return false;
+    }
     let host = if raw_host.starts_with('[') {
         if let Some(inner) = raw_host.strip_prefix('[').and_then(|s| s.split(']').next()) {
             inner.trim().to_ascii_lowercase()
@@ -102,8 +107,11 @@ pub async fn verify_public_host_dns(host: &str, port: u16) -> bool {
 
 fn extract_https_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
     Some(authority)
@@ -120,25 +128,58 @@ pub fn is_safe_public_media_url(url: &str) -> bool {
     is_safe_public_host(authority)
 }
 
-/// Shared HTTP client for external media/scraping requests that blocks redirects to unsafe/private URLs.
+/// Shared HTTP client with automatic redirects disabled so every hop can be DNS-verified against SSRF.
 pub fn safe_external_http_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         Client::builder()
             .timeout(Duration::from_secs(12))
             .user_agent("kei-archive-bot/1.0")
-            .redirect(Policy::custom(|attempt| {
-                if attempt.previous().len() >= 4 {
-                    attempt.stop()
-                } else if is_safe_public_media_url(attempt.url().as_str()) {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
+            .redirect(Policy::none())
             .build()
             .expect("Failed to create safe media HTTP client")
     })
+}
+
+/// Performs an HTTPS GET request while validating DNS resolution on the initial URL and every redirect hop.
+pub async fn safe_https_get(
+    url: &str,
+    hop_timeout: Duration,
+    headers: &[(&str, &str)],
+) -> Result<reqwest::Response, String> {
+    let client = safe_external_http_client();
+    let mut current = url.trim().to_string();
+
+    for hop in 0..=4 {
+        if !is_safe_public_media_url(&current) || !is_safe_resolved_https_url(&current).await {
+            return Err("URL tidak aman atau mengarah ke jaringan lokal/privat.".to_string());
+        }
+        let mut req = client.get(&current);
+        for &(k, v) in headers {
+            req = req.header(k, v);
+        }
+        let resp = timeout(hop_timeout, req.send())
+            .await
+            .map_err(|_| "Timeout menghubungi server eksternal.".to_string())?
+            .map_err(|e| format!("Gagal terhubung: {e}"))?;
+
+        if resp.status().is_redirection() {
+            if hop == 4 {
+                return Err("Terlalu banyak redirect.".to_string());
+            }
+            let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                return Err("Redirect tanpa header Location.".to_string());
+            };
+            let next = resp
+                .url()
+                .join(loc)
+                .map_err(|_| "URL redirect tidak valid.".to_string())?;
+            current = next.to_string();
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err("Terlalu banyak redirect.".to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -622,21 +663,14 @@ pub async fn is_safe_resolved_https_url(url: &str) -> bool {
 }
 
 async fn resolve_og_image(_http: &Client, page_url: &str) -> Option<String> {
-    if !is_safe_resolved_https_url(page_url).await {
-        return None;
-    }
-    let safe_http = safe_external_http_client();
-    let resp = timeout(
+    let resp = safe_https_get(
+        page_url,
         Duration::from_secs(5),
-        safe_http
-            .get(page_url)
-            .header("Accept", "text/html,application/xhtml+xml")
-            .send(),
+        &[("Accept", "text/html,application/xhtml+xml")],
     )
     .await
-    .ok()?
     .ok()?;
-    if !resp.status().is_success() || !is_safe_public_media_url(resp.url().as_str()) {
+    if !resp.status().is_success() {
         return None;
     }
     if resp.content_length().is_some_and(|l| l > MAX_OG_HTML_BYTES as u64) {
@@ -651,16 +685,12 @@ async fn resolve_og_image(_http: &Client, page_url: &str) -> Option<String> {
 }
 
 async fn download_candidates(_http: &Client, candidates: Vec<ImageCandidate>) -> Vec<AiImageInput> {
-    let safe_http = safe_external_http_client();
     let mut out = Vec::new();
     for cand in candidates.into_iter().take(MAX_AI_IMAGES) {
-        if !is_safe_resolved_https_url(&cand.url).await {
-            continue;
-        }
-        let Ok(Ok(resp)) = timeout(Duration::from_secs(8), safe_http.get(&cand.url).send()).await else {
+        let Ok(resp) = safe_https_get(&cand.url, Duration::from_secs(8), &[]).await else {
             continue;
         };
-        if !resp.status().is_success() || !is_safe_public_media_url(resp.url().as_str()) {
+        if !resp.status().is_success() {
             continue;
         }
         if let Some(len) = resp.content_length() {
@@ -708,13 +738,11 @@ pub async fn fetch_avatar_data_uri(url: &str) -> Result<String, String> {
         );
     }
 
-    let safe_http = safe_external_http_client();
-    let resp = timeout(Duration::from_secs(10), safe_http.get(trimmed).send())
+    let resp = safe_https_get(trimmed, Duration::from_secs(10), &[])
         .await
-        .map_err(|_| "⏱️ Timeout saat mengunduh gambar avatar.".to_string())?
         .map_err(|e| format!("❌ Gagal mengunduh gambar avatar: {e}"))?;
 
-    if !resp.status().is_success() || !is_safe_public_media_url(resp.url().as_str()) {
+    if !resp.status().is_success() {
         return Err(format!(
             "❌ Gagal mengambil gambar (HTTP {}).",
             resp.status()
@@ -976,6 +1004,8 @@ mod tests {
         assert!(!is_safe_public_host("[fe80::1]"));
         assert!(!is_safe_public_host("[::ffff:127.0.0.1]"));
         assert!(!is_safe_public_host("intranet.local"));
+        assert!(!is_safe_public_media_url("https://127.0.0.1\\evil.com"));
+        assert!(!is_safe_public_host("evil.com?x=1"));
     }
 
     #[test]

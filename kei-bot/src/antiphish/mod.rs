@@ -88,6 +88,7 @@ pub struct AntiPhishIncident {
     pub learned_hash_ids: Vec<u64>,
     pub candidate_hashes: Vec<u64>,
     pub offense_count: usize,
+    pub false_positive: bool,
     pub timestamp: u64,
 }
 
@@ -110,6 +111,7 @@ pub struct AntiPhishStore {
     pub action: AntiPhishAction,
     pub timeout_secs: u64,
     pub log_channel_id: Option<u64>,
+    pub guild_log_channels: HashMap<u64, u64>,
     pub whitelist_channels: Vec<u64>,
     pub blocked_total: u64,
     pub next_hash_id: u64,
@@ -135,6 +137,7 @@ impl Default for AntiPhishStore {
             action: AntiPhishAction::Timeout,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             log_channel_id: None,
+            guild_log_channels: HashMap::new(),
             whitelist_channels: Vec::new(),
             blocked_total: 0,
             next_hash_id: 1,
@@ -218,6 +221,19 @@ pub fn load_store() -> AntiPhishStore {
         .get("log_channel_id")
         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
         .filter(|&id| id > 0);
+
+    if let Some(glc) = val.get("guild_log_channels").and_then(Value::as_object) {
+        for (k, v) in glc {
+            if let (Ok(gid), Some(cid)) = (
+                k.parse::<u64>(),
+                v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())),
+            ) {
+                if gid > 0 && cid > 0 {
+                    store.guild_log_channels.insert(gid, cid);
+                }
+            }
+        }
+    }
 
     if let Some(arr) = val.get("whitelist_channels").and_then(Value::as_array) {
         for item in arr {
@@ -337,6 +353,10 @@ pub fn load_store() -> AntiPhishStore {
                 .get("offense_count")
                 .and_then(Value::as_u64)
                 .unwrap_or(1) as usize;
+            let false_positive = item
+                .get("false_positive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let timestamp = item.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
             store.incidents.push(AntiPhishIncident {
                 id,
@@ -350,6 +370,7 @@ pub fn load_store() -> AntiPhishStore {
                 learned_hash_ids,
                 candidate_hashes,
                 offense_count,
+                false_positive,
                 timestamp,
             });
         }
@@ -378,13 +399,18 @@ pub fn load_store() -> AntiPhishStore {
         }
     }
 
+    let saved_next_hash = val
+        .get("next_hash_id")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
     store.next_hash_id = store
         .hashes
         .iter()
         .map(|h| h.id)
         .max()
         .unwrap_or(0)
-        .saturating_add(1);
+        .saturating_add(1)
+        .max(saved_next_hash);
     store.next_incident_id = store
         .incidents
         .iter()
@@ -428,6 +454,7 @@ impl AntiPhishStore {
                     "learned_hash_ids": i.learned_hash_ids,
                     "candidate_hashes": i.candidate_hashes.iter().map(|&h| format_hash_hex(h)).collect::<Vec<_>>(),
                     "offense_count": i.offense_count,
+                    "false_positive": i.false_positive,
                     "timestamp": i.timestamp
                 })
             })
@@ -452,6 +479,11 @@ impl AntiPhishStore {
             .map(|c| c.to_string())
             .collect();
 
+        let mut guild_logs_map = serde_json::Map::new();
+        for (&gid, &cid) in &self.guild_log_channels {
+            guild_logs_map.insert(gid.to_string(), json!(cid.to_string()));
+        }
+
         let data = json!({
             "enabled": self.enabled,
             "ai_vision_enabled": self.ai_vision_enabled,
@@ -460,8 +492,10 @@ impl AntiPhishStore {
             "action": self.action.as_str(),
             "timeout_secs": self.timeout_secs,
             "log_channel_id": self.log_channel_id.map(|c| c.to_string()),
+            "guild_log_channels": guild_logs_map,
             "whitelist_channels": whitelist_json,
             "blocked_total": self.blocked_total,
+            "next_hash_id": self.next_hash_id,
             "hashes": hashes_json,
             "incidents": incidents_json,
             "user_offenses": offenses_map
@@ -531,26 +565,75 @@ impl AntiPhishStore {
         (id, true)
     }
 
-    pub fn remove_hashes_by_ids(&mut self, ids: &[u64]) -> usize {
-        if ids.is_empty() {
-            return 0;
-        }
-        let before = self.hashes.len();
-        self.hashes.retain(|h| !ids.contains(&h.id));
-        let removed = before.saturating_sub(self.hashes.len());
-        if removed > 0 {
-            self.save();
-        }
-        removed
-    }
-
     pub fn clear_all_hashes(&mut self) -> usize {
         let count = self.hashes.len();
+        let mut changed = count > 0;
         if count > 0 {
             self.hashes.clear();
+        }
+        for inc in &mut self.incidents {
+            if !inc.learned_hash_ids.is_empty() {
+                inc.learned_hash_ids.clear();
+                changed = true;
+            }
+        }
+        if changed {
             self.save();
         }
         count
+    }
+
+    pub fn log_channel_for_guild(&self, guild_id: u64, single_guild: bool) -> Option<u64> {
+        if let Some(&cid) = self.guild_log_channels.get(&guild_id) {
+            return Some(cid);
+        }
+        if single_guild {
+            return self.log_channel_id;
+        }
+        None
+    }
+
+    pub fn mark_false_positive(
+        &mut self,
+        incident_id: u64,
+        fallback_guild_id: u64,
+        user_id: u64,
+    ) -> Result<(u64, usize), ()> {
+        let inc_guild = match self.incidents.iter_mut().find(|i| i.id == incident_id) {
+            Some(inc) => {
+                if inc.false_positive {
+                    return Err(());
+                }
+                inc.false_positive = true;
+                if inc.guild_id > 0 {
+                    inc.guild_id
+                } else {
+                    fallback_guild_id
+                }
+            }
+            None => fallback_guild_id,
+        };
+        self.clear_quarantine(inc_guild, user_id);
+        if let Some(list) = self.user_offenses.get_mut(&(inc_guild, user_id)) {
+            list.pop();
+            if list.is_empty() {
+                self.user_offenses.remove(&(inc_guild, user_id));
+            }
+        }
+        self.blocked_total = self.blocked_total.saturating_sub(1);
+        let hash_ids = self
+            .incidents
+            .iter_mut()
+            .find(|i| i.id == incident_id)
+            .map(|i| std::mem::take(&mut i.learned_hash_ids))
+            .unwrap_or_default();
+        let before = self.hashes.len();
+        if !hash_ids.is_empty() {
+            self.hashes.retain(|h| !hash_ids.contains(&h.id));
+        }
+        let removed = before.saturating_sub(self.hashes.len());
+        self.save();
+        Ok((inc_guild, removed))
     }
 
     pub fn record_user_image_msg(
@@ -566,7 +649,19 @@ impl AntiPhishStore {
                 list.retain(|m| now.saturating_duration_since(m.at) <= window);
                 !list.is_empty()
             });
+            if self.recent_user_images.len() >= MAX_TRACKED_USERS {
+                if let Some(oldest_key) = self
+                    .recent_user_images
+                    .iter()
+                    .min_by_key(|(_, list)| list.last().map(|m| m.at).unwrap_or(now))
+                    .map(|(k, _)| *k)
+                {
+                    self.recent_user_images.remove(&oldest_key);
+                }
+            }
         }
+        self.vision_cooldown
+            .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
 
         let list = self.recent_user_images.entry((guild_id, user_id)).or_default();
         list.retain(|m| now.saturating_duration_since(m.at) <= window);
@@ -645,16 +740,6 @@ impl AntiPhishStore {
         list.len()
     }
 
-    pub fn pop_last_user_offense(&mut self, guild_id: u64, user_id: u64) {
-        if let Some(list) = self.user_offenses.get_mut(&(guild_id, user_id)) {
-            list.pop();
-            if list.is_empty() {
-                self.user_offenses.remove(&(guild_id, user_id));
-            }
-            self.save();
-        }
-    }
-
     pub fn learn_incident_candidates(
         &mut self,
         incident_id: u64,
@@ -723,6 +808,7 @@ impl AntiPhishStore {
                 learned_hash_ids,
                 candidate_hashes,
                 offense_count,
+                false_positive: false,
                 timestamp: now_unix_secs(),
             },
         );
@@ -731,10 +817,6 @@ impl AntiPhishStore {
         }
         self.save();
         id
-    }
-
-    pub fn find_incident(&self, incident_id: u64) -> Option<AntiPhishIncident> {
-        self.incidents.iter().find(|i| i.id == incident_id).cloned()
     }
 }
 
@@ -747,8 +829,8 @@ mod tests {
         let mut img = RgbaImage::new(w, h);
         for y in 0..h {
             for x in 0..w {
-                let fx = (x as f32 / w as f32) * 6.28;
-                let fy = (y as f32 / h as f32) * 6.28;
+                let fx = (x as f32 / w as f32) * std::f32::consts::TAU;
+                let fy = (y as f32 / h as f32) * std::f32::consts::TAU;
                 let base = ((fx.sin() * 0.5 + 0.5) * 140.0 + (fy.cos() * 0.5 + 0.5) * 90.0) as i16;
                 let v = (base + brighten).clamp(0, 255) as u8;
                 img.put_pixel(x, y, Rgba([v, v.saturating_sub(20), 255 - v / 2, 255]));

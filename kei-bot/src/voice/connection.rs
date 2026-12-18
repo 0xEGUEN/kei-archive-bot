@@ -123,7 +123,13 @@ pub async fn run_voice_session(
         .trim_start_matches("wss://")
         .trim_start_matches("https://")
         .trim_end_matches('/');
-    let sep = if clean_ep.contains('?') { "&" } else { "/?" };
+    let sep = if clean_ep.contains('?') {
+        "&"
+    } else if clean_ep.contains('/') {
+        "?"
+    } else {
+        "/?"
+    };
     let url = format!("wss://{clean_ep}{sep}v={GATEWAY_VERSION}");
     let ws_config = WebSocketConfig::default()
         .max_message_size(None)

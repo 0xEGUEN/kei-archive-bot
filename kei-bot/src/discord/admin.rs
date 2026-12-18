@@ -272,7 +272,7 @@ pub fn user_is_owner_or_admin_message(state: &AppState, guild_id: u64, msg: &Val
         return true;
     }
 
-    if state.config.owner_id.is_some() {
+    if state.has_known_bot_owners() {
         return false;
     }
 

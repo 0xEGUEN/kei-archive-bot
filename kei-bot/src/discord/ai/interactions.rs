@@ -12,7 +12,7 @@ use crate::{
     ai_actions::AiActionContext,
     ai_media,
     discord::rest::{
-        edit_original_interaction, send_channel_reply, send_interaction_callback,
+        edit_original_interaction, send_interaction_callback,
         send_interaction_followup, user_can_control_interaction,
         user_can_manage_messages_interaction, user_is_owner_or_admin,
     },
@@ -60,7 +60,10 @@ async fn run_deferred_ai_reply(
         AiReadyState::Ready => {}
     }
 
-    let _ = send_interaction_callback(http, id, token, json!({ "type": 5 })).await;
+    if let Err(err) = send_interaction_callback(http, id, token, json!({ "type": 5 })).await {
+        state.log_err(format!("[AI] Defer interaction gagal: {err}"));
+        return;
+    }
     let app_id = state.application_id.read().ok().and_then(|g| *g).unwrap_or(0);
     let channel_str = interaction
         .get("channel_id")
@@ -168,20 +171,14 @@ async fn run_deferred_ai_reply(
                 }
             }
             for extra in chunks.iter().skip(1) {
-                send_channel_reply(
-                    http,
-                    state,
-                    channel_str,
-                    None,
-                    json!({
-                        "content": extra,
-                        "allowed_mentions": ai_allowed_mentions(false)
-                    }),
-                )
-                .await;
+                let extra_payload = json!({
+                    "content": extra,
+                    "allowed_mentions": ai_allowed_mentions(false)
+                });
+                let _ = send_interaction_followup(http, app_id, token, extra_payload).await;
             }
             for card in card_iter {
-                send_channel_reply(http, state, channel_str, None, card).await;
+                let _ = send_interaction_followup(http, app_id, token, card).await;
             }
         }
         Err(err) => {

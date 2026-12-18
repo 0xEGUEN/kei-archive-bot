@@ -180,16 +180,40 @@ fn ensure_prebuilt_binary(asset: &str) -> Result<PathBuf, String> {
     println!("[Launcher] Checking prebuilt binary ({asset})...");
     let remote_hash = fetch_text(&hash_url);
 
+    let parse_sha256 = |txt: &str| -> Option<String> {
+        let h = txt.split_whitespace().next()?.to_ascii_lowercase();
+        (h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())).then_some(h)
+    };
+
     match (&remote_hash, local_exists, &local_hash) {
         (Some(rh), true, Some(lh)) if !rh.is_empty() && rh == lh => {
-            println!("[Launcher] Binary already up to date. Starting immediately!");
-            return Ok(bin_path);
+            let expected = parse_sha256(rh);
+            let actual = compute_file_sha256(&bin_path);
+            if let (Some(exp), Some(act)) = (&expected, &actual) {
+                if exp == act {
+                    println!("[Launcher] Binary already up to date. Starting immediately!");
+                    return Ok(bin_path);
+                }
+                eprintln!("[Launcher] Warning: local binary hash mismatch; re-downloading...");
+            } else if expected.is_none() || actual.is_none() {
+                eprintln!("[Launcher] Warning: cannot verify local binary hash; re-downloading...");
+            }
         }
         (None, true, _) => {
             println!("[Launcher] Could not check latest hash; using existing local binary.");
             return Ok(bin_path);
         }
         _ => {}
+    }
+
+    let expected_hash = remote_hash.as_deref().and_then(parse_sha256);
+    if expected_hash.is_none() {
+        let msg = "Remote SHA-256 manifest unavailable or malformed".to_string();
+        if local_exists {
+            eprintln!("[Launcher] Warning: {msg}; reusing cached local binary.");
+            return Ok(bin_path);
+        }
+        return Err(msg);
     }
 
     println!("[Launcher] Downloading prebuilt binary from GitHub Releases...");
@@ -214,21 +238,26 @@ fn ensure_prebuilt_binary(asset: &str) -> Result<PathBuf, String> {
         return Err(format!("Downloaded file is unexpectedly small ({size} bytes)"));
     }
 
-    if let Some(ref rh) = remote_hash {
-        let expected = rh.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        if expected.len() == 64 && expected.chars().all(|c| c.is_ascii_hexdigit()) {
-            if let Some(actual) = compute_file_sha256(&tmp_path) {
-                if actual != expected {
-                    let _ = fs::remove_file(&tmp_path);
-                    let msg = format!(
-                        "SHA-256 mismatch (expected {expected}, got {actual})"
-                    );
-                    if local_exists {
-                        eprintln!("[Launcher] Warning: {msg}; reusing cached local binary.");
-                        return Ok(bin_path);
-                    }
-                    return Err(msg);
+    if let Some(expected) = expected_hash {
+        match compute_file_sha256(&tmp_path) {
+            Some(actual) if actual == expected => {}
+            Some(actual) => {
+                let _ = fs::remove_file(&tmp_path);
+                let msg = format!("SHA-256 mismatch (expected {expected}, got {actual})");
+                if local_exists {
+                    eprintln!("[Launcher] Warning: {msg}; reusing cached local binary.");
+                    return Ok(bin_path);
                 }
+                return Err(msg);
+            }
+            None => {
+                let _ = fs::remove_file(&tmp_path);
+                let msg = "Cannot verify SHA-256 (neither sha256sum nor shasum found)".to_string();
+                if local_exists {
+                    eprintln!("[Launcher] Warning: {msg}; reusing cached local binary.");
+                    return Ok(bin_path);
+                }
+                return Err(msg);
             }
         }
     }

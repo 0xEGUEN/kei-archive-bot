@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     discord::ui_embeds::{sync_music_panel, sync_music_panel_with_card},
     music::{lavalink, ResolvedInput},
-    state::{AppState, BotCommand, LavalinkEvent, MusicCommand, Track},
+    state::{AppState, BotCommand, LavalinkEvent, MusicCommand, Track, VoiceStatus},
 };
 
 fn shuffle_queue(queue: &mut VecDeque<Track>) {
@@ -45,6 +45,8 @@ pub fn spawn_music_player(
         let mut was_muted_before_music: Option<bool> = None;
         let mut last_played_track: Option<Track> = None;
         let mut autoplay_failures: u8 = 0;
+        let mut idle_panel_synced = false;
+        let mut last_reconnect_at: Option<tokio::time::Instant> = None;
 
         loop {
             if *shutdown_rx.borrow() {
@@ -89,16 +91,22 @@ pub fn spawn_music_player(
                         {
                             Ok(resolved) => {
                                 let candidate = match resolved {
-                                    ResolvedInput::Single(t) => Some(t),
-                                    ResolvedInput::Playlist { mut tracks, .. } => tracks.drain(..).next(),
+                                    ResolvedInput::Single(t) => Some(t).filter(|auto_track| {
+                                        auto_track.webpage_url != prev.webpage_url
+                                            && auto_track.title != prev.title
+                                    }),
+                                    ResolvedInput::Playlist { tracks, .. } => tracks
+                                        .into_iter()
+                                        .find(|auto_track| {
+                                            auto_track.webpage_url != prev.webpage_url
+                                                && auto_track.title != prev.title
+                                        }),
                                 };
                                 if let Some(auto_track) = candidate {
-                                    if auto_track.webpage_url != prev.webpage_url || auto_track.title != prev.title {
-                                        if let Ok(mut q) = state.music_queue.write() {
-                                            q.push_back(auto_track);
-                                        }
-                                        continue;
+                                    if let Ok(mut q) = state.music_queue.write() {
+                                        q.push_back(auto_track);
                                     }
+                                    continue;
                                 }
                                 autoplay_failures = autoplay_failures.saturating_add(1);
                             }
@@ -118,8 +126,13 @@ pub fn spawn_music_player(
                     *np = None;
                 }
                 state.reset_track_position();
-                state.music_paused.store(false, Ordering::Relaxed);
-                sync_music_panel(&http, &state).await;
+                if !has_queued {
+                    state.music_paused.store(false, Ordering::Relaxed);
+                }
+                if !idle_panel_synced {
+                    idle_panel_synced = true;
+                    sync_music_panel(&http, &state).await;
+                }
 
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
@@ -127,13 +140,14 @@ pub fn spawn_music_player(
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(250)), if has_queued => {
+                    _ = tokio::time::sleep(Duration::from_secs(1)), if has_queued => {
                         // Recheck queue once pending unpause/SetTarget completes
                     }
                     _ = lavalink_event_rx.recv() => {
                         // Drain idle events
                     }
                     cmd = music_rx.recv() => {
+                        idle_panel_synced = false;
                         match cmd {
                             Some(MusicCommand::Enqueue(t)) => {
                                 if let Ok(mut q) = state.music_queue.write() {
@@ -246,7 +260,13 @@ pub fn spawn_music_player(
                 continue;
             };
 
-            if state.is_paused() || *shutdown_rx.borrow() {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if state.is_paused() {
+                if let Ok(mut q) = state.music_queue.write() {
+                    q.push_front(track);
+                }
                 continue;
             }
 
@@ -299,7 +319,13 @@ pub fn spawn_music_player(
                 }
             }
 
-            if state.is_paused() || *shutdown_rx.borrow() {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if state.is_paused() {
+                if let Ok(mut q) = state.music_queue.write() {
+                    q.push_front(track);
+                }
                 continue;
             }
 
@@ -339,22 +365,32 @@ pub fn spawn_music_player(
                 guild_id_opt = state.guild_id();
             }
 
-            if state.is_paused() || *shutdown_rx.borrow() {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if state.is_paused() {
+                if let Ok(mut q) = state.music_queue.write() {
+                    q.push_front(track);
+                }
                 continue;
             }
 
             if !state.is_lavalink_voice_connected() && state.target().is_some() {
-                state.log_err(format!(
-                    "[Music] Voice Lavalink belum siap untuk '{}', menyambung ulang...",
-                    track.title
-                ));
                 if let Ok(mut q) = state.music_queue.write() {
                     q.push_front(track);
                 }
-                state.send_cmd(BotCommand::JoinOrReconnect);
+                let can_reconnect = !matches!(state.get_status(), VoiceStatus::Connecting)
+                    && last_reconnect_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+                if can_reconnect {
+                    last_reconnect_at = Some(tokio::time::Instant::now());
+                    state.log_err("[Music] Voice Lavalink belum siap, menyambung ulang...");
+                    state.send_cmd(BotCommand::JoinOrReconnect);
+                }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
+            last_reconnect_at = None;
 
             if !was_already_connected && state.is_lavalink_voice_connected() {
                 tokio::time::sleep(Duration::from_millis(450)).await;
@@ -386,6 +422,7 @@ pub fn spawn_music_player(
                 autoplay_failures = autoplay_failures.saturating_add(1);
                 continue;
             }
+            idle_panel_synced = false;
             autoplay_failures = 0;
             {
                 let http_c = http.clone();
@@ -445,14 +482,19 @@ pub fn spawn_music_player(
                             }
                             if let Some(dur_secs) = track.duration_secs {
                                 if dur_secs > 0 {
-                                    let dur_ms = dur_secs.saturating_mul(1000);
-                                    if cur_pos_ms >= dur_ms.saturating_add(4000)
-                                        || active_now >= Duration::from_secs(dur_secs.saturating_add(15))
-                                    {
+                                    let rate = match state.audio_filter().as_str() {
+                                        "slowed" => 0.85,
+                                        "vaporwave" => 0.80,
+                                        "nightcore" => 1.25,
+                                        _ => 1.0,
+                                    };
+                                    let effective_secs = ((dur_secs as f64) / rate).ceil() as u64;
+                                    if active_now >= Duration::from_secs(effective_secs.saturating_add(15)) {
                                         state.log(format!(
                                             "[Music] Watchdog: '{}' selesai melewati durasi tanpa TrackEndEvent, lanjut antrean...",
                                             track.title
                                         ));
+                                        let _ = lavalink::stop_player(&http, &state, guild_id).await;
                                         break;
                                     }
                                 }
@@ -461,7 +503,10 @@ pub fn spawn_music_player(
                     }
                     ev = lavalink_event_rx.recv() => {
                         match ev {
-                            Some(LavalinkEvent::TrackStart) => {
+                            Some(LavalinkEvent::TrackStart { encoded: ev_enc }) => {
+                                if ev_enc.as_deref().is_some_and(|e| e != encoded) {
+                                    continue;
+                                }
                                 track_started = true;
                                 active_playback_elapsed = Duration::ZERO;
                                 active_since = if state.is_music_paused() {
@@ -470,9 +515,16 @@ pub fn spawn_music_player(
                                     Some(tokio::time::Instant::now())
                                 };
                                 state.set_track_position(0);
-                                sync_music_panel(&http, &state).await;
+                                let http_c = http.clone();
+                                let st_c = Arc::clone(&state);
+                                tokio::spawn(async move {
+                                    sync_music_panel(&http_c, &st_c).await;
+                                });
                             }
-                            Some(LavalinkEvent::TrackEnd { reason }) => {
+                            Some(LavalinkEvent::TrackEnd { reason, encoded: ev_enc }) => {
+                                if ev_enc.as_deref().is_some_and(|e| e != encoded) {
+                                    continue;
+                                }
                                 if reason == "replaced" {
                                     // Replaced by a new track call, ignore
                                     continue;
@@ -625,8 +677,10 @@ pub fn spawn_music_player(
                                 sync_music_panel(&http, &state).await;
                             }
                             Some(MusicCommand::SetFilter(preset)) => {
+                                let prev = state.audio_filter();
                                 let norm = state.set_audio_filter(&preset);
                                 if let Err(err) = lavalink::set_filters(&http, &state, guild_id, &norm).await {
+                                    state.set_audio_filter(&prev);
                                     state.log_err(format!("[Music] Filter error: {err}"));
                                 } else {
                                     state.log(format!("[Music] Audio filter: {norm}"));

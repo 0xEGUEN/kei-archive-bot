@@ -16,9 +16,15 @@ pub fn build_media_card(
     requested_by: &str,
 ) -> Value {
     let total = cached.items.len();
-    let cur_idx = if total == 0 { 0 } else { idx % total };
+    if total == 0 {
+        return json!({
+            "content": "⚪ Tidak ada hasil media ditemukan.",
+            "flags": 64
+        });
+    }
+    let cur_idx = idx % total;
     let item = &cached.items[cur_idx];
-    let next_idx = if total == 0 { 0 } else { (cur_idx + 1) % total };
+    let next_idx = (cur_idx + 1) % total;
 
     let kind_icon = if cached.is_gif { "🎞️" } else { "🖼️" };
     let kind_label = if cached.is_gif { "GIF" } else { "Gambar" };
@@ -27,37 +33,46 @@ pub fn build_media_card(
     } else {
         format!(" • {}", item.title)
     };
-    let footer = format!(
+    let footer_raw = format!(
         "Sumber: {} • Hasil {}/{} • Diminta oleh {requested_by}{title_extra}",
         item.source,
         cur_idx + 1,
         total
     );
+    let footer: String = footer_raw.chars().take(2040).collect();
+    let title_raw = format!("{kind_icon} {}: {}", kind_label, cached.query);
+    let title: String = if title_raw.chars().count() > 256 {
+        format!("{}...", title_raw.chars().take(253).collect::<String>())
+    } else {
+        title_raw
+    };
+
+    let mut row_components = vec![json!({
+        "type": 2,
+        "style": 1,
+        "label": if cached.is_gif { "🔀 GIF Lainnya" } else { "🔀 Gambar Lainnya" },
+        "custom_id": format!("media:next:{cache_id}:{next_idx}"),
+        "disabled": total <= 1
+    })];
+    if item.url.len() <= 512 {
+        row_components.push(json!({
+            "type": 2,
+            "style": 5,
+            "label": "🔗 Buka Asli",
+            "url": item.url
+        }));
+    }
 
     json!({
         "embeds": [{
-            "title": format!("{kind_icon} {}: {}", kind_label, cached.query),
+            "title": title,
             "color": if cached.is_gif { 0x5865F2u32 } else { 0xE67E22u32 },
             "image": { "url": item.url },
             "footer": { "text": footer }
         }],
         "components": [{
             "type": 1,
-            "components": [
-                {
-                    "type": 2,
-                    "style": 1,
-                    "label": if cached.is_gif { "🔀 GIF Lainnya" } else { "🔀 Gambar Lainnya" },
-                    "custom_id": format!("media:next:{cache_id}:{next_idx}"),
-                    "disabled": total <= 1
-                },
-                {
-                    "type": 2,
-                    "style": 5,
-                    "label": "🔗 Buka Asli",
-                    "url": item.url
-                }
-            ]
+            "components": row_components
         }]
     })
 }

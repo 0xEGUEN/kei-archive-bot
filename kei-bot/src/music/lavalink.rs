@@ -288,24 +288,34 @@ pub fn spawn_lavalink_manager(
             }
 
             state.lavalink_force_switch.store(false, Ordering::Relaxed);
+            let mut preferred_idx: Option<usize> = None;
             if let Some(preferred) = state.take_preferred_lavalink_node() {
                 if let Some(pos) = pool.iter().position(|n| n.name == preferred) {
                     node_idx = pos;
+                    preferred_idx = Some(pos);
                 }
             }
 
             let mut connected_any = false;
             'passes: for skip_overloaded in [true, false] {
+                let mut probe_futs = Vec::with_capacity(pool.len());
                 for offset in 0..pool.len() {
+                    let idx = (node_idx + offset) % pool.len();
+                    let node = &pool[idx];
+                    let check_load = skip_overloaded && preferred_idx != Some(idx);
+                    let http_c = http.clone();
+                    probe_futs.push(async move { (idx, probe_node(&http_c, node, check_load).await) });
+                }
+                let probe_results = futures_util::future::join_all(probe_futs).await;
+
+                for (idx, healthy) in probe_results {
                     if *shutdown_rx.borrow() {
                         break 'passes;
                     }
-                    let idx = (node_idx + offset) % pool.len();
-                    let node = &pool[idx];
-
-                    if !probe_node(&http, node, skip_overloaded).await {
+                    if !healthy {
                         continue;
                     }
+                    let node = &pool[idx];
 
                     state.log(format!(
                         "[Lavalink] Connecting to {} ({}:{})...",
@@ -501,8 +511,12 @@ async fn run_node_session(
                                             .pointer("/track/info/title")
                                             .and_then(Value::as_str)
                                             .unwrap_or("unknown");
+                                        let encoded = val
+                                            .pointer("/track/encoded")
+                                            .and_then(Value::as_str)
+                                            .map(String::from);
                                         state.log(format!("[Lavalink] Track started: {title}"));
-                                        let _ = event_tx.send(LavalinkEvent::TrackStart);
+                                        let _ = event_tx.send(LavalinkEvent::TrackStart { encoded });
                                     }
                                     "TrackEndEvent" => {
                                         let reason = val
@@ -510,8 +524,12 @@ async fn run_node_session(
                                             .and_then(Value::as_str)
                                             .unwrap_or("finished")
                                             .to_string();
+                                        let encoded = val
+                                            .pointer("/track/encoded")
+                                            .and_then(Value::as_str)
+                                            .map(String::from);
                                         state.log(format!("[Lavalink] Track ended (reason={reason})."));
-                                        let _ = event_tx.send(LavalinkEvent::TrackEnd { reason });
+                                        let _ = event_tx.send(LavalinkEvent::TrackEnd { reason, encoded });
                                     }
                                     "TrackExceptionEvent" => {
                                         let raw_msg = val
@@ -649,7 +667,7 @@ fn parse_lavalink_track(
     let duration_secs = if is_stream || length_ms == 0 {
         None
     } else {
-        Some(length_ms / 1000)
+        Some((length_ms / 1000).max(1))
     };
 
     Some(Track {

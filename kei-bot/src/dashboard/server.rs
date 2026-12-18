@@ -112,6 +112,9 @@ pub fn spawn_dashboard_server(
         let listener = match TcpListener::bind(&addr).await {
             Ok(l) => {
                 state.log(format!("[Web UI] Dashboard listening on http://{addr}"));
+                if state.config.web_password.is_none() {
+                    state.log_err("[Web UI] WARNING: WEB_PASSWORD is not set — Web Dashboard is open without authentication!");
+                }
                 l
             }
             Err(err) => {

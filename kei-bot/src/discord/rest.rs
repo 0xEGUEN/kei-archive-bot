@@ -105,13 +105,7 @@ pub fn user_is_owner_or_admin(state: &AppState, interaction: &Value) -> bool {
         return true;
     }
 
-    let has_known_owners = state.config.owner_id.is_some()
-        || state
-            .app_owner_ids
-            .read()
-            .map(|owners| !owners.is_empty())
-            .unwrap_or(false);
-    if has_known_owners {
+    if state.has_known_bot_owners() {
         return false;
     }
 
@@ -617,7 +611,11 @@ pub async fn update_bot_avatar(
 /// Ensures the bot has (or is connecting to) a voice channel for playback.
 /// Returns `true` if a target already exists or a join/target command was dispatched.
 pub fn ensure_voice_for_play(state: &AppState, guild_id: Option<u64>, user_id: Option<u64>) -> bool {
-    if state.target().is_none() || state.is_paused() {
+    let same_guild = match guild_id {
+        Some(gid) => state.guild_id() == Some(gid),
+        None => state.target().is_some(),
+    };
+    if state.target().is_none() || state.is_paused() || !same_guild {
         if let (Some(gid), Some(uid)) = (guild_id, user_id) {
             if let Some(ch) = state.user_voice_channel(gid, uid) {
                 state.send_cmd(BotCommand::SetTarget {
@@ -627,9 +625,12 @@ pub fn ensure_voice_for_play(state: &AppState, guild_id: Option<u64>, user_id: O
                 return true;
             }
         }
-        if state.target().is_some() && state.is_paused() {
+        if same_guild && state.target().is_some() && state.is_paused() {
             state.send_cmd(BotCommand::JoinOrReconnect);
             return true;
+        }
+        if !same_guild {
+            return false;
         }
     }
     state.target().is_some()

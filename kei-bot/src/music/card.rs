@@ -13,7 +13,7 @@ use tokio::time::timeout;
 
 use crate::{
     admin_tools::format_filter_label,
-    ai_media::{is_safe_public_media_url, is_safe_resolved_https_url, safe_external_http_client},
+    ai_media::safe_https_get,
     discord::ui_embeds::clean_music_title,
     state::{format_mm_ss, AppState, Track},
 };
@@ -72,15 +72,8 @@ async fn fetch_thumbnail_image(url: &str) -> Option<DynamicImage> {
             }
         }
     }
-    if !is_safe_public_media_url(url) || !is_safe_resolved_https_url(url).await {
-        return None;
-    }
-    let client = safe_external_http_client();
-    let resp = timeout(Duration::from_secs(6), client.get(url).send())
-        .await
-        .ok()?
-        .ok()?;
-    if !resp.status().is_success() || !is_safe_public_media_url(resp.url().as_str()) {
+    let resp = safe_https_get(url, Duration::from_secs(6), &[]).await.ok()?;
+    if !resp.status().is_success() {
         return None;
     }
     if resp.content_length().is_some_and(|l| l > MAX_THUMB_BYTES as u64) {

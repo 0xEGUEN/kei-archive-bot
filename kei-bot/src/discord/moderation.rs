@@ -125,6 +125,16 @@ fn validate_target_hierarchy(
     Ok(())
 }
 
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 fn format_target_label(interaction: &Value, target_id: u64) -> String {
     let ptr = format!("/data/resolved/users/{target_id}");
     if let Some(u) = interaction.pointer(&ptr) {
@@ -188,10 +198,13 @@ fn build_warnings_panel(
         )
     };
 
-    let full_desc = match notice {
-        Some(n) => format!("✅ **{n}**\n\n{desc}"),
-        None => desc,
-    };
+    let full_desc = truncate_chars(
+        &match notice {
+            Some(n) => format!("✅ **{n}**\n\n{desc}"),
+            None => desc,
+        },
+        4090,
+    );
     let color = if warns.is_empty() { 0x2ECC71u32 } else { 0xF1C40Fu32 };
 
     json!({
@@ -288,7 +301,7 @@ pub async fn handle_mod_slash(
                                 "embeds": [{
                                     "title": "👢 Member Di-kick",
                                     "color": 0xE67E22u32,
-                                    "description": format!("**Target:** {target_label}\n**Moderator:** `{username}`\n**Alasan:** {reason}"),
+                                    "description": truncate_chars(&format!("**Target:** {target_label}\n**Moderator:** `{username}`\n**Alasan:** {reason}"), 4090),
                                     "footer": { "text": format!("User ID: {target_id}") }
                                 }],
                                 "allowed_mentions": { "parse": [] }
@@ -341,7 +354,7 @@ pub async fn handle_mod_slash(
                                 "embeds": [{
                                     "title": "🔨 Member Di-ban",
                                     "color": 0xED4245u32,
-                                    "description": format!("**Target:** {target_label}\n**Moderator:** `{username}`\n**Alasan:** {reason}{del_info}"),
+                                    "description": truncate_chars(&format!("**Target:** {target_label}\n**Moderator:** `{username}`\n**Alasan:** {reason}{del_info}"), 4090),
                                     "footer": { "text": format!("User ID: {target_id}") }
                                 }],
                                 "allowed_mentions": { "parse": [] }
@@ -386,7 +399,7 @@ pub async fn handle_mod_slash(
                                 "embeds": [{
                                     "title": "🔓 Ban Dicabut (Unban)",
                                     "color": 0x2ECC71u32,
-                                    "description": format!("**Target:** <@{target_id}> (`{target_id}`)\n**Moderator:** `{username}`\n**Alasan:** {reason}")
+                                    "description": truncate_chars(&format!("**Target:** <@{target_id}> (`{target_id}`)\n**Moderator:** `{username}`\n**Alasan:** {reason}"), 4090)
                                 }],
                                 "allowed_mentions": { "parse": [] }
                             }
@@ -450,8 +463,11 @@ pub async fn handle_mod_slash(
                                 "embeds": [{
                                     "title": "🔇 Member Di-timeout (Mute)",
                                     "color": 0xF39C12u32,
-                                    "description": format!(
-                                        "**Target:** {target_label}\n**Durasi:** `{dur_label}` *(berakhir <t:{until_unix}:R>)*\n**Moderator:** `{username}`\n**Alasan:** {reason}"
+                                    "description": truncate_chars(
+                                        &format!(
+                                            "**Target:** {target_label}\n**Durasi:** `{dur_label}` *(berakhir <t:{until_unix}:R>)*\n**Moderator:** `{username}`\n**Alasan:** {reason}"
+                                        ),
+                                        4090,
                                     ),
                                     "footer": { "text": format!("User ID: {target_id}") }
                                 }],
@@ -497,7 +513,7 @@ pub async fn handle_mod_slash(
                                 "embeds": [{
                                     "title": "🔊 Timeout Dilepas",
                                     "color": 0x2ECC71u32,
-                                    "description": format!("**Target:** {target_label}\n**Moderator:** `{username}`\n**Alasan:** {reason}"),
+                                    "description": truncate_chars(&format!("**Target:** {target_label}\n**Moderator:** `{username}`\n**Alasan:** {reason}"), 4090),
                                     "footer": { "text": format!("User ID: {target_id}") }
                                 }],
                                 "allowed_mentions": { "parse": [] }
@@ -679,6 +695,12 @@ pub async fn handle_mod_component(
         return;
     }
 
+    let actor_id = interaction
+        .pointer("/member/user/id")
+        .or_else(|| interaction.pointer("/user/id"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+
     let (action, uid_str) = custom_id
         .strip_prefix("mod:")
         .and_then(|s| s.split_once(':'))
@@ -686,6 +708,12 @@ pub async fn handle_mod_component(
     let Ok(target_id) = uid_str.parse::<u64>() else {
         return;
     };
+    if matches!(action, "popwarn" | "clearwarns") {
+        if let Err(err) = validate_target_hierarchy(state, interaction, gid, actor_id, target_id, "kelola warn") {
+            reply_ephemeral(http, id, token, &err).await;
+            return;
+        }
+    }
     let target_label = format!("<@{target_id}>");
 
     let notice: Option<String> = match action {

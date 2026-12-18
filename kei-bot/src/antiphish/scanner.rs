@@ -396,7 +396,12 @@ pub async fn inspect_guild_message(http: &Client, state: &Arc<AppState>, msg: &V
 
     // Decide whether to run background Layer 2 (dHash) & Layer 3 (AI Vision) on Channel #1
     let suspicious = is_suspicious_image_drop(image_count, has_mass_mention, &content);
-    let check_hash = has_hashes && (image_count >= 2 || has_mass_mention || strict_scan || strip_mentions_len(&content) <= 100);
+    let check_hash = has_hashes
+        && (image_count >= 2
+            || has_mass_mention
+            || strict_scan
+            || has_scam_hint_word(&content)
+            || strip_mentions_len(&content) <= 100);
     let check_vision =
         ai_vision_enabled && state.config.ai.api_key.is_some() && (suspicious || strict_scan);
 
@@ -502,34 +507,54 @@ async fn run_deep_image_scan(
         }
     }
 
+    // If another message already quarantined this user while images were downloading, delete this message too
+    let already_quarantined = state
+        .antiphish
+        .write()
+        .map(|mut s| s.is_quarantined(guild_id, user_id))
+        .unwrap_or(false);
+    if already_quarantined {
+        let _ = delete_discord_message(http, state, channel_id, message_id).await;
+        return;
+    }
+
     // LAYER 3: AI Vision Classification for brand-new scam variants at Channel #1
     if !check_vision {
         return;
     }
 
     // Prevent concurrent or spammy Vision calls for the same user
-    let acquired_vision = {
+    let (acquired_vision, became_quarantined) = {
         let Ok(mut store) = state.antiphish.write() else {
             return;
         };
-        if store.is_quarantined(guild_id, user_id) || store.vision_inflight.contains(&(guild_id, user_id)) {
-            false
+        if store.is_quarantined(guild_id, user_id) {
+            (false, true)
+        } else if store.vision_inflight.contains(&(guild_id, user_id)) {
+            (false, false)
         } else {
             let now = Instant::now();
+            store
+                .vision_cooldown
+                .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
             let in_cd = store
                 .vision_cooldown
                 .get(&(guild_id, user_id))
                 .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(VISION_USER_COOLDOWN_SECS));
             if in_cd {
-                false
+                (false, false)
             } else {
                 store.vision_inflight.insert((guild_id, user_id));
                 store.vision_cooldown.insert((guild_id, user_id), now);
-                true
+                (true, false)
             }
         }
     };
 
+    if became_quarantined {
+        let _ = delete_discord_message(http, state, channel_id, message_id).await;
+        return;
+    }
     if !acquired_vision {
         return;
     }
@@ -602,6 +627,11 @@ async fn execute_lockdown(
     auto_learn_confirmed: bool,
 ) {
     let now_unix = now_unix_secs();
+    let single_guild = state
+        .guild_names
+        .read()
+        .map(|m| m.len() <= 1)
+        .unwrap_or(false);
     let (action, base_timeout_secs, dm_notify, ai_vision_enabled, log_channel_id, recent_msgs, offense_count) = {
         let Ok(mut store) = state.antiphish.write() else {
             return;
@@ -613,7 +643,7 @@ async fn execute_lockdown(
             store.timeout_secs,
             store.dm_notify,
             store.ai_vision_enabled,
-            store.log_channel_id,
+            store.log_channel_for_guild(guild_id, single_guild),
             msgs,
             offense_num,
         )
@@ -854,7 +884,7 @@ async fn execute_lockdown(
             "type": 2,
             "style": 3,
             "label": "🔓 Lepas Timeout",
-            "custom_id": format!("ap:untimeout:{user_id}")
+            "custom_id": format!("ap:untimeout:{user_id}:{guild_id}")
         }),
         json!({
             "type": 2,
@@ -884,13 +914,13 @@ async fn execute_lockdown(
         "type": 2,
         "style": 4,
         "label": "👢 Kick",
-        "custom_id": format!("ap:kick:{user_id}")
+        "custom_id": format!("ap:kick:{user_id}:{guild_id}")
     }));
     alert_buttons.push(json!({
         "type": 2,
         "style": 4,
         "label": "🔨 Ban 1d",
-        "custom_id": format!("ap:ban:{user_id}")
+        "custom_id": format!("ap:ban:{user_id}:{guild_id}")
     }));
 
     let alert_payload = json!({

@@ -48,8 +48,8 @@ pub struct LavalinkSession {
 
 #[derive(Clone, Debug)]
 pub enum LavalinkEvent {
-    TrackStart,
-    TrackEnd { reason: String },
+    TrackStart { encoded: Option<String> },
+    TrackEnd { reason: String, encoded: Option<String> },
     TrackException { message: String },
     TrackStuck,
     VoiceLost,
@@ -380,6 +380,15 @@ impl AppState {
             .read()
             .map(|owners| owners.contains(&uid))
             .unwrap_or(false)
+    }
+
+    pub fn has_known_bot_owners(&self) -> bool {
+        self.config.owner_id.is_some()
+            || self
+                .app_owner_ids
+                .read()
+                .map(|owners| !owners.is_empty())
+                .unwrap_or(false)
     }
 
     pub fn get_presence(&self) -> PresenceConfig {

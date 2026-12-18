@@ -7,10 +7,7 @@ use tokio::time::timeout;
 
 use crate::{
     ai::send_chat_completion_req,
-    ai_media::{
-        encode_base64, is_safe_public_media_url, is_safe_resolved_https_url,
-        safe_external_http_client,
-    },
+    ai_media::{encode_base64, safe_https_get},
     state::AppState,
 };
 
@@ -27,15 +24,8 @@ pub struct VisionVerdict {
 }
 
 pub async fn download_image_decoded(url: &str) -> Option<DynamicImage> {
-    if !is_safe_public_media_url(url) || !is_safe_resolved_https_url(url).await {
-        return None;
-    }
-    let client = safe_external_http_client();
-    let resp = timeout(Duration::from_secs(5), client.get(url).send())
-        .await
-        .ok()?
-        .ok()?;
-    if !resp.status().is_success() || !is_safe_public_media_url(resp.url().as_str()) {
+    let resp = safe_https_get(url, Duration::from_secs(5), &[]).await.ok()?;
+    if !resp.status().is_success() {
         return None;
     }
     if resp
@@ -71,10 +61,37 @@ fn encode_thumbnail_data_url(img: &DynamicImage) -> Option<String> {
 
 pub fn parse_vision_verdict(raw: &str) -> Option<VisionVerdict> {
     let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    if end <= start {
-        return None;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut end = None;
+    for (offset, ch) in raw[start..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_string {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = Some(start + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
     }
+    let end = end?;
     let slice = &raw[start..=end];
     let val: Value = serde_json::from_str(slice).ok()?;
     let is_phishing = val.get("is_phishing").and_then(Value::as_bool)?;
@@ -251,5 +268,11 @@ mod tests {
         let v2 = parse_vision_verdict(fenced).expect("fenced json should parse");
         assert!(!v2.is_phishing);
         assert_eq!(v2.confidence, 12);
+
+        let trailing = "{\"is_phishing\": true, \"confidence\": 91, \"category\": \"Scam\", \"reason\": \"Fake {promo}\"} note: {extra}";
+        let v3 = parse_vision_verdict(trailing).expect("json with trailing braces should parse");
+        assert!(v3.is_phishing);
+        assert_eq!(v3.confidence, 91);
+        assert_eq!(v3.reason, "Fake {promo}");
     }
 }

@@ -448,9 +448,8 @@ async fn handle_music_panel_component(
         }
         "mp:filter" => {
             if let Some(preset) = interaction.pointer("/data/values/0").and_then(Value::as_str) {
-                let norm = state.set_audio_filter(preset);
-                state.send_music(MusicCommand::SetFilter(norm));
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                state.send_music(MusicCommand::SetFilter(preset.to_string()));
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
         "mp:jump" => {

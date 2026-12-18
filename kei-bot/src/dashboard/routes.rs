@@ -368,7 +368,12 @@ pub fn handle_action(
                     state.send_music(MusicCommand::SeekRelative(secs.saturating_mul(1000)));
                     return Ok(format!("Seek relatif {secs:+} detik."));
                 } else {
-                    let target_ms = (secs.max(0) as u64).saturating_mul(1000);
+                    let max_ms = cur
+                        .duration_secs
+                        .map(|s| s.saturating_mul(1000))
+                        .unwrap_or(u64::MAX);
+                    let raw_ms = (secs.max(0) as u64).saturating_mul(1000);
+                    let target_ms = raw_ms.min(max_ms.saturating_sub(500));
                     state.send_music(MusicCommand::Seek(target_ms));
                     return Ok(format!("Melompat ke {}.", format_mm_ss(target_ms / 1000)));
                 }
@@ -442,6 +447,9 @@ pub fn handle_action(
                 .to_string();
             if stripped.is_empty()
                 || stripped.contains('/')
+                || stripped.contains('\\')
+                || stripped.contains('?')
+                || stripped.contains('#')
                 || stripped.contains('@')
                 || stripped.contains(':')
                 || stripped.chars().any(char::is_whitespace)

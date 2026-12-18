@@ -287,8 +287,15 @@ pub async fn handle_antiphish_slash(
 
     let mut notes = Vec::new();
     if let Some(cid) = log_ch_opt {
+        let req_gid = interaction
+            .get("guild_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok());
         if let Ok(mut store) = state.antiphish.write() {
             store.log_channel_id = Some(cid);
+            if let Some(gid) = req_gid {
+                store.guild_log_channels.insert(gid, cid);
+            }
             store.save();
         }
         state.log(format!("[AntiPhish] Log channel set to {cid} by {username}."));
@@ -390,12 +397,15 @@ pub async fn handle_antiphish_component(
     custom_id: &str,
 ) {
     // Alert embed recovery actions (available to Owner/Admin/Moderators)
-    if let Some(uid_str) = custom_id.strip_prefix("ap:untimeout:") {
+    if let Some(rest) = custom_id.strip_prefix("ap:untimeout:") {
         if !user_can_handle_alert(state, interaction) {
             reply_ephemeral(http, id, token, "🔒 Khusus Admin / Moderator.").await;
             return;
         }
-        let (Some(gid), Ok(uid)) = (guild_id, uid_str.parse::<u64>()) else {
+        let mut parts = rest.split(':');
+        let uid = parts.next().and_then(|s| s.parse::<u64>().ok());
+        let target_gid = parts.next().and_then(|s| s.parse::<u64>().ok()).or(guild_id);
+        let (Some(gid), Some(uid)) = (target_gid, uid) else {
             reply_ephemeral(http, id, token, "❌ Data server/user tidak valid.").await;
             return;
         };
@@ -425,7 +435,7 @@ pub async fn handle_antiphish_component(
             return;
         }
         let parts: Vec<&str> = rest.split(':').collect();
-        let (Some(gid), Some(uid), Some(inc_id)) = (
+        let (Some(fallback_gid), Some(uid), Some(inc_id)) = (
             guild_id,
             parts.first().and_then(|s| s.parse::<u64>().ok()),
             parts.get(1).and_then(|s| s.parse::<u64>().ok()),
@@ -434,19 +444,22 @@ pub async fn handle_antiphish_component(
             return;
         };
 
-        let removed_hashes = state
+        let fp_res = state
             .antiphish
             .write()
-            .map(|mut s| {
-                s.clear_quarantine(gid, uid);
-                s.pop_last_user_offense(gid, uid);
-                let hash_ids = s
-                    .find_incident(inc_id)
-                    .map(|i| i.learned_hash_ids)
-                    .unwrap_or_default();
-                s.remove_hashes_by_ids(&hash_ids)
-            })
-            .unwrap_or(0);
+            .map(|mut s| s.mark_false_positive(inc_id, fallback_gid, uid))
+            .unwrap_or(Err(()));
+
+        let Ok((gid, removed_hashes)) = fp_res else {
+            reply_ephemeral(
+                http,
+                id,
+                token,
+                &format!("ℹ️ Insiden `#{inc_id}` sudah pernah ditandai sebagai False Positive."),
+            )
+            .await;
+            return;
+        };
 
         let reason = format!("Anti-Phish False Positive #{inc_id} oleh {username}");
         let untimeout_note = match set_member_timeout(http, state, gid, uid, None, &reason).await {
@@ -502,12 +515,15 @@ pub async fn handle_antiphish_component(
         return;
     }
 
-    if let Some(uid_str) = custom_id.strip_prefix("ap:kick:") {
+    if let Some(rest) = custom_id.strip_prefix("ap:kick:") {
         if !user_can_handle_alert(state, interaction) {
             reply_ephemeral(http, id, token, "🔒 Khusus Admin / Moderator.").await;
             return;
         }
-        let (Some(gid), Ok(uid)) = (guild_id, uid_str.parse::<u64>()) else {
+        let mut parts = rest.split(':');
+        let uid = parts.next().and_then(|s| s.parse::<u64>().ok());
+        let target_gid = parts.next().and_then(|s| s.parse::<u64>().ok()).or(guild_id);
+        let (Some(gid), Some(uid)) = (target_gid, uid) else {
             reply_ephemeral(http, id, token, "❌ Data server/user tidak valid.").await;
             return;
         };
@@ -528,12 +544,15 @@ pub async fn handle_antiphish_component(
         return;
     }
 
-    if let Some(uid_str) = custom_id.strip_prefix("ap:ban:") {
+    if let Some(rest) = custom_id.strip_prefix("ap:ban:") {
         if !user_can_handle_alert(state, interaction) {
             reply_ephemeral(http, id, token, "🔒 Khusus Admin / Moderator.").await;
             return;
         }
-        let (Some(gid), Ok(uid)) = (guild_id, uid_str.parse::<u64>()) else {
+        let mut parts = rest.split(':');
+        let uid = parts.next().and_then(|s| s.parse::<u64>().ok());
+        let target_gid = parts.next().and_then(|s| s.parse::<u64>().ok()).or(guild_id);
+        let (Some(gid), Some(uid)) = (target_gid, uid) else {
             reply_ephemeral(http, id, token, "❌ Data server/user tidak valid.").await;
             return;
         };

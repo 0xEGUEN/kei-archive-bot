@@ -798,6 +798,7 @@ pub async fn run_gateway_session(
                             Some(1) => {
                                 send_payload(&mut ws, &json!({ "op": 1, "d": last_seq })).await?;
                                 last_heartbeat_sent = Some(Instant::now());
+                                next_heartbeat = Instant::now() + heartbeat_interval;
                             }
                             Some(11) => {
                                 if let Some(sent) = last_heartbeat_sent.take() {
