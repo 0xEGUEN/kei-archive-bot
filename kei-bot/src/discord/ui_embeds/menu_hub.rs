@@ -205,9 +205,17 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
     if let Some(icon) = bot_icon {
         embed["thumbnail"] = json!({ "url": icon });
     }
-    if page == 0 {
-        embed["image"] = json!({ "url": MENU_BANNER_URL });
-    }
+    let embeds = if page == 0 {
+        vec![
+            json!({
+                "color": color,
+                "image": { "url": MENU_BANNER_URL }
+            }),
+            embed,
+        ]
+    } else {
+        vec![embed]
+    };
 
     let page_tabs: [(&str, usize); MENU_HUB_TOTAL_PAGES] = [
         ("🏠 1. Home", 0),
@@ -231,7 +239,7 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
         .collect();
 
     json!({
-        "embeds": [embed],
+        "embeds": embeds,
         "components": [
             {
                 "type": 1,
