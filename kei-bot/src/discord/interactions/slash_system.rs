@@ -8,10 +8,8 @@ use crate::{
     config::{activity_type_label, parse_activity_type, PresenceConfig},
     discord::{
         panels_extra::{build_info_panel, build_settings_panel},
-        rest::{
-            send_interaction_callback, send_interaction_callback_with_file, user_is_owner_or_admin,
-        },
-        ui_embeds::{build_menu_hub, build_node_panel, MENU_BANNER_BYTES, MENU_BANNER_FILENAME},
+        rest::{send_interaction_callback, user_is_owner_or_admin},
+        ui_embeds::{build_menu_hub, build_node_panel},
     },
     state::{AppState, BotCommand},
 };
@@ -82,13 +80,11 @@ pub(super) async fn handle_system_slash(
             .await;
         }
         "help" => {
-            let _ = send_interaction_callback_with_file(
+            let _ = send_interaction_callback(
                 http,
                 id,
                 token,
                 json!({ "type": 4, "data": build_menu_hub(state, 0) }),
-                MENU_BANNER_FILENAME,
-                MENU_BANNER_BYTES.to_vec(),
             )
             .await;
         }

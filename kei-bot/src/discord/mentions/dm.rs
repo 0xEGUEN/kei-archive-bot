@@ -9,11 +9,8 @@ use crate::{
         ai::{display_name_from_msg, handle_ai_dm_message, handle_ai_mention},
         media_cmd::handle_media_mention,
         panels_extra::{build_info_panel, build_settings_panel},
-        rest::{
-            open_dm_channel, send_channel_reply, send_channel_reply_with_file,
-            send_chunked_text_checked,
-        },
-        ui_embeds::{build_menu_hub, MENU_BANNER_BYTES, MENU_BANNER_FILENAME},
+        rest::{open_dm_channel, send_channel_reply, send_chunked_text_checked},
+        ui_embeds::build_menu_hub,
     },
     state::AppState,
 };
@@ -354,24 +351,12 @@ pub(super) async fn handle_dm_message(
         return;
     }
 
-    if matches!(
+    let dm_panel: Option<Value> = if matches!(
         cleaned_lower.as_str(),
         "help" | "list" | "menus" | "commands" | "menu"
     ) {
-        let _ = send_channel_reply_with_file(
-            http,
-            state,
-            channel_id,
-            None,
-            build_menu_hub(state, 0),
-            MENU_BANNER_FILENAME,
-            MENU_BANNER_BYTES.to_vec(),
-        )
-        .await;
-        return;
-    }
-
-    let dm_panel: Option<Value> = if matches!(cleaned_lower.as_str(), "info" | "stats" | "about" | "invite") {
+        Some(build_menu_hub(state, 0))
+    } else if matches!(cleaned_lower.as_str(), "info" | "stats" | "about" | "invite") {
         Some(build_info_panel(state))
     } else if matches!(cleaned_lower.as_str(), "settings" | "setting" | "config") {
         if state.is_bot_owner(author_id) {

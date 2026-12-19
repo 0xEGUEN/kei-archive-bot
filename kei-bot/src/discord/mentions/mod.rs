@@ -17,15 +17,9 @@ use crate::{
         games::{handle_game_channel_message, handle_game_mention},
         media_cmd::handle_media_mention,
         panels_extra::{build_info_panel, build_playlist_panel, build_settings_panel},
-        rest::{
-            send_channel_reply, send_channel_reply_with_file, user_can_control_message,
-            verify_voice_channel,
-        },
+        rest::{send_channel_reply, user_can_control_message, verify_voice_channel},
         slash_commands::reset_and_resync_commands,
-        ui_embeds::{
-            build_leave_reply, build_menu_hub, build_node_panel, build_voice_panel,
-            MENU_BANNER_BYTES, MENU_BANNER_FILENAME,
-        },
+        ui_embeds::{build_leave_reply, build_menu_hub, build_node_panel, build_voice_panel},
     },
     state::{format_duration, AppState, BotCommand, VoiceStatus},
 };
@@ -408,20 +402,9 @@ pub async fn handle_mention_message(http: Client, state: Arc<AppState>, msg: Val
     }
 
     // 6. `@Bot help/menu/voice/node` or default Ping/Status card with quick menu buttons
-    if matches!(cleaned_lower.as_str(), "help" | "list" | "menus" | "commands" | "menu") {
-        let _ = send_channel_reply_with_file(
-            &http,
-            &state,
-            channel_id,
-            message_id,
-            build_menu_hub(&state, 0),
-            MENU_BANNER_FILENAME,
-            MENU_BANNER_BYTES.to_vec(),
-        )
-        .await;
-        return;
-    }
-    let payload = if matches!(cleaned_lower.as_str(), "panel" | "voice" | "ui" | "control") {
+    let payload = if matches!(cleaned_lower.as_str(), "help" | "list" | "menus" | "commands" | "menu") {
+        build_menu_hub(&state, 0)
+    } else if matches!(cleaned_lower.as_str(), "panel" | "voice" | "ui" | "control") {
         build_voice_panel(&state)
     } else if matches!(cleaned_lower.as_str(), "node" | "nodes" | "lavalink") {
         build_node_panel(&state)

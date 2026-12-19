@@ -872,45 +872,6 @@ fn infer_attachment_mime(filename: &str) -> &'static str {
     }
 }
 
-pub async fn send_interaction_callback_with_file(
-    http: &Client,
-    interaction_id: &str,
-    interaction_token: &str,
-    mut payload: Value,
-    filename: &str,
-    file_bytes: Vec<u8>,
-) -> Result<(), String> {
-    if let Some(data_obj) = payload.get_mut("data").and_then(Value::as_object_mut) {
-        data_obj.insert(
-            "attachments".to_string(),
-            json!([{ "id": 0, "filename": filename }]),
-        );
-    }
-    let part = multipart::Part::bytes(file_bytes)
-        .file_name(filename.to_string())
-        .mime_str(infer_attachment_mime(filename))
-        .map_err(|e| format!("Multipart mime error: {e}"))?;
-    let form = multipart::Form::new()
-        .text("payload_json", payload.to_string())
-        .part("files[0]", part);
-
-    let url = format!("{DISCORD_API}/interactions/{interaction_id}/{interaction_token}/callback");
-    let resp = http
-        .post(&url)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|e| format!("Interaction callback request error: {e}"))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Interaction callback failed ({status}): {body}"));
-    }
-
-    Ok(())
-}
-
 fn build_multipart_payload(
     mut payload: Value,
     filename: &str,
