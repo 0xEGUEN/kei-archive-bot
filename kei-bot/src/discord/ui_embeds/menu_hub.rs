@@ -3,6 +3,8 @@ use serde_json::{json, Value};
 use crate::state::{format_duration, AppState, VoiceStatus};
 
 pub const MENU_HUB_TOTAL_PAGES: usize = 5;
+pub const MENU_BANNER_FILENAME: &str = "menu_banner.gif";
+pub const MENU_BANNER_BYTES: &[u8] = include_bytes!("../assets/menu_banner.gif");
 
 pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
     let page = raw_page.min(MENU_HUB_TOTAL_PAGES - 1);
@@ -203,6 +205,9 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
     if let Some(icon) = bot_icon {
         embed["thumbnail"] = json!({ "url": icon });
     }
+    if page == 0 {
+        embed["image"] = json!({ "url": format!("attachment://{MENU_BANNER_FILENAME}") });
+    }
 
     let page_tabs: [(&str, usize); MENU_HUB_TOTAL_PAGES] = [
         ("🏠 1. Home", 0),
@@ -225,7 +230,7 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
         })
         .collect();
 
-    json!({
+    let mut payload = json!({
         "embeds": [embed],
         "components": [
             {
@@ -326,5 +331,9 @@ pub fn build_menu_hub(state: &AppState, raw_page: usize) -> Value {
                 ]
             }
         ]
-    })
+    });
+    if page != 0 {
+        payload["attachments"] = json!([]);
+    }
+    payload
 }

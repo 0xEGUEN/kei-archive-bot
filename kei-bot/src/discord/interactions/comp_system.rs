@@ -7,9 +7,14 @@ use super::reply_ephemeral;
 use crate::{
     discord::{
         panels_extra::{build_info_panel, build_settings_panel},
-        rest::{send_interaction_callback, user_is_owner_or_admin},
+        rest::{
+            send_interaction_callback, send_interaction_callback_with_file, user_is_owner_or_admin,
+        },
         slash_commands::reset_and_resync_commands,
-        ui_embeds::{build_add_node_modal, build_menu_hub, build_node_panel},
+        ui_embeds::{
+            build_add_node_modal, build_menu_hub, build_node_panel, MENU_BANNER_BYTES,
+            MENU_BANNER_FILENAME,
+        },
     },
     state::{AppState, MusicCommand},
 };
@@ -30,7 +35,20 @@ pub(super) async fn handle_system_component(
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
         let payload = json!({ "type": 7, "data": build_menu_hub(state, page) });
-        if let Err(err) = send_interaction_callback(http, id, token, payload).await {
+        let res = if page == 0 {
+            send_interaction_callback_with_file(
+                http,
+                id,
+                token,
+                payload,
+                MENU_BANNER_FILENAME,
+                MENU_BANNER_BYTES.to_vec(),
+            )
+            .await
+        } else {
+            send_interaction_callback(http, id, token, payload).await
+        };
+        if let Err(err) = res {
             state.log_err(format!("[Discord UI] {err}"));
         }
         return;
@@ -43,7 +61,20 @@ pub(super) async fn handle_system_component(
             .and_then(|s| s.parse::<usize>().ok())
         {
             let payload = json!({ "type": 7, "data": build_menu_hub(state, page) });
-            if let Err(err) = send_interaction_callback(http, id, token, payload).await {
+            let res = if page == 0 {
+                send_interaction_callback_with_file(
+                    http,
+                    id,
+                    token,
+                    payload,
+                    MENU_BANNER_FILENAME,
+                    MENU_BANNER_BYTES.to_vec(),
+                )
+                .await
+            } else {
+                send_interaction_callback(http, id, token, payload).await
+            };
+            if let Err(err) = res {
                 state.log_err(format!("[Discord UI] {err}"));
             }
         }

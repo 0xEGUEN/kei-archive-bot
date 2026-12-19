@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::state::AppState;
 
-pub use menu_hub::build_menu_hub;
+pub use menu_hub::{build_menu_hub, MENU_BANNER_BYTES, MENU_BANNER_FILENAME};
 pub use music_panel::{
     build_music_panel, build_music_panel_with_card_ref, build_queue_embed, clean_music_title,
     sync_music_panel, sync_music_panel_with_card, track_card_key,
